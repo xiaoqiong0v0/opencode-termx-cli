@@ -97,7 +97,8 @@
   "parent_session_id": null,
   "depth": 0,
   "path": "work",
-  "state": "running",            // running | waiting_input | exited | interrupted | error
+  "state": "running",            // created | running | waiting_input | exited | interrupted | error
+  "phase": null,                 // created 时：artifact（投递中）| spawn（启动中）；就绪后 null
   "runtime": {
     "mode": "native",            // native | injected（见 §7）
     "id": null,                  // injected：产物 id（如 termx-pwsh / termx-bash）
@@ -119,7 +120,7 @@
 ```
 
 - `session_id` 是唯一对外主键；旧 ID 字段与旧 RPC 前缀全文不再出现（破坏式变更，无别名）。
-- `path` 由父路径 + 序号生成（如 `work/1/2`），人类可读；模型/UI 可用 `session_id` 或 `path` 寻址。
+- `path` 由父路径 + `name`（或序号）生成（如 `work/1/2`），**全局唯一且不可变**（无 rename）；所有 `session.*` 方法可接受 `session_id` 或 `path` 寻址，两者同时给时 `session_id` 优先。
 - `resources` 为**子树聚合 + 自身**口径（见 §10.2）。
 - `warnings[]`：创建/查询响应必须带（模型与 UI 同源可见，不能只弹 UI）。
 
@@ -157,7 +158,8 @@
 | 交互 | `none` / `interactive` / `waiting_input` | **仅 injected** 的运行期子状态，由事件驱动，非生命周期 |
 | 附着 | `attached` / `detached` | **每客户端**维度，不影响 session 运行 |
 
-- `Session.state` 取值：`running | waiting_input | exited | interrupted | error`（`created` 是否可观测：待实现确认）。
+- `Session.state` 取值：`created | running | waiting_input | exited | interrupted | error`；`created` 期间 `phase=artifact|spawn`（投递中/启动中），就绪后发 `session.started` 并转 `running`。
+- 创建失败（投递/启动）从 `created` 直接进入 `error`，不伪造 `running`。
 - 终态集合：`exited`（自然退出，带 `exit_code`）、`interrupted`（信号/控制中断，带 `signal`、`source`）、`error`（失败，带 `code`）。
 - 终态事件只发一次；终态后按 §17 契约返回，不再发终态。
 - native 的 `state` 只在 `running` 与终态之间变化（不产生 `waiting_input`）。
@@ -213,7 +215,7 @@
 
 | 方法 | 参数 | 返回 |
 | --- | --- | --- |
-| `session.create` | `parent_session_id?`, `runtime_mode`, `runtime?{id}`, `cmd?/args?`, `ssh?`, `docker?`, `name?`, `cols?/rows?`, `allow_depth?`, `allow_injection?` | `{ session, warnings }` |
+| `session.create` | `parent_session_id?` / `parent_path?`, `runtime_mode`, `runtime?{id}`, `cmd?/args?`, `ssh?`, `docker?`, `name?`, `cols?/rows?`, `allow_depth?`, `allow_injection?` | `{ session, warnings }` |
 | `session.tree` | `root_session_id?`, `states?` | `{ sessions, limits }` |
 | `session.prune` | `states?`, `older_than_ms?` | `{ pruned }`（仅清理终态会话；不影响运行中会话） |
 | `session.status` | `session_id` | `Session` |
@@ -228,7 +230,7 @@
 
 约束：
 
-- **寻址**：`session_id` 优先，`path` 亦可；定位字段全部缺省 → `bad_request`，解析不到 → `not_found`（两种定位的接受范围按方法逐一定义，形状待实现确认）。
+- **寻址**：所有 `session.*` 方法接受 `session_id` 或 `path`；两者同时给时 `session_id` 优先；两者都缺 → `bad_request`；解析不到 → `not_found`。`session.create` 的父可用 `parent_session_id` 或 `parent_path`（二选一；同给以 id 优先）。
 - **事件投递**：`session.attach` 后该连接开始接收该 session 的事件；`session.detach` 后停止。同一连接可 attach 多个 session；不存在独立的订阅方法。
 - **输入 lease**：`session.claim` 取得输入 lease，同一 session 同时只有一个 owner；`force` 抢占、claim 成功、release 都广播 `lease_changed{session_id, action: acquired|released|revoked, owner, previous_owner}`；未 claim 或非 owner 的 `send` → `permission_denied`。
 - `session.send`：`data` 与 `text` 二选一（同传取 `data`）；`text` 按 UTF-8；`enter=true` 追加换行（pty `\r` / stdio `\n`）；**原样写入**，不归一、不加多余回车。
@@ -240,10 +242,16 @@
 
 native 调用一律返回 `unsupported_in_native`，不静默降级（见 §7.1）：
 
-- `session.exec`：有界等待执行一条命令；参数形状待实现确认。
-- `session.transcript`：按命令读取记录（`command` / `started_at` / `ended_at` / `status` / 清洗后 `output` / `exit_code` / `source`）；精确路径不得带 `best_effort`；参数形状待实现确认。
+| 方法 | 参数 | 返回 |
+| --- | --- | --- |
+| `session.exec` | `session_id`, `command`, `timeout_ms?`（0–900000，默认取配置） | `{ command_id, status, output, exit_code?, incomplete?, timed_out }` |
+| `session.transcript` | `session_id`, `limit?`, `command_id?` | `{ commands: [CommandRecord] }` |
+| `session.read --last <n>` | 见 §8.4 | 见 §8.4 |
+
+- `session.exec`：服务端完成「发送 + 有界等待 + 返回记录」，边界由事件决定；`timed_out=true` 时返回 `command_id`，客户端可继续用 `transcript`/`read` 查询；**不得伪造 `exit_code`，精确路径不得带 `best_effort`**。
+- `session.transcript`：按命令读取记录（`command_id` / `command` / `started_at` / `ended_at` / `status` / 清洗后 `output` / `exit_code` / `source` / `incomplete?` / `interactive?`）；`limit` 缺省返回最近 N 条（N 由配置）。
 - `session.read --last <n>`：按命令读取输出（见 §8.4 的互斥规则）。
-- `session.wait`：等待给定条件（若提供）；参数形状待实现确认。
+- `session.wait`：**不提供**；等待语义由 `session.read --diff --lag` / `session.exec --timeout_ms` 表达，避免第二套等待机制。
 
 ### 8.4 `session.read` 语义
 
@@ -280,6 +288,7 @@ native 调用一律返回 `unsupported_in_native`，不静默降级（见 §7.1�
 | `depth_warning` | `code, severity, session_id, depth, message` | 新增层级必发（见 §10.3） |
 | `resource_warning` | `code, severity, session_id, metrics, message` | 超软阈值 |
 | `session.blocked` | `session_id, code, reason, limits` | 超硬上限被阻断 |
+| `output_dropped` | `session_id, from_seq, to_seq, bytes` | 背压丢弃最旧输出；入事件日志，客户端无需靠 seq 缺口推断 |
 
 - 所有事件都带 `session_id`；`seq` 在 session 内**单调递增**。
 - **native 不产生** `waiting_input` / `interactive_changed` / 任何完成推断事件，也不产生 `best_effort` / `incomplete` / `interactive` 标记。
@@ -344,7 +353,7 @@ manager（每台目标机一个）
 
 - **本地 catalog**：`<config-dir>/runtimes/index.json`（只读本地，不下载、不远程传输）。
 - **SSH 上传**：写前只读预检 → 私有临时目录（700）→ 写入 → `sha256` 校验 → 原子替换；绝不覆盖/删除用户配置的既有文件。
-- **docker 投递**：容器内写入与执行的细节待实现确认。
+- **docker 投递**：`docker exec -i <container> sh -c 'cat > <tmp>'` 流式写入 → 容器内 `sha256sum` 校验 → `chmod +x` → 原子 rename 到 `/tmp/termx/<runtime-id>/<version>/<sha256>/<bin>`；不依赖 `docker cp`（不需要宿主机临时文件）。只读根/`noexec`/校验失败 → `runtime_unavailable`；是否降级 native 由调用方显式选择，降级结果必须标 `best_effort`。
 
 ### 11.3 缓存与清理
 
@@ -378,7 +387,7 @@ manager（每台目标机一个）
 
 ## 13. 背压与流控
 
-- 有界输出缓冲（每 session 默认 4 MiB，可配）；慢消费时丢弃**最旧 output**：`session.read` 返回 `dropped:true` + 区间；事件流中被丢弃的 output 表现为 `seq` 缺口（是否补发专用丢弃事件：待实现确认）。
+- 有界输出缓冲（每 session 默认 4 MiB，可配）；慢消费时丢弃**最旧 output**：`session.read` 返回 `dropped:true` + 区间；同时广播 `output_dropped{session_id, from_seq, to_seq, bytes}`（入事件日志），客户端/模型不靠 seq 缺口自行推断。
 - 状态/终态/警告事件**永不因背压丢弃**。
 - 每客户端独立发送队列与上限；**任何**事件投递队满 → 立即移除该订阅者、发送连接级 `error{code:"limit_exceeded",retryable:true}`（`id:""`）后断开；`seq` 不回退、不补发合成事件；客户端重连后按游标补齐。
 - 读写解耦：PTY 与 stdio 的写入不被慢读者阻塞；stdio 写走有界队列 + 专用 writer，队满时 `session.send` 返回 `limit_exceeded`。

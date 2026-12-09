@@ -83,7 +83,7 @@
 
 ## 4. 下一步（M1）
 
-> **协议 v2 已冻结（`docs/specs/PROTOCOL.md`），代码仍为 v1，M1 起按 v2 实现。**原协议草案已删除（内容并入 `PROTOCOL.md`）。
+> **协议 v2 已冻结（`docs/specs/PROTOCOL.md`），全部细节已定（无「待实现确认」残留）；代码仍为 v1，M1 起按 v2 实现。**原协议草案已删除（内容并入 `PROTOCOL.md`）。
 
 1. ~~两种模式契约~~ **已定稿**：`docs/design/MODES.md`（v1），已并入 `PROTOCOL.md` §7。
 2. ~~会话树/嵌套方案~~ **已定稿**：`docs/design/SESSION_TREE.md`（v1），已并入 `PROTOCOL.md` §10。
