@@ -2,7 +2,7 @@
 
 - 状态：**已确认（v1）**；等待上限与 `--diff`/`--lag`/`--tail` 语义已定
 - 依据：`AGENTS.md`（完美优先、禁止猜、降级显式）
-- 关联：`docs/design/SESSION_TREE.md`（会话树/嵌套）、`docs/specs/PROTOCOL_DRAFT.md`（协议草案）、`docs/process/STATUS.md`
+- 关联：`docs/design/SESSION_TREE.md`（会话树/嵌套）、`docs/specs/PROTOCOL.md`（v2；本契约与 SESSION_TREE 已并入其中）、`docs/process/STATUS.md`
 
 ## 0. 一句话
 

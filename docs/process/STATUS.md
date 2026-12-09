@@ -81,10 +81,13 @@
 
 `termx-pwsh` 的「边界/退出码/输出归属」达到完美标准；「交互提示文本语义」属于部分。它的可靠性来自**源码补丁 + 带外事件**，这正是 Linux/容器要达到同级所必须复制的模式（受管 shell），而不是 rc 钩子或 in-band 猜测。
 
-## 4. 下一步（待决策）
+## 4. 下一步（M1）
 
-1. **两种模式契约**：见 `docs/design/MODES.md`——原生（raw，只输入/读取，不做完成/交互判断，无 `best_effort`/`incomplete`）与注入（structured，事件驱动）。
-2. **会话树/嵌套方案**：见 `docs/design/SESSION_TREE.md`（relay + 独立会话 + 层级/资源可见 + 逐层警告），待确认后并入协议。
-3. 受管 Linux shell 底座：fork bash（GPLv3）/ fork zsh-dash（许可友好）/ 自研执行循环。
-4. 容器：helper（容器内 PTY 重定向）+ 受管 shell 注入；注入默认策略 A（拒绝）/ B（允许）。
-5. 当前 docker 纯 PTY 改动：提交并明确标注为「显式降级路径」。
+> **协议 v2 已冻结（`docs/specs/PROTOCOL.md`），代码仍为 v1，M1 起按 v2 实现。**原协议草案已删除（内容并入 `PROTOCOL.md`）。
+
+1. ~~两种模式契约~~ **已定稿**：`docs/design/MODES.md`（v1），已并入 `PROTOCOL.md` §7。
+2. ~~会话树/嵌套方案~~ **已定稿**：`docs/design/SESSION_TREE.md`（v1），已并入 `PROTOCOL.md` §10。
+3. **M1 按 v2 实现**：`session` 对象与 `session.*` RPC、native/injected 模式边界、`session.read` 语义、错误码（含 `unsupported_in_native` / `depth_blocked` / `resource_blocked` / `runtime_unavailable` / `injection_denied` / `injection_failed`）。
+4. 受管 Linux shell 底座：fork bash（GPLv3）/ fork zsh-dash（许可友好）/ 自研执行循环。
+5. 容器：helper（容器内 PTY 重定向）+ 受管 shell 注入；注入默认策略 A（拒绝）/ B（允许）。
+6. 当前 docker 纯 PTY 改动：提交并明确标注为「显式降级路径」。

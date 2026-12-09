@@ -2,7 +2,7 @@
 
 - 状态：**已确认（v1）**；relay、阈值、授权、Ctrl-Z、受管 shell 底座已定
 - 依据：`AGENTS.md`（完美优先、不兼容、不猜、唯一 manager、会话树、注入授权）
-- 关联：`docs/design/MODES.md`（v1）、`docs/specs/PROTOCOL_DRAFT.md`、`docs/process/STATUS.md`
+- 关联：`docs/design/MODES.md`（v1）、`docs/specs/PROTOCOL.md`（v2；本契约已并入其中）、`docs/process/STATUS.md`
 
 ## 1. 目标
 
@@ -115,7 +115,7 @@ manager 级汇总：`total_sessions` / `total_pty` / `total_processes` / `total_
 - 超限默认阻断；解除需显式参数（如 `allow_depth=true`）且走授权流程
 - 阈值可配置（`max_depth` / `max_sessions` / `max_subtree_rss` / `max_processes`），默认值在实现前定稿
 
-## 6. 协议草案（确认后并入 PROTOCOL.md）
+## 6. 协议要点（已并入 `PROTOCOL.md` v2，以该文件为准）
 
 ```text
 session.create(parent_session_id?, runtime, allow_depth?, ...) -> { session, warnings[] }

@@ -28,6 +28,15 @@
 | `limits.clientIdleTimeoutMs` | `300000` | 无存活会话超时（毫秒，默认 5 分钟）；`0` 关闭（传给 `TERMX_CLIENT_IDLE_TIMEOUT_MS`） |
 | `interaction.tickMs` | `250` | 交互识别 ticker 周期 |
 | `interaction.noOutputMs` | `5000` | 无输出判定阈值 |
+| `session.runtimeMode` | `"native"` | 创建 session 的默认 `runtime_mode`（`native` / `injected`）；`injected` 仍需逐次授权（`allow_injection`），见 §3.4 |
+| `limits.maxDepth` | `8` | 会话树深度硬上限 `max_depth`（超限 `depth_blocked`，`allow_depth` 仅本次解除） |
+| `limits.maxSessions` | `64` | 同时存在的 session 总数上限 `max_sessions` |
+| `limits.maxProcesses` | `256` | 子树进程数上限 `max_processes` |
+| `limits.maxSubtreeRssBytes` | `2147483648` | 子树 RSS 上限 `max_subtree_rss`（2 GiB） |
+| `limits.maxFds` | `4096` | 打开文件描述符上限 `max_fds` |
+| `read.maxWaitMs` | `900000` | `session.read` 的 `delay` / `lag` 上限（ms，15 分钟）；越界 `bad_request`，不静默钳制 |
+| `read.bufferBytes` | `4194304` | 每 session raw 环形缓冲（4 MiB）；被覆盖时 `session.read` 返回 `dropped:true` + 区间 |
+| `injection.cacheDir` | 空 | 注入产物内容寻址缓存目录；空 = `<config-dir>/artifacts`（见 §3.4） |
 | `injection.consent` | `"ask"` | 本地/远端共同默认授权：`ask`（缺 `allow_injection=true` 时返回 `consent_required`）/ `allow` / `deny` |
 | `injection.root` | `"~/.termx"` | 默认注入根目录；本地展开本机 home，远端展开远端 home |
 | `injection.helperLocal` | 空 | 本地 controller 上的 helper 产物路径；空表示不自动上传，使用远端预装 helper |
@@ -87,16 +96,16 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 - 登录会话在内存中保留 12 小时，过期后需重新登录；没有登出与登录限速。远程 Web 为明文 HTTP，仅建议在可信内网使用，或置于 HTTPS 反代之后。
 - 插件连接前校验 endpoint 主机必须是 `127.0.0.1` 或 `[::1]`；外部地址直接拒绝，避免 token 发往非环回主机。
 - 路由：`GET /`（首页）、`GET /login`、`POST /login`、`GET /static/*`、`GET /ws`（代理到内部 service，注入 `hello`，浏览器不接触 token）。
-- 页面默认「信息」Tab（每条命令+输出为一组：命令行左侧开始时间，输出末行左侧 `+耗时` 与退出状态，无输出补空白行；轮询 `terminal.transcript`）。有 `exit_code` 时显示 `✓ 0`/`✗ N`；无退出码的静默降级显示 `~`。可切到「原始控制台」Tab 使用现有 xterm；切换不销毁终端。
+- 页面默认「信息」Tab（每条命令+输出为一组：命令行左侧开始时间，输出末行左侧 `+耗时` 与退出状态，无输出补空白行；轮询 `session.transcript`）。有 `exit_code` 时显示 `✓ 0`/`✗ N`；无退出码的静默降级显示 `~`。可切到「原始控制台」Tab 使用现有 xterm；切换不销毁终端。
 - 所有状态/错误消息写入**底部状态栏**，在「信息」和「原始控制台」两个 Tab 下都可见；`info`/`success`/`warning`/`error` 四色，点击关闭，同一消息关闭后重复上报不再自动弹回；WebSocket 重连成功清除。**不使用 toast**；高频进度/等待态不刷屏；标题栏不显示状态文本。
-- **两级选择**：header 依次选择 opencode 会话（`session.list` + 固定项「其他/未绑定」`@web`）和该会话下的终端（`terminal.list` 按 `root_session_id` 过滤；显示名称/状态/pid）。刷新、迁移（`rebound`）与新建后自动刷新并保留/选中当前终端。
-- **信息页顶部**：显示当前终端的 `state`、`pid`、`mode`、启动命令（`command` + `args`）与 `cwd`（来自 `terminal.list` / `terminal.status` 快照）。
+- **两级选择**：header 依次选择 opencode 会话（opencode 会话列表方法 `session.list` + 固定项「其他/未绑定」`@web`）和该会话下的终端（**终端列表方法**，v2 名称待实现确认，见 `docs/specs/PROTOCOL.md` §8.1；按 `root_session_id` 过滤，显示名称/状态/pid）。刷新、迁移（`rebound`）与新建后自动刷新并保留/选中当前终端。
+- **信息页顶部**：显示当前 session 的 `state`、`pid`、`mode`、启动命令（`command` + `args`）与 `cwd`（来自终端列表方法 / `session.status` 快照）。
 - **新建终端**：header「新建终端」打开表单，绑定会话（含「其他/未绑定」`@web`）、名称（默认 `default`）、类型 `local`/`ssh`。
   - `local`：程序、参数（空格分隔，支持单/双引号）、cwd、环境变量（每行 `KEY=VALUE`）、cols/rows。
   - `ssh`：host/port/user、密码或私钥路径/口令（私钥路径可留空：service 依次探测本机 `~/.ssh/id_ed25519`、`~/.ssh/id_rsa`，显式路径优先）、固定结构化程序 `termx-pwsh` 或 `termx-bash`（普通 ssh 请用 `local` 自定义程序，raw-only）、cols/rows；helper 路径/上传/摘要由 service 按注入配置自动处理。主机密钥默认 `ask`：未知主机弹出指纹确认，匹配 known_hosts 直接连接，指纹变化硬失败；`accept_any` 仅在高级/不安全选项中显式开启，且不写 known_hosts。回环地址不再默认静默接受。
   - **最近连接**：SSH 区块顶部提供下拉（`ssh.history.list`），选择后只填充 host/port/user/auth_type，**不填充**密码、私钥口令或私钥路径，并清空表单里已有的秘密输入；空历史或读取失败时隐藏下拉，不阻塞创建。
-  - `local` 自定义 cmd/args 不接入 shell 事件：只显示原始控制台，不生成信息页/transcript；模型用 `read --tail-lines`/`--tail-chars`/`search` 获取输出。
-  - 提交 `terminal.create`（`mode:"pty"`）；绑定「其他/未绑定」时 `root_session_id` 使用保留值 `@web`。成功后刷新两级选择并选中新终端，失败在弹窗内显示错误。
+  - `local` 自定义 cmd/args 不接入 shell 事件：只显示原始控制台，不生成信息页/transcript；模型用 `read --tail N` / `--diff`（v2 参数，见 `docs/specs/PROTOCOL.md` §8.4）获取输出。
+  - 提交 `session.create`（`mode:"pty"`）；绑定「其他/未绑定」时 `root_session_id` 使用保留值 `@web`。成功后刷新两级选择并选中新终端，失败在弹窗内显示错误。
   - **密码/口令只随本次创建请求发送**（内存表单 → WebSocket），不写页面文本、日志或 localStorage；关闭弹窗时清空。
 - **`@web` 生命周期**：该会话下的终端不参与无会话超时（clientless 扫描跳过），只能手动终止；非管理员（普通 opencode 会话连接）不可见/不可访问。迁移弹窗也可把终端迁到 `@web`（管理员，等同解绑）。
 
@@ -144,7 +153,7 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 - 启动前检查文件存在且可执行；Windows 按 `.exe/.cmd/.bat/.com`，Unix 检查执行位。
 - `platform` / `arch` 与 `std::env::consts` 对齐：`windows|linux|macos`、`x86_64|aarch64`。
 - `runtime.list` 只返回当前平台兼容项；`available` 表示 bin 存在且可执行（不暴露绝对路径）。
-- `terminal.create.runtime_id` 与自定义 `cmd/args` 互斥；未给 `runtime_id` 时保持旧行为。
+- v2 中 `session.create` 以 `runtime_mode` + `runtime{id}` 表达模式与产物（v1 的 `runtime_id` 参数废弃）；`runtime{id}` 与自定义 `cmd/args` 互斥，服务端用 manifest 的 `bin`/`args` 覆盖。未知 ID → `not_found`；平台不兼容、路径越界、文件缺失/不可执行 → `bad_request`（见 `docs/specs/PROTOCOL.md` §8.2）。
 
 ## 3.3 SSH 连接历史
 
@@ -152,28 +161,41 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 - 上限：`ssh_history_limit` / `TERMX_SSH_HISTORY_LIMIT`，默认 `64`；`0` 禁用。
 - 权限：Unix `0600`；Windows 继承目录 ACL（不额外夸大已收紧）。
 - 写入：同目录临时文件 + `rename` 原子替换；同进程互斥 + 跨进程排他文件锁串行化读-改-写。
-- 损坏：JSON 解析失败按空历史处理并记录警告，不阻断 `terminal.create`；下一次成功记录会覆盖为合法文件。
+- 损坏：JSON 解析失败按空历史处理并记录警告，不阻断 `session.create`；下一次成功记录会覆盖为合法文件。
 - 记录字段：`host`、`port`、`user`、`auth_type`（`password` / `key`）、`use_count`、`last_used`（RFC3339 UTC）。
 - **不保存**密码、私钥口令、私钥内容或私钥路径。
-- 行为：仅 SSH `terminal.create` 成功后记录；失败、取消、`consent_required`、主机密钥未知/变化等路径不记录。
+- 行为：仅 SSH `session.create` 成功后记录；失败、取消、`consent_required`、主机密钥未知/变化等路径不记录。
 - 去重键：`host + port + user`；重复成功连接只 `use_count += 1` 并刷新 `last_used`。
 - 淘汰：超限先淘汰 `use_count` 最小者；相同 `use_count` 淘汰 `last_used` 最旧者。
 - 列表：`ssh.history.list` 仅管理员（Web 代理）可用，按 `last_used` 降序；可选用 `ssh.history.remove` / `ssh.history.clear`。
+
+## 3.4 会话树限额、等待上限与注入产物缓存（v2）
+
+- **状态**：协议 v2 已冻结（`docs/specs/PROTOCOL.md`），**代码仍为 v1**；以下配置 M1 起生效，env 覆盖名待实现确认（沿用 §1 的 `limits.*` 由插件转传 service 的模式）。
+- **限额**：`limits.maxDepth` / `limits.maxSessions` / `limits.maxProcesses` / `limits.maxSubtreeRssBytes` / `limits.maxFds`（默认见 §1，与 `PROTOCOL.md` §5.3 一致）。超软阈值发 `resource_warning`；超硬上限 `depth_blocked` / `resource_blocked` **默认阻断**，`allow_depth` / `allow_resource` 显式授权且仅本次解除。
+- **等待上限**：`read.maxWaitMs`（默认 900000 ms）约束 `session.read` 的 `delay` / `lag` 与条件等待时长；越界返回 `bad_request` 并给出允许区间。
+- **输出缓冲**：`read.bufferBytes`（默认 4 MiB）为每 session raw 环形缓冲；覆盖时 `session.read` 返回 `dropped:true` + 区间，不伪装连续。
+- **注入产物缓存**：
+  - 路径：`injection.cacheDir`（空 = `<config-dir>/artifacts`）；按 `id + version + sha256` **内容寻址**布局。
+  - manifest 字段：`id` / `version` / `platform` / `arch` / `sha256` / `protocol_version` / `bin` / `args`（见 `PROTOCOL.md` §11.1）。
+  - 清理：提供 CLI/UI 清理入口；**清理不触碰运行中的会话**。
+  - 写目标需授权：模型发起需审批（`allow_injection=true` 或 `consent_required`），UI 发起展示警告后执行（见 `PROTOCOL.md` §11.4）。
 
 ## 4. termx-cli / termx-client
 - 必须显式 `--config-dir` 或 `--endpoint`（或非空 `TERMX_CONFIG_DIR`）；无平台默认。
 - token 优先级：`--token` > `TERMX_TOKEN` > `<config-dir>/token`。
 - 端口读 `<config-dir>/port`。
 - **CLI 调用者会话 ID**：`--root-session-id <ID>`（全局参数）> `TERMX_ROOT_SESSION_ID` > `default`；作为 `hello.root_session_id` 发送，决定 CLI 能访问哪些终端（仅同会话，`list`/`prune` 也只作用于该会话）。CLI 不声明 `admin`。
-- **内置 runtime**：`termx-cli local --runtime <ID>`（全局参数，可放在子命令前/后）设置 `CreateParams.runtime_id`，并清空 `cmd/args`；若同时给 `--cmd` 或尾随参数则直接报用法错误。未给 `--runtime` 时保持旧默认 shell 行为。`termx-cli runtime list` 暂未实现（可通过 Web/协议 `runtime.list` 查询）。
+- **内置 runtime**：`termx-cli local --runtime <ID>`（全局参数，可放在子命令前/后）设置 `CreateParams.runtime_id`，并清空 `cmd/args`；若同时给 `--cmd` 或尾随参数则直接报用法错误。未给 `--runtime` 时保持旧默认 shell 行为。v2 对应 `runtime_mode` + `runtime{id}`（`PROTOCOL.md` §8.2），CLI 参数名待实现确认。`termx-cli runtime list` 暂未实现（可通过 Web/协议 `runtime.list` 查询）。
 - 插件按当前工具调用的 opencode `sessionID` 建立/复用**独立连接**（`endpoint + token + rootSessionId` 为缓存键），并每 30s 发 `heartbeat {root_session_id}`；`session.deleted` 时用该会话连接发 `session_closed` 后关闭。Web 代理使用 `admin:true`，不经插件。
 - CLI 在 `local --follow` 与长 `exec` 期间同样每 30s 发送 `heartbeat {root_session_id}`；心跳失败仅停止心跳，不中断命令与输出。
 
 ### 跨会话迁移与心跳
-- `terminal.rebind` 把终端绑定键改到新的 `root_session_id` 后，**旧会话心跳不再保活该终端**；service 会清零 `clientless_since`，从下一轮 idle ticker 起按新会话是否存活重新计时。
+> `session.rebind` 的去留待实现确认（见 `docs/specs/PROTOCOL.md` §8.1）；本节按现有实现描述，M1 按 v2 调整。
+- `session.rebind` 把终端绑定键改到新的 `root_session_id` 后，**旧会话心跳不再保活该终端**；service 会清零 `clientless_since`，从下一轮 idle ticker 起按新会话是否存活重新计时。
 - 因此迁移到另一个 opencode 会话后，该会话必须持续发送 `heartbeat {root_session_id}`（插件按工具调用会话自动发送）；否则超过 `clientIdleTimeoutMs`（或 `session_ttl`）后终端会被 `client_timeout` 终止。
 - Web 手动迁移不会自动为目标会话发心跳：目标会话需由 opencode 插件侧活跃，或把 `limits.clientIdleTimeoutMs` 设为 `0` 关闭该检查。
-- Web 页面用「迁移…」弹窗完成同一操作：目标会话下拉来自 `session.list`（标记 live/终端数/当前会话），确认后调用 `terminal.rebind`，同样不会自动为目标会话发心跳。
+- Web 页面用「迁移…」弹窗完成同一操作：目标会话下拉来自 `session.list`（标记 live/终端数/当前会话），确认后调用 `session.rebind`，同样不会自动为目标会话发心跳。
 
 ## 5. 语言
 - `toolLang`：插件工具描述与错误文案（en/zh）。
