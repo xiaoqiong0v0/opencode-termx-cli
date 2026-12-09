@@ -202,36 +202,38 @@
 | `ssh.history.list` / `ssh.history.remove` / `ssh.history.clear` | 同 v1（仅 `admin:true`） | 见下注 |
 
 - `ssh.history.*`：仅管理员可用；去重键 `host + port + user`；字段只含 `host/port/user/auth_type/use_count/last_used`，**不含**密码/口令/私钥路径；存储与锁见 `docs/specs/CONFIG.md` §3.3。
-- **待实现确认**（v2 未定义，M1 前定，实现前不得假定其存在）：
-  - v1 的 opencode 会话列表方法（旧名与会话树 `session.*` 命名空间冲突，需改名或移除）；
-  - `subscribe` / `unsubscribe`（事件投递是否完全依附 `session.attach`）；
-  - v1 的列表 / 清理 / 迁移 / 命令输出类方法是否保留（若保留，一律用 `session.*` 前缀）。
+- **已定（v2）**：
+  - 不提供 opencode/root 会话列表方法；需要时用 `session.tree` 的 `root_session_id` 过滤/分组。
+  - 不提供 `subscribe`/`unsubscribe`：事件投递只依附 `session.attach`（可对多个 session 分别 attach）。
+  - 不提供 `rebind`：会话归 manager 所有；换客户端用 `session.attach` + `claim/lease`。
+  - 不提供独立 `list`：由 `session.tree` 承担（见 §8.2）。
+  - 不提供独立 `output`：一次性输出/搜索并入 `session.read` 的 `search` 模式（见 §8.4）。
 
 ### 8.2 `session.*` 方法
 
 | 方法 | 参数 | 返回 |
 | --- | --- | --- |
 | `session.create` | `parent_session_id?`, `runtime_mode`, `runtime?{id}`, `cmd?/args?`, `ssh?`, `docker?`, `name?`, `cols?/rows?`, `allow_depth?`, `allow_injection?` | `{ session, warnings }` |
-| `session.tree` | — | `{ sessions, limits }` |
+| `session.tree` | `root_session_id?`, `states?` | `{ sessions, limits }` |
+| `session.prune` | `states?`, `older_than_ms?` | `{ pruned }`（仅清理终态会话；不影响运行中会话） |
 | `session.status` | `session_id` | `Session` |
 | `session.resources` | `session_id?`, `subtree?` | `{ resources, limits }` |
-| `session.attach` / `session.detach` | `session_id` | `{ ok }` |
+| `session.attach` / `session.detach` | `session_id`, `view? ("events"\|"screen")`, `resume_from_seq?` | `{ session, seq, cursor, snapshot? }` |
 | `session.claim` / `session.release` | `session_id`, `force?` | `{ ok }` |
 | `session.send` | `session_id`, `data(base64)?` / `text?`, `enter?` | `{ ok }` |
-| `session.read` | `session_id`, `tail?`, `diff?`, `delay?`, `lag?`, `text?` | `{ data, encoding, cursor, changed?, dropped? }` |
+| `session.read` | `session_id`, `tail?`, `diff?`, `search?{pattern,nth?,only_matches?}`, `delay?`, `lag?`, `text?` | `{ data, encoding, cursor, changed?, dropped? }` |
 | `session.resize` | `session_id`, `cols`, `rows` | `{ ok }` |
 | `session.signal` | `session_id`, `signal` | `{ ok }` |
 | `session.terminate` | `session_id`, `subtree?` | `{ ok }` |
-| `session.inject` | `session_id`, `runtime`, `allow_injection?` | `{ warnings }`（**只用于新建注入会话**，不原地升级，见 §11） |
 
 约束：
 
 - **寻址**：`session_id` 优先，`path` 亦可；定位字段全部缺省 → `bad_request`，解析不到 → `not_found`（两种定位的接受范围按方法逐一定义，形状待实现确认）。
-- **事件投递**：`session.attach` 后该连接开始接收该 session 的事件；`session.detach` 后停止。是否另设独立订阅方法：见 §8.1 待实现确认。
-- **输入 lease**：`session.claim` 取得输入 lease，同一 session 同时只有一个 owner；`force` 抢占应向订阅者广播 `lease_revoked`；未 claim 或非 owner 的 `send` → `permission_denied`（`lease_revoked` 是否随 v2 保留：待实现确认）。
+- **事件投递**：`session.attach` 后该连接开始接收该 session 的事件；`session.detach` 后停止。同一连接可 attach 多个 session；不存在独立的订阅方法。
+- **输入 lease**：`session.claim` 取得输入 lease，同一 session 同时只有一个 owner；`force` 抢占、claim 成功、release 都广播 `lease_changed{session_id, action: acquired|released|revoked, owner, previous_owner}`；未 claim 或非 owner 的 `send` → `permission_denied`。
 - `session.send`：`data` 与 `text` 二选一（同传取 `data`）；`text` 按 UTF-8；`enter=true` 追加换行（pty `\r` / stdio `\n`）；**原样写入**，不归一、不加多余回车。
 - 同名冲突：`session.create` 已存在同名且未带 `force` → `session_exists`；`force=true` 先落旧会话 `interrupted{source:"terminate"}` 再新建。
-- `session.inject` 不做原地升级：注入产物只在**新建**会话时生效（等价于新建 `runtime_mode=injected` 会话），已有 session 的模式不被改写。
+- 注入只在**创建会话**时生效：`session.create {runtime_mode:"injected", runtime:{id}, allow_injection}`；已有 session 的模式不被改写，需要注入子会话就带 `parent_session_id` 新建；不提供单独的 `session.inject` 方法（预投递留待 M4 的 `runtime.ensure`）。
 - `session.resources`：`session_id` 缺省时返回 manager 级汇总；`subtree=true` 返回该 session 子树聚合。
 
 ### 8.3 命令级能力（仅 injected）
@@ -245,7 +247,8 @@ native 调用一律返回 `unsupported_in_native`，不静默降级（见 §7.1�
 
 ### 8.4 `session.read` 语义
 
-- `tail` 与 `diff` **互斥**（一个绝对、一个增量，混用易误读）；都不给时默认 `diff`。
+- `tail` / `diff` / `search` **三种模式互斥**；都不给时默认 `diff`。
+- `search`：一次性检索保留输出（参数 `pattern`、`nth?`、`only_matches?`），**不推进游标**、不改订阅；无匹配返回空结果而非错误。
 - `diff`：按客户端游标增量返回新输出，返回**新游标**；`send` 不重置游标；session 创建后首次读取包含全部未读输出。
 - 新 attach 的客户端游标从**当前时刻**开始（attach 后首次 `diff` 未带 cursor 即取该时刻）；不自动回放历史，需要历史用 `tail`。
 - `delay` / `lag` 单位 **ms**，范围 **0–900000**（默认上限，可配置）；越界 → `bad_request` 并返回允许区间，**不静默钳制**。
@@ -273,6 +276,7 @@ native 调用一律返回 `unsupported_in_native`，不静默降级（见 §7.1�
 | `error` | `session_id, code, message` | **终态** |
 | `waiting_input` | `session_id, confidence, reason` | 疑似等待输入；**仅 injected** |
 | `interactive_changed` | `session_id, active, pid, pgid, command` | 交互进入/切换/退出；**仅 injected** |
+| `lease_changed` | `session_id, action, owner, previous_owner?` | 输入 lease 获取（acquired）/释放（released）/被抢占（revoked）；广播给已 attach 客户端 |
 | `depth_warning` | `code, severity, session_id, depth, message` | 新增层级必发（见 §10.3） |
 | `resource_warning` | `code, severity, session_id, metrics, message` | 超软阈值 |
 | `session.blocked` | `session_id, code, reason, limits` | 超硬上限被阻断 |
@@ -354,13 +358,23 @@ manager（每台目标机一个）
 
 ## 12. 序号、游标与重连
 
-- **服务端**维护每 session 事件缓冲与单调 `seq`（从 1 开始），负责按游标增量/回放。
+- **服务端**维护每 session 事件日志与单调 `seq`（从 1 开始），事件日志是权威记录（`output` 字节、`resize`、状态、警告、终态均入日志）。
 - **客户端**只在本地记录「最后已处理 seq」作为 `cursor`，重连时上报；不依赖客户端重建状态。
 - `session.read --diff` 携带 cursor：返回增量与**新 cursor**（语义见 §8.4）；`send` 不重置游标。
-- 新 attach 游标从当前时刻开始，不自动回放历史；需要历史用 `tail`。
+- `session.attach` 默认**不回放**：只投递新事件；`view="events"` 供模型/CLI，`view="screen"` 供 UI（返回 `snapshot` + `seq` 基线）。
+- `resume_from_seq` 显式要求回放：事件日志覆盖该点 → 只补发之后的增量事件；已被覆盖 → 返回 `resync:{snapshot}`，客户端整体替换本地状态。
 - 不可回放（缓冲被覆盖）：`dropped:true` + 区间，明确告知不可连续；**禁止用「data 为空」推断 session 不存在**（空基线合法）。
+- 周期性生成 **keyframe 快照**（VT 屏幕 + `seq`），用于快速 attach/重连，避免从头重放事件日志。
 - 终态事件（`exited` / `interrupted` / `error`）对同一在线连接只推送一次。
-- 重连后事件回放是否走独立订阅、attach 是否补发历史：**待实现确认**（与 §8.1 订阅方法去留相关）。
+
+### 12.1 `resize` 语义（只影响后续）
+
+- `resize` 作为独立事件写入事件日志（带 `seq`），**不是字节流的一部分**；回放时按 `seq` 在同一位置应用。
+- **只影响后续输出**：已渲染内容不重排（不 reflow）、不从 scrollback 回拉；后续输出使用新尺寸。
+- 主屏缩小：超出新高度/宽度的单元格被裁掉（顶部行按终端语义进入 scrollback）；主屏放大：新区域留空。
+- alt-screen：缩小裁掉的部分丢弃、放大补空白，不产生 scrollback。
+- 光标位置超出新范围时钳制到边界。
+- 该语义是确定性的：给定「keyframe + 有序事件」，任意客户端重放结果一致。
 
 ## 13. 背压与流控
 
@@ -388,7 +402,7 @@ manager（每台目标机一个）
 | `host_key_changed` | 主机密钥与 known_hosts 不一致，疑似中间人 | false |
 | `helper_failed` | helper 握手 / 启动失败 | true |
 | `protocol_error` | 帧 / 状态机违例 | false |
-| `consent_required` | 注入需要用户授权；`error.injection` 描述将写入的文件 | false |
+| `consent_required` | 注入需要用户授权；`error.injection` 描述将写入的文件 | true（补 `allow_injection` 后重试） |
 | `service_lost` | 服务崩溃 / 重启（客户端合成） | true（重建） |
 | `internal` | 未分类 | true |
 | **v2 新增** | | |
@@ -396,19 +410,20 @@ manager（每台目标机一个）
 | `depth_blocked` | 超过深度硬上限且未授权 | false |
 | `resource_blocked` | 超过资源硬上限 | false |
 | `runtime_unavailable` | 注入产物不可用（架构 / 权限 / 只读） | false |
-| `injection_denied` | 未授权注入 | false |
+| `injection_denied` | 用户/策略明确拒绝注入（终态，不重试） | false |
 | `injection_failed` | 投递 / 校验失败 | false |
 
 - **保留**：v1 错误码均属传输 / 进程 / 授权层，不绑定旧 RPC 名，故全数保留。
 - **删除**：仅服务于旧 RPC 命名的码——当前无（实现中若出现，直接删除，不留别名）。
-- `consent_required` 与 `injection_denied` 的边界（“流程待确认” vs “已拒绝”）以实现测试锁定，待实现确认。
+- `consent_required` 与 `injection_denied` 边界：前者是「尚未授权、可走审批后带 `allow_injection` 重试」；后者是「用户或策略明确拒绝，终态不可重试」。实现必须有测试锁定两者，禁止混用。
+- `injection_failed` / `runtime_unavailable` 不自动重试；客户端可选择显式降级为 native（结果必须标 `best_effort`）。
 - 错误码文案必须中英成对（`AGENTS.md` 第 13 条），新增/修改时同批补齐。
 
 ## 15. 版本协商
 
 - 主协议 `proto: "termx/2"`（v2 破坏式变更，不接受 `termx/1`）；不匹配 → `version_mismatch` 并断开。
-- helper 协议 `termx-helper/1`：与主协议版本独立，本次未变更（是否随 v2 升版：待实现确认）。
-- helper 本地 stdio 传输：stdin/stdout 各一行一个 UTF-8 JSON 对象（JSON Lines）；**stdout 只承载协议帧**，日志一律 stderr；首帧必须是 `hello` 且 `proto` 匹配，否则回 `error` 后退出；字段 snake_case；`input`/`resize`/`signal`/`terminate` 成功不回 ack、失败才回 `error`；终态由 `exited` / `signaled` 唯一表达；同一时刻只允许一个 PTY 会话，活动会话未结束时再 `spawn` → `bad_request`；stdin EOF / helper 退出 → 终止整棵进程树并释放 PTY，不留孤儿；`error.code` 复用 §14 错误码表，避免两套词表漂移。
+- helper 协议 `termx-helper/2`（与主协议版本独立校验）：帧带 `session_id`，支持**多会话** `spawn/input/resize/signal/terminate` 与 **per-session token**；每台目标机一个 helper 作为 manager。`termx-helper/1` 不再接受（破坏式）。
+- helper 本地 stdio 传输：stdin/stdout 各一行一个 UTF-8 JSON 对象（JSON Lines）；**stdout 只承载协议帧**，日志一律 stderr；首帧必须是 `hello` 且 `proto` 匹配，否则回 `error` 后退出；字段 snake_case；`input`/`resize`/`signal`/`terminate` 成功不回 ack、失败才回 `error`；终态由 `exited` / `signaled` 唯一表达；同一 session 同一时刻只允许一个 PTY 会话，活动会话未结束时同 `session_id` 再 `spawn` → `bad_request`；stdin EOF / helper 退出 → 终止该 manager 的全部会话与进程树并释放 PTY，不留孤儿；`error.code` 复用 §14 错误码表，避免两套词表漂移。
 - **能力协商**（不升协议版本）：`hello_ok.capabilities` 含 `shell_events` 表示支持带外事件通道；通道建立失败只降级（`started.events=false`）不阻塞 `spawn`，降级必须显式可见。
 - 事件格式：子进程按 JSON Lines 发 `A/B/C/D/O/X`（`O` 携带 base64 UTF-8 输出）；通道端点经 `TERMX_EVENT_ENDPOINT` / `TERMX_EVENT_TOKEN` 注入——只写专用缓存目录，**不写用户 rc、不抢 `PROMPT_COMMAND`/`DEBUG`、不注入 shell 全局变量**。
 - in-band OSC / 文本 marker 只能作为**受控降级**且必须显式标注（`best_effort`），不得作为主事件源；静默超时不得作为完成判定主路径。
