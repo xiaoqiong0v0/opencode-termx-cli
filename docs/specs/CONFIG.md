@@ -19,22 +19,22 @@
 | `web.port` | `0` | Web 服务端口；`0` = 不启动 |
 | `web.allowRemote` | `false` | 是否允许远程访问；`false` 只绑定 `127.0.0.1`（回环免登录） |
 | `web.password` | 空 | Web 登录密码；启动方通过环境变量 `TERMX_WEB_PASSWORD` 传给 service，不进命令行/日志 |
-| `exec.timeoutMs` | `5000` | `exec` 默认同步等待 / `read` busy 等待上限（毫秒）；`0` = 立即异步/不等待；`--timeout ms` 可按调用覆盖 |
-| `exec.pollMs` | `1000` | busy 等待时的轮询间隔（毫秒） |
+| `exec.timeout` | `5000` | `exec` 默认同步等待 / `read` busy 等待上限（毫秒）；`0` = 立即异步/不等待；`--timeout ms` 可按调用覆盖 |
+| `exec.poll` | `1000` | busy 等待时的轮询间隔（毫秒） |
 | `log.maxDays` | `7` | service 文件日志保留天数 |
 | `limits.maxTerminals` | `16` | 同时运行终端上限（传给 service env） |
 | `limits.sshHistoryLimit` | `64` | SSH 连接历史条数上限；`0` 关闭（传给 `TERMX_SSH_HISTORY_LIMIT`） |
 | `limits.clientIdlePolicy` | `"no_children"` | 无存活会话到期策略：`never` / `no_children` / `any`（传给 `TERMX_CLIENT_IDLE_POLICY`） |
-| `limits.clientIdleTimeoutMs` | `300000` | 无存活会话超时（毫秒，默认 5 分钟）；`0` 关闭（传给 `TERMX_CLIENT_IDLE_TIMEOUT_MS`） |
-| `interaction.tickMs` | `250` | 交互识别 ticker 周期 |
-| `interaction.noOutputMs` | `5000` | 无输出判定阈值 |
+| `limits.clientIdleTimeout` | `300000` | 无存活会话超时（毫秒，默认 5 分钟）；`0` 关闭（传给 `TERMX_CLIENT_IDLE_TIMEOUT`） |
+| `interaction.tick` | `250` | 交互识别 ticker 周期 |
+| `interaction.noOutput` | `5000` | 无输出判定阈值 |
 | `session.runtimeMode` | `"native"` | 创建 session 的默认 `runtime_mode`（`native` / `injected`）；`injected` 仍需逐次授权（`allow_injection`），见 §3.4 |
 | `limits.maxDepth` | `8` | 会话树深度硬上限 `max_depth`（超限 `depth_blocked`，`allow_depth` 仅本次解除） |
 | `limits.maxSessions` | `64` | 同时存在的 session 总数上限 `max_sessions` |
 | `limits.maxProcesses` | `256` | 子树进程数上限 `max_processes` |
 | `limits.maxSubtreeRssBytes` | `2147483648` | 子树 RSS 上限 `max_subtree_rss`（2 GiB） |
 | `limits.maxFds` | `4096` | 打开文件描述符上限 `max_fds` |
-| `read.maxWaitMs` | `900000` | `session.read` 的 `delay` / `lag` 上限（ms，15 分钟）；越界 `bad_request`，不静默钳制 |
+| `read.maxWait` | `900000` | `session.read` 的 `delay` / `lag` 上限（ms，15 分钟）；越界 `bad_request`，不静默钳制 |
 | `read.bufferBytes` | `4194304` | 每 session raw 环形缓冲（4 MiB）；被覆盖时 `session.read` 返回 `dropped:true` + 区间 |
 | `injection.cacheDir` | 空 | 注入产物内容寻址缓存目录；空 = `<config-dir>/artifacts`（见 §3.4） |
 | `injection.consent` | `"ask"` | 本地/远端共同默认授权：`ask`（缺 `allow_injection=true` 时返回 `consent_required`）/ `allow` / `deny` |
@@ -53,11 +53,11 @@
 - `TERMX_TOKEN`：覆盖 token 文件。
 - `TERMX_TOOL_LANG` / `TERMX_WEB_LANG`：语言。
 - `TERMX_WEB_PASSWORD`：覆盖 `web.password`（测试/临时用；插件仅在非空时转传给 service）。
-- 其余 service 调参（`TERMX_MAX_TERMINALS`、`TERMX_SSH_HISTORY_LIMIT`、`TERMX_CLIENT_IDLE_POLICY`、`TERMX_CLIENT_IDLE_TIMEOUT_MS`、`TERMX_INTERACTION_*`）由插件按配置转成 env 传给子进程。
+- 其余 service 调参（`TERMX_MAX_TERMINALS`、`TERMX_SSH_HISTORY_LIMIT`、`TERMX_CLIENT_IDLE_POLICY`、`TERMX_CLIENT_IDLE_TIMEOUT`、`TERMX_INTERACTION_*`）由插件按配置转成 env 传给子进程。
 - `TERMX_SSH_HISTORY_LIMIT`：SSH 连接历史条数上限，默认 `64`；`0` 表示禁用历史记录与列表。
-- `TERMX_CLIENT_IDLE_TIMEOUT_MS`：终端所属 `root_session_id` 无会话心跳的时长上限（毫秒），默认 `300000`（5 分钟），`0` 关闭；与按活动时间的 `idle_timeout` 独立。
+- `TERMX_CLIENT_IDLE_TIMEOUT`：终端所属 `root_session_id` 无会话心跳的时长上限（毫秒），默认 `300000`（5 分钟），`0` 关闭；与按活动时间的 `idle_timeout` 独立。
 - `TERMX_CLIENT_IDLE_POLICY`：到期策略，默认 `no_children`（仍有用户子进程则继续保活）；`any` 到期即终止；`never` 永不因无会话终止。
-- `TERMX_SESSION_TTL_MS`：会话心跳 TTL（毫秒），默认 `90000`（90 秒）；超过该时间未收到 `heartbeat {root_session_id}` 视为会话结束。
+- `TERMX_SESSION_TTL`：会话心跳 TTL（毫秒），默认 `90000`（90 秒）；超过该时间未收到 `heartbeat {root_session_id}` 视为会话结束。
 - 插件先合并顶层 `injection` 与 `local.injection` / `remote.injection`，再把远端生效值转成下面的 env。
 - `TERMX_REMOTE_INJECTION_CONSENT`：`ask`/`allow`/`deny`，默认 `ask`；非法值保留默认并 warn。
 - `TERMX_REMOTE_INJECTION_ROOT`：注入根目录，默认 `~/.termx`；设置后按 `<root>/bin/termx-helper` 与 `<root>/runtimes/{pwsh,bash,sh}` 重新派生路径。
@@ -173,7 +173,7 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 
 - **状态**：协议 v2 已冻结（`docs/specs/PROTOCOL.md`），**代码仍为 v1**；以下配置 M1 起生效，env 覆盖名待实现确认（沿用 §1 的 `limits.*` 由插件转传 service 的模式）。
 - **限额**：`limits.maxDepth` / `limits.maxSessions` / `limits.maxProcesses` / `limits.maxSubtreeRssBytes` / `limits.maxFds`（默认见 §1，与 `PROTOCOL.md` §5.3 一致）。超软阈值发 `resource_warning`；超硬上限 `depth_blocked` / `resource_blocked` **默认阻断**，`allow_depth` / `allow_resource` 显式授权且仅本次解除。
-- **等待上限**：`read.maxWaitMs`（默认 900000 ms）约束 `session.read` 的 `delay` / `lag` 与条件等待时长；越界返回 `bad_request` 并给出允许区间。
+- **等待上限**：`read.maxWait`（默认 900000 ms）约束 `session.read` 的 `delay` / `lag` 与条件等待时长；越界返回 `bad_request` 并给出允许区间。
 - **输出缓冲**：`read.bufferBytes`（默认 4 MiB）为每 session raw 环形缓冲；覆盖时 `session.read` 返回 `dropped:true` + 区间，不伪装连续。
 - **注入产物缓存**：
   - 路径：`injection.cacheDir`（空 = `<config-dir>/artifacts`）；按 `id + version + sha256` **内容寻址**布局。
@@ -193,8 +193,8 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 ### 跨会话迁移与心跳
 > `session.rebind` 的去留待实现确认（见 `docs/specs/PROTOCOL.md` §8.1）；本节按现有实现描述，M1 按 v2 调整。
 - `session.rebind` 把终端绑定键改到新的 `root_session_id` 后，**旧会话心跳不再保活该终端**；service 会清零 `clientless_since`，从下一轮 idle ticker 起按新会话是否存活重新计时。
-- 因此迁移到另一个 opencode 会话后，该会话必须持续发送 `heartbeat {root_session_id}`（插件按工具调用会话自动发送）；否则超过 `clientIdleTimeoutMs`（或 `session_ttl`）后终端会被 `client_timeout` 终止。
-- Web 手动迁移不会自动为目标会话发心跳：目标会话需由 opencode 插件侧活跃，或把 `limits.clientIdleTimeoutMs` 设为 `0` 关闭该检查。
+- 因此迁移到另一个 opencode 会话后，该会话必须持续发送 `heartbeat {root_session_id}`（插件按工具调用会话自动发送）；否则超过 `clientIdleTimeout`（或 `session_ttl`）后终端会被 `client_timeout` 终止。
+- Web 手动迁移不会自动为目标会话发心跳：目标会话需由 opencode 插件侧活跃，或把 `limits.clientIdleTimeout` 设为 `0` 关闭该检查。
 - Web 页面用「迁移…」弹窗完成同一操作：目标会话下拉来自 `session.list`（标记 live/终端数/当前会话），确认后调用 `session.rebind`，同样不会自动为目标会话发心跳。
 
 ## 5. 语言

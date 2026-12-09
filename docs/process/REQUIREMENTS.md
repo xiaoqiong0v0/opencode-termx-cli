@@ -15,7 +15,7 @@
 ## 2. 核心原则（不可违背）
 1. **服务拥有终端**：会话、PTY、进程树、缓冲、事件全部在 service；客户端不持有终端对象。
 2. **opencode 重启不杀终端**：客户端断开只是 `detach`，重连按 `terminal_id` re-attach。
-3. **默认按活动时间永不超时**：`idle_timeout = 0`；配正数时行为必须显式（`detach` 或 `terminate`）。另有**无存活 opencode 会话超时**：默认 **5 分钟**（`TERMX_CLIENT_IDLE_TIMEOUT_MS` 覆盖，`0` 关闭），以 `root_session_id` 的会话心跳为准（TTL 90s）；默认策略 `no_children`：到期时仍有用户子进程则继续保活，子进程退出后重新计时；`any` 到期即终止；`never` 永不因无会话终止。Web/终端附着不参与保活。
+3. **默认按活动时间永不超时**：`idle_timeout = 0`；配正数时行为必须显式（`detach` 或 `terminate`）。另有**无存活 opencode 会话超时**：默认 **5 分钟**（`TERMX_CLIENT_IDLE_TIMEOUT` 覆盖，`0` 关闭），以 `root_session_id` 的会话心跳为准（TTL 90s）；默认策略 `no_children`：到期时仍有用户子进程则继续保活，子进程退出后重新计时；`any` 到期即终止；`never` 永不因无会话终止。Web/终端附着不参与保活。
 4. **进程状态优先**：退出/信号以 OS wait/进程状态为准；文本提示符只辅助交互判定。
 5. **PTY 只是字节通道**：直接绑 Linux PTY / Windows ConPTY；VT/ANSI 解析、屏幕缓冲、键盘编码、前台进程组、事件状态机自研。
 6. **控制终端隔离**：service 不继承 opencode 的 stdin/stdout/控制终端。
@@ -55,7 +55,7 @@
 - FR-S2 `attach`/`detach` 为客户端动作，支持同一终端多客户端；输入冲突用 `claim`/`release` 的 owner/lease 解决（同一时刻单一 lease owner，`force` 可抢占）。
 - FR-S3 `detach` 仅断开该客户端，不杀终端；`terminate` 杀进程树并落终态；`prune` 清理终态/孤儿。
 - FR-S4 `idle_timeout` 默认 0；正数时按配置 `detach`/`terminate`，事件可区分。
-- FR-S4b 无存活 opencode 会话默认 **5 分钟** → 按 `no_children` 策略处理（仍有用户子进程则续期，否则终止并杀进程树），终止事件 `interrupted{signal:"SIGTERM", source:"client_timeout"}`；`TERMX_CLIENT_IDLE_TIMEOUT_MS=0` 关闭，`TERMX_CLIENT_IDLE_POLICY=never|no_children|any` 可切换；会话心跳 TTL 默认 90s。与 `idle_timeout` 独立。
+- FR-S4b 无存活 opencode 会话默认 **5 分钟** → 按 `no_children` 策略处理（仍有用户子进程则续期，否则终止并杀进程树），终止事件 `interrupted{signal:"SIGTERM", source:"client_timeout"}`；`TERMX_CLIENT_IDLE_TIMEOUT=0` 关闭，`TERMX_CLIENT_IDLE_POLICY=never|no_children|any` 可切换；会话心跳 TTL 默认 90s。与 `idle_timeout` 独立。
 - FR-S5 `prune` 清理已终态/孤儿会话（默认按最后活动时间）；设最大会话数与资源上限。
 - FR-S6 会话键为 `(root_session_id, name)`（主会话 id + 会话名称）；`terminal_id` 为内部全局唯一标识。同名且无 `--force` 时拒绝并返回说明；带 `--force` 时覆盖（终止旧同名终端后新建）。
 

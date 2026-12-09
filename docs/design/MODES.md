@@ -74,7 +74,7 @@
 1. 原生模式下调用 `exec` / `transcript` / `read --last` 返回明确“不支持”错误，不静默降级。
 2. 原生模式结果中**不出现** `best_effort` / `incomplete` / `interactive` 字段或标记。
 3. `read --since` 连续两次读取能正确拼接出完整输出；丢弃时返回 `dropped=true` 与区间。
-4. `--wait-ms` 只延迟，不改变数据；`--wait-for-change` 在无新数据时按超时返回 `changed=false`。
+4. `--delay` 只延迟、不改变数据；`--lag` 在无新数据时按上限超时返回 `changed=false`。
 5. `send` 原样写入，不做 CRLF 归一、不加回车。
 6. 注入模式：`exit 7` 得到 `exit_code=7` 且无 `best_effort`；`transcript` 精确记录；嵌套层可见。
 

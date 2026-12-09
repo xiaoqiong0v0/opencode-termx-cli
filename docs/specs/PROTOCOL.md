@@ -84,6 +84,7 @@
 - `id` 由客户端生成，同一连接内唯一，用于配对请求/响应。
 - 事件无 `id`；以 `session_id` + `seq` 定位。
 - 时间戳 `ts` 为 RFC3339 UTC。
+- **时间单位统一为毫秒（ms），字段/参数名不带单位后缀**（`timeout`、`older_than`、`delay`、`lag` 等）；文档与帮助中只写“单位 ms”，不得出现 `_ms`/`Ms` 后缀，避免模型误判其它参数为秒。
 - 每个 text frame 一个 JSON；不用长连接分帧拼接。
 - **连接级错误帧**：无法归属到具体请求时发送 `{ "id": "", "ok": false, "error": {...} }`；客户端以 `id` 是否为空区分「连接级错误」与「请求响应」。订阅队列溢出复用该形状：先发 `id:""`、`code:"limit_exceeded"`、`retryable:true`，随后关闭连接；客户端视为连接级失败，重连后按游标补齐。未来连接级错误同样 `id` 留空，不引入独立 close reason。
 
@@ -217,7 +218,7 @@
 | --- | --- | --- |
 | `session.create` | `parent_session_id?` / `parent_path?`, `runtime_mode`, `runtime?{id}`, `cmd?/args?`, `ssh?`, `docker?`, `name?`, `cols?/rows?`, `allow_depth?`, `allow_injection?` | `{ session, warnings }` |
 | `session.tree` | `root_session_id?`, `states?` | `{ sessions, limits }` |
-| `session.prune` | `states?`, `older_than_ms?` | `{ pruned }`（仅清理终态会话；不影响运行中会话） |
+| `session.prune` | `states?`, `older_than?` | `{ pruned }`（仅清理终态会话；不影响运行中会话） |
 | `session.status` | `session_id` | `Session` |
 | `session.resources` | `session_id?`, `subtree?` | `{ resources, limits }` |
 | `session.attach` / `session.detach` | `session_id`, `view? ("events"\|"screen")`, `resume_from_seq?` | `{ session, seq, cursor, snapshot? }` |
@@ -244,14 +245,14 @@ native 调用一律返回 `unsupported_in_native`，不静默降级（见 §7.1�
 
 | 方法 | 参数 | 返回 |
 | --- | --- | --- |
-| `session.exec` | `session_id`, `command`, `timeout_ms?`（0–900000，默认取配置） | `{ command_id, status, output, exit_code?, incomplete?, timed_out }` |
+| `session.exec` | `session_id`, `command`, `timeout?`（0–900000，默认取配置） | `{ command_id, status, output, exit_code?, incomplete?, timed_out }` |
 | `session.transcript` | `session_id`, `limit?`, `command_id?` | `{ commands: [CommandRecord] }` |
 | `session.read --last <n>` | 见 §8.4 | 见 §8.4 |
 
 - `session.exec`：服务端完成「发送 + 有界等待 + 返回记录」，边界由事件决定；`timed_out=true` 时返回 `command_id`，客户端可继续用 `transcript`/`read` 查询；**不得伪造 `exit_code`，精确路径不得带 `best_effort`**。
 - `session.transcript`：按命令读取记录（`command_id` / `command` / `started_at` / `ended_at` / `status` / 清洗后 `output` / `exit_code` / `source` / `incomplete?` / `interactive?`）；`limit` 缺省返回最近 N 条（N 由配置）。
 - `session.read --last <n>`：按命令读取输出（见 §8.4 的互斥规则）。
-- `session.wait`：**不提供**；等待语义由 `session.read --diff --lag` / `session.exec --timeout_ms` 表达，避免第二套等待机制。
+- `session.wait`：**不提供**；等待语义由 `session.read --diff --lag` / `session.exec --timeout` 表达，避免第二套等待机制。
 
 ### 8.4 `session.read` 语义
 

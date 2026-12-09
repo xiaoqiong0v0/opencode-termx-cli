@@ -34,7 +34,7 @@ D  -> 命令结束，使用 C 的 command-id
 
 ## 模型输出
 
-`exec` 默认提交后最多同步等待 `exec.timeoutMs`（默认 5s，可用 `--timeout ms` 覆盖；`--async` 立即返回）。`-w` 已移除。
+`exec` 默认提交后最多同步等待 `exec.timeout`（默认 5s，可用 `--timeout ms` 覆盖；`--async` 立即返回）。`-w` 已移除。
 
 完成判定：transcript 代次推进、最后一条就是本次发送的命令（文本一致，且命令数增加或 `started_at` 变化，避免同名上一条/被 `X` 撤销的 pending 冒充），且 `status != "running"`；`O` 来源终端只由 `D` 结束（静默判定不生效），cmd/SSH/旧路径的静默判定（`best_effort=true`）仍算完成，否则没有真实 `D` 的路径只能等到超时。
 
@@ -50,7 +50,7 @@ D  -> 命令结束，使用 C 的 command-id
 
 `read` 默认只读当前/最后一条命令：
 
-- busy 时先最多等待 `exec.timeoutMs`（`--timeout ms` 覆盖），完成则直接返回结果；
+- busy 时先最多等待 `exec.timeout`（`--timeout ms` 覆盖），完成则直接返回结果；
 - 仍 busy 且未显式 `-s buffer`：只返回 `[termx read] ... state=busy` 状态首行，不给 buffer 快照；
 - `-s buffer`：显式读取当前命令实时快照；空闲时回退到最后一条已完成命令；
 - `-s history`：读最后一条已完成命令；busy 时返回 `source=history state=busy note=completed-only` 首行 + 最后一条已完成命令的输出（没有则本地化「暂时没有输出。」），绝不把运行中命令当结果；
