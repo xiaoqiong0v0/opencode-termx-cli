@@ -1,0 +1,90 @@
+# 项目状态与能力矩阵
+
+- 更新：2026-11-18（master `9c642d8` 之后；docker 纯 PTY 版为未提交的工作区改动）
+- 用途：一眼看清「什么算完美、哪些已达到、哪些还有问题」，作为逐项分析的基线。
+
+## 1. 完美判定标准（不可含糊）
+
+一条能力算「完美」，必须同时满足：
+
+1. **命令边界**来自 shell/宿主事件或 OS 事实（fork/wait），不是输出文本、提示符或静默推断。
+2. **退出码/信号**来自 wait/事件，不伪造；无法确定时必须缺省并显式降级。
+3. **输出归属**由边界界定：A→D 之间的全部输出属于该命令，不靠尾段猜测。
+4. **降级必须显式**：任何 `best_effort`/推断路径都要在协议与客户端明示，不能静默伪装成精确。
+5. **不修改用户全局配置**（不改 `~/.bashrc`、不抢占 `PROMPT_COMMAND`/`DEBUG` 等 shell 全局变量）。
+
+推论：
+
+- 「用 rc/PROMPT_COMMAND 钩子发事件」只能算 best-effort，不算完美（变量会被用户配置/框架覆盖）。
+- 「靠静默超时判定完成」不算完美（只在无法拥有 wait 的 raw 路径作为显式降级）。
+- 要做到完美，必须由 termx 控制的执行体发事件：源码补丁的受管 shell（如 `termx-pwsh`）或拥有 wait 的自有执行循环。
+
+## 2. 能力矩阵
+
+### 2.1 完美（事件/OS 驱动）
+
+| 能力 | 依据 |
+|---|---|
+| 本地 `termx-pwsh` 命令边界/退出码 | 宿主源码补丁发 `A/B/C/D/O`（`terminals/termx-pwsh`、`ConsoleHostShellEvents.cs`） |
+| `O` 权威输出、PTY 仅显示 | `server.rs` transcript 分流 + `output_from_events` |
+| 混合 host+native 的 `incomplete` | settle 覆盖比对 + 证据保留（`cb5bc11`） |
+| 迟到输出归因 | `last_ended` + 5s 本地时钟宽限窗 + pre-command 暂存（`cb5bc11`） |
+| 进程监督（组/前台 pgrp/树/信号/中断/终态） | `termx-proc`，OS 级 |
+| 生命周期/attach/detach/idle、事件唯一终态 | `registry.rs` / `PROTOCOL.md` |
+| SSH + helper + `termx-pwsh` 的远端 `O` 事件 | `1509daa` |
+| exec/read 契约、payload、`--last` 总预算 | 已提交（`407f56f` 等） |
+
+### 2.2 部分（有真实状态，但边界或语义不完美）
+
+| 能力 | 问题 |
+|---|---|
+| 普通 `bash/sh`（本地、SSH、容器） | 无事件源，边界靠 1s 静默 → `best_effort` |
+| `waiting_input` 对非受管程序 | 启发式（前台 pgrp/静默），带 confidence，不是精确事件 |
+| `termx-pwsh` 的 `Read-Host` | 提示/输入回显计入 `O`；只有 `interactive` 弱标记，无文本过滤 |
+| 宽限窗内交互回显 | 可能被计入上一条命令（有界，方向保守） |
+
+### 2.3 缺口（不满足完美标准）
+
+| 缺口 | 说明 |
+|---|---|
+| 受管 Linux shell | `termx-bash` 只有 ID 识别与 runtime catalog 占位，**无实现**；Linux 侧没有事件源 |
+| docker exec | 当前只有纯 PTY（工作区未提交）：`best_effort`、无精确 exit code、无 `O` 事件 |
+| 容器内 helper 注入 | 未实现（helper 的容器内 PTY 重定向内核已具备） |
+| 无超时路径 | raw 路径仍用 1s/5s；只有切到受管 shell/自有循环才能移除 |
+| 受管 shell 的许可/构建/分发方案 | 未决策（bash=GPLv3，需评估 zsh/dash 或自研） |
+
+## 3. `termx-pwsh` 专项分析（逐项）
+
+### 3.1 事件链路
+
+- 宿主：`C`（开始）/`O`（host 输出）/`D`（结束+exit code）在同一 `_commandLock` 内入队，`D` 前等 O 队列 drain（2s 上限）；队列满丢弃并置 `dropped`。
+- service：`apply_event` 按 command-id+代次绑定；`O` 追加输出；`D` 结束并写真实 exit code；`dropped` → 不可逆 `incomplete`。
+- transcript：`O` 为权威，PTY 只做兜底比对；混合/native 未覆盖行 → `incomplete`。
+
+### 3.2 已达到完美
+
+- 命令边界与退出码：事件 + wait 语义，不靠文本。
+- 输出归属：`O` 文本 + A→D 兜底比对，无双写（`late_event_output_not_duplicated_with_fallback`）。
+- 迟到事件：`last_ended` 归因、5s 本地时钟宽限窗、pre-command 暂存（e2e 5/5）。
+- 竞态：C# drain 在锁内；settle 保留证据，迟到 prompt 块不能撤销 `incomplete`。
+
+### 3.3 仍不完美
+
+| 项 | 现状 | 影响 |
+|---|---|---|
+| `Read-Host` 提示/输入回显 | 作为 `O` 记录，仅带 `interactive=true` | 输出含交互噪声；模型需自行忽略 |
+| 宽限窗内回显 | 可能多标 `incomplete`（无 O 时可能落入上一条 output） | 有界、方向保守 |
+| TUI/脱离 console | 不承诺文本 | 设计边界（`HOST_OUTPUT_EVENTS.md`） |
+| 远端 pwsh 的 native 尾段 | 屏障失败且已有 O 时可能静默缺失 | 保守取舍，已在 `ASYNC.md #35` 标注 |
+
+### 3.4 结论
+
+`termx-pwsh` 的「边界/退出码/输出归属」达到完美标准；「交互提示文本语义」属于部分。它的可靠性来自**源码补丁 + 带外事件**，这正是 Linux/容器要达到同级所必须复制的模式（受管 shell），而不是 rc 钩子或 in-band 猜测。
+
+## 4. 下一步（待决策）
+
+1. **两种模式契约**：见 `docs/design/MODES.md`——原生（raw，只输入/读取，不做完成/交互判断，无 `best_effort`/`incomplete`）与注入（structured，事件驱动）。
+2. **会话树/嵌套方案**：见 `docs/design/SESSION_TREE.md`（relay + 独立会话 + 层级/资源可见 + 逐层警告），待确认后并入协议。
+3. 受管 Linux shell 底座：fork bash（GPLv3）/ fork zsh-dash（许可友好）/ 自研执行循环。
+4. 容器：helper（容器内 PTY 重定向）+ 受管 shell 注入；注入默认策略 A（拒绝）/ B（允许）。
+5. 当前 docker 纯 PTY 改动：提交并明确标注为「显式降级路径」。

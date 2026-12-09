@@ -2,7 +2,7 @@
 
 用 Rust 重写终端会话/进程监督层的独立项目，目标是为本地终端与 SSH 终端提供**真实进程状态**、**精确退出/中断**和**交互事件**，而不是依赖输出文本中的完成标记。
 
-> 当前状态：**M0–M6 已完成**——协议、service（WS/token/hello）、本地 PTY/stdio、交互识别、`termx-client`/`termx-cli`、SSH（russh）与 `termx-helper` 分发/回退均已落地；Windows/WSL 与真实 SSH 容器测试通过。先读 `docs/process/REQUIREMENTS.md`、`docs/specs/PROTOCOL.md` 与 `docs/design/ADAPTER.md`。
+> 当前状态：**M0–M6 已完成**（协议、service、本地 PTY/stdio、交互识别、客户端、SSH + helper）；M6 之后已增量落地：exec/read 有界契约、pwsh 宿主输出事件与 `incomplete`/`interactive` 语义、远端 `O` 事件转发、`read --last` 总预算、e2e 固化进 `scripts/`。当前缺口与能力矩阵见 `docs/process/STATUS.md`。
 
 > 架构：**中心化 termx service**。终端归服务所有；opencode 模型/Web/CLI 都是客户端，经**本机 WebSocket（环回）+ token** 访问。opencode 会话重启只 detach，不杀终端。
 
@@ -19,6 +19,7 @@
 - 生命周期：默认 `idle_timeout=0`（永不超时）；opencode 会话重启只 detach，不中断终端；用户可配置超时/显式断开。
 
 ## 文档
+- `docs/process/STATUS.md`：完美判定标准、能力矩阵（完美/部分/缺口）、`termx-pwsh` 专项分析与后续决策。
 - `docs/process/REQUIREMENTS.md`：目标、场景、范围冻结、功能/非功能需求、决策记录（已确认）、可测验收。
 - `docs/specs/PROTOCOL.md`：**术语/状态/事件/RPC 的唯一权威**（传输、鉴权、序号/游标、背压、错误码、版本）。
 - `docs/process/DEV_PLAN.md`：技术选型、crate 结构、里程碑 M0–M6、门禁、测试策略、风险。

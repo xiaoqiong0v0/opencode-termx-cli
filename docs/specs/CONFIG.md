@@ -137,7 +137,9 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 }
 ```
 
-- 结构化事件 runtime：`termx-pwsh`、`termx-bash`。只有这两个 ID 的本地 PTY 会创建带外事件通道；直接启动的 `bash`/`sh`/`pwsh` 仍是 raw-only。
+> 上面是 catalog 形状示例：`termx-pwsh` 为已实现产物；`termx-bash` 条目是预留 ID，当前没有对应二进制，配置后也等同 raw-only。
+
+- 结构化事件 runtime ID：`termx-pwsh` 已实现（源码补丁发带外事件）；`termx-bash` 为**预留 ID**（catalog 可识别，但没有对应实现，使用它等同 raw-only）。直接启动的 `bash`/`sh`/`pwsh` 仍是 raw-only。
 - `bin` 必须是 `runtimes/` 下的相对路径；拒绝绝对路径、`..`、盘符前缀与 symlink 越界。
 - 启动前检查文件存在且可执行；Windows 按 `.exe/.cmd/.bat/.com`，Unix 检查执行位。
 - `platform` / `arch` 与 `std::env::consts` 对齐：`windows|linux|macos`、`x86_64|aarch64`。

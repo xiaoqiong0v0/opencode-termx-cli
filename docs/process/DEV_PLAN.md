@@ -1,7 +1,7 @@
 # 开发计划：opencode-termx-cli
 
 日期：2026-11-02
-状态：**M0–M6 已实现并通过 Windows/WSL + 真实 SSH 容器测试**
+状态：**M0–M6 已实现并通过 Windows/WSL + 真实 SSH 容器测试**；M6 后的增量（exec/read 契约、pwsh 输出事件、远端 O 转发、e2e、`read --last` 预算）见 `STATUS.md` 与 git 历史。
 依赖：`docs/process/REQUIREMENTS.md`（范围/验收）、`docs/specs/PROTOCOL.md`（协议权威）
 
 ## 1. 原则
