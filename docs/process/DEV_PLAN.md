@@ -1,5 +1,7 @@
 # 开发计划：opencode-termx-cli
 
+> 历史文档（v1）：仅作背景记录，v2 契约以 docs/specs/PROTOCOL.md 为准；文中 root_session_id/admin/heartbeat/best_effort 等概念已废弃。
+
 日期：2026-11-02
 状态：**M0–M6 已实现并通过 Windows/WSL + 真实 SSH 容器测试**；M6 后的增量（exec/read 契约、pwsh 输出事件、远端 O 转发、e2e、`read --last` 预算）见 `STATUS.md` 与 git 历史。
 依赖：`docs/process/REQUIREMENTS.md`（范围/验收）、`docs/specs/PROTOCOL.md`（协议权威）

@@ -38,7 +38,7 @@
 6. **控制终端隔离**：service 不继承 opencode 的 stdin/stdout/控制终端；所有 I/O 走协议，避免 node-pty 式 TUI 污染。
 7. **进程状态优先**：exit/signal 以 OS wait/进程状态为准；文本提示符只辅助交互，不作为主完成判据。
 8. **PTY 只是字节通道**：Linux 直接 `/dev/ptmx` + termios/ioctl；Windows 直接 ConPTY + Job Object；屏幕状态由自研 emulator 维护。
-9. **两种连接模式**：`pty`（终端/全屏程序）与 `stdio`（普通程序管道）；不强行给普通程序造 TTY。
+9. **两种 I/O 形态**：`tty=true`（PTY：终端/全屏程序，可 resize）与 `tty=false`（管道：普通程序，无 TTY）；不强行给普通程序造 TTY。
 10. **终态唯一**：`exited`/`interrupted`/`error` 只发一次；service 重启也必须让客户端收敛。
 
 ## 3. 会话生命周期

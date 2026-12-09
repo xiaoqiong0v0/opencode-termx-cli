@@ -50,19 +50,22 @@ D  -> 命令结束，使用 C 的 command-id
 
 `read` 默认只读当前/最后一条命令：
 
-- busy 时先最多等待 `exec.timeout`（`--timeout ms` 覆盖），完成则直接返回结果；
-- 仍 busy 且未显式 `-s buffer`：只返回 `[termx read] ... state=busy` 状态首行，不给 buffer 快照；
-- `-s buffer`：显式读取当前命令实时快照；空闲时回退到最后一条已完成命令；
-- `-s history`：读最后一条已完成命令；busy 时返回 `source=history state=busy note=completed-only` 首行 + 最后一条已完成命令的输出（没有则本地化「暂时没有输出。」），绝不把运行中命令当结果；
-- 正常 idle 结果只返回输出正文（`--includeCommand` 可在前面加 `$ command`），空输出返回本地化「暂时没有输出。」；
-- busy/超时/error/`best_effort` 才显示 `[termx read] terminal=... source=... state=... note=...` 首行，空行后是输出/快照；失败判定（`error`/`interrupted`/非零退出码）优先于 `best_effort`；
-- `-s` 与旧 `--cursor/--max-bytes/--tail-lines/--tail-chars` 互斥：同时给出直接报参数冲突，不静默忽略 `-s`。
+- busy 时先最多等待 `exec.timeout`，完成则直接返回结果；
+- 仍 busy 且未显式 `--source`：只返回 `[termx read] ... state=busy` 状态首行，不给 buffer 快照；
+- `--source buffer`：显式读取当前命令实时快照；空闲时回退到最后一条已完成命令；
+- `--source history`：读最后一条已完成命令；busy 时返回 `source=history state=busy note=completed-only` 首行 + 最后一条已完成命令的输出（没有则本地化「暂时没有输出。」），绝不把运行中命令当结果；
+- 正常 idle 结果只返回输出正文，空输出返回本地化「暂时没有输出。」；
+- busy/超时/error/`best_effort` 才显示 `[termx read] terminal=... source=... state=... note=...` 首行，空行后是输出/快照；失败判定（`error`/`interrupted`/非零退出码）优先于 `best_effort`。
 
-`read` 不再合并多条历史命令，也不再默认返回 cursor 或浏览器 URL；旧 `--cursor/--max-bytes/--tail-lines/--tail-chars` 仍保留为显式读取路径（不能与 `-s` 混用）。
+`read` 不再合并多条历史命令，也不再默认返回 cursor 或浏览器 URL；按命令收集结果用 `transcript --limit N`。
+
+## 一次性 `session.run`
+
+`session.run`（native 一次性执行，`PROTOCOL.md` §8.6）不经 `C/O/D` 事件，也不进 transcript：服务端直接收集 `stdout`/`stderr`，各 **64 KiB** 上限，任一超限 `truncated=true`（保留前段，不伪造其余输出）；等待进程 `exited` 返回真实 `exit_code`/`signal`；`timeout`（默认 120000 ms，禁止 0，上限 900000）到时杀整个进程树并终止会话、返回 `timed_out=true` + 已产生输出。正常/超时结束都默认**自动删除会话**，`keep=true` 才保留并返回 `session_id`。
 
 ## 已知限制
 
-- 宿主事件队列是有界的（`BlockingCollection` 容量 1024）。队列满时 `TryAdd` 失败并丢弃该帧（含 O 文本），不阻塞提示符、也不无限增长；宿主在下一条 `D` 上带 `dropped=true`，service 把该命令标记为 `incomplete=true`。极端突发输出仍可能缺少尾部文本，可通过 `terminal.read` 的 PTY raw 流补看。事件管道断开后 `_pendingOutput` 在 `Run()` 退出时清零并唤醒 drain 等待者，后续命令不再空等满 2s。
+- 宿主事件队列是有界的（`BlockingCollection` 容量 1024）。队列满时 `TryAdd` 失败并丢弃该帧（含 O 文本），不阻塞提示符、也不无限增长；宿主在下一条 `D` 上带 `dropped=true`，service 把该命令标记为 `incomplete=true`。极端突发输出仍可能缺少尾部文本，可通过 `session.read` 的 PTY raw 流补看。事件管道断开后 `_pendingOutput` 在 `Run()` 退出时清零并唤醒 drain 等待者，后续命令不再空等满 2s。
 - `D` 的 O 队列 drain 最多等 2s，并且与入队 `D` 一起在 `_commandLock` 内完成：其他线程不能在 drain 后、D 前再入队 O；超时只影响顺序保证，D 仍会入队，个别 O 帧可能晚于 D 到达。service 在 `D` 清空 active 后保留 `last_ended`（command-id + 代次），迟到的 `O` 按 command-id 匹配它受控写入刚结束的命令，下一条 `C`/`X` 清空 `last_ended` 锁死归因边界。
 - service 侧 PTY 顺序屏障失败/超时只记录警告并仍然应用 `D`：命令边界与退出码不丢；该命令仅在还没有 `O`（`event_output_seen=false`）时标记 `incomplete=true`，宿主命令 `O` 已覆盖输出时不误标。`D` 后迟到的 `O`/PTY 兜底（`termx-pwsh` 的 `allow_late_output`）受控追加后重估 `incomplete`：无 `dropped`、无 PTY 溢出、且 `O` 覆盖全部可见 PTY 兜底行时才清。
 - 命令执行中的交互输入（如 `Read-Host` 的提示与按键回显）仍在 active id 内，会作为 `O` 记录；它们属于该命令的可见输出，不是独立 prompt。等待输入判定命中时该命令带 `interactive=true`（弱语义，不做文本过滤）。
@@ -72,7 +75,7 @@ D  -> 命令结束，使用 C 的 command-id
 ## 已知残余风险（不伪造状态）
 
 - 混合 host + native、宿主队列丢弃、屏障失败/超时都会把命令标记为 `incomplete=true`，表示 transcript 文本**可能不完整**；不写 `best_effort`、不伪造退出码，命令状态仍来自真实 `D`。
-- 需要完整文本时以 PTY raw 流（`terminal.read`）为准，它保留 xterm 实际收到的字节。
+- 需要完整文本时以 PTY raw 流（`session.read`）为准，它保留 xterm 实际收到的字节。
 
 ## 范围
 

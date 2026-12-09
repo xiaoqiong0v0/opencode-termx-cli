@@ -1,5 +1,7 @@
 # scripts 工具索引
 
+> e2e 脚本当前按 v1 CLI 编写；v2 CLI 契约为 `-s/--session` 定位、`-n/--lines` 行数、`transcript --limit`，实现切换后需同步脚本（见 `docs/specs/PROTOCOL.md`）。
+
 | 工具 | 用途 | 用法 | 依赖 |
 | --- | --- | --- | --- |
 | `build-opencode-plugin.mjs` | 把插件源码构建到 opencode 自动发现目录（`.opencode/plugins`） | `node scripts/build-opencode-plugin.mjs` | node（依赖插件目录内 esbuild） |

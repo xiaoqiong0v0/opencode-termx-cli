@@ -1,5 +1,7 @@
 # termx 框架重构方案：Runtime 自带 + 下拉选择
 
+> 历史文档（v1）：仅作背景记录，v2 契约以 docs/specs/PROTOCOL.md 为准；文中 root_session_id/admin/heartbeat/best_effort 等概念已废弃。
+
 > 状态：设计提案，未改代码目录。目标是把“从 PTY 猜测语义”改成“运行时自己上报语义”。
 >
 > P1 已落地最小闭环：`crates/termx-runtime` 读取 `<config_dir>/runtimes/index.json`，服务端提供只读 `runtime.list`，`terminal.create.runtime_id` 解析 manifest 的 `bin/args`；Web 新建终端与 `termx-cli local --runtime` 已接入。**不下载、不远程传输**，只使用本机已有文件。

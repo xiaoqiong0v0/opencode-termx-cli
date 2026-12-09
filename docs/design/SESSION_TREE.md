@@ -8,7 +8,7 @@
 
 每个交互终端是一个 **session**；session 可以嵌套，形成会话树。要求：
 
-- 任意层嵌套，每层都是**独立 PTY + 独立事件端点 + 独立 token + `parent_session_id`**
+- 任意层嵌套，每层都是**独立 PTY + 独立事件端点 + 独立 token + `parent`**
 - 命令边界/退出码/信号/输出归属来自 OS 或带外事件，不做文本或超时猜测
 - **层级与资源始终可见**：模型与 UI 都能看到当前 depth、parent、路径与资源占用
 - **每新增一层都产生显式警告**；达到硬上限时显式阻断（需授权才能继续）
@@ -30,7 +30,7 @@ manager（每台目标机一个）
       session C PTY-C endpoint-C token-C  parent=B    depth=2
 ```
 
-- 每个 session：独立 PTY、独立事件端点与 token、`parent_session_id`、`depth`、`path`（如 `A/B/C`）
+- 每个 session：独立 PTY、独立事件端点与 token、`parent`、`depth`、`path`（如 `A/B/C`）
 - 事件统一带 `session_id`；命令 id 在 session 内唯一；转录按 session 树组织
 - token 作用域：每个 session 只能写入自己的事件流；父 token 不能被继承用于写父会话
 - 层数不设人为上限，但必须有资源护栏（见 §5.3）
@@ -50,7 +50,7 @@ manager（每台目标机一个）
 ```
 外层 shell ──fork/exec──▶ termx-relay
                             ├─ 申请新 PTY
-                            ├─ spawn 受管程序（token + parent_session_id）
+                            ├─ spawn 受管程序（token + parent）
                             └─ 双向转发字节 + 转发 SIGWINCH/SIGINT/SIGTERM + 回传 exit code
 ```
 
@@ -76,11 +76,12 @@ manager（每台目标机一个）
 | 字段 | 说明 |
 |---|---|
 | `session_id` | 全局唯一 |
-| `parent_session_id` | 父会话；入口为 null |
+| `parent` | 父会话；入口为 null |
 | `depth` | 0 = 入口；每嵌套一层 +1 |
 | `path` | 人类可读路径（如 `work/1/2`） |
-| `state` | running / waiting_input / exited / interrupted / error |
-| `runtime` | 受管程序 id/version/sha256/source（injected/native） |
+| `state` | created（phase=artifact\|spawn）/ running / waiting_input（仅 injected） / exited / interrupted / error |
+| `tty` | I/O 形态：`true` = PTY（可 resize/TUI），`false` = 管道（无 TTY） |
+| `runtime` | 受管程序 id/version/sha256/source（`id` 非空 = injected，缺失 = native） |
 
 展示位置：`session.tree` / `session.status` RPC、UI 面包屑与树视图、模型工具输出。
 
@@ -118,7 +119,8 @@ manager 级汇总：`total_sessions` / `total_pty` / `total_processes` / `total_
 ## 6. 协议要点（已并入 `PROTOCOL.md` v2，以该文件为准）
 
 ```text
-session.create(parent_session_id?, runtime, allow_depth?, ...) -> { session, warnings[] }
+session.create(parent?, tty?, runtime_id?, allow_depth?, ...) -> { session, warnings[] }
+session.run(parent?, tty?, cmd, args?, cwd?, env?, timeout?, keep?) -> { stdout, stderr, exit_code?, signal?, timed_out, truncated, session_id? }
 session.tree() -> { sessions: [SessionInfo], limits }
 session.status(session_id) -> SessionInfo
 session.resources(session_id? | subtree=true) -> ResourceSnapshot
@@ -127,7 +129,7 @@ session.attach(session_id) / session.terminate(session_id, subtree?)
 
 ```text
 SessionInfo {
-  session_id, parent_session_id?, depth, path, state,
+  session_id, parent?, depth, path, state, tty,
   runtime { id, version, sha256, source },
   resources { pty, processes, rss_bytes, fds, children },
   warnings[]
@@ -138,14 +140,15 @@ SessionInfo {
 ```
 
 - 所有事件带 `session_id`；命令事件带 `session_id + command_id`
-- 寻址：`session_id` 或路径；`exec/read/send` 作用于指定 session（默认当前焦点）
+- 寻址：必须显式给出 `session_id` 或 `path`（无隐式焦点）；`exec`/`read`/`send` 作用于指定 session；`read` 默认最后 100 行（`-n/--lines`），另有 `--diff`/`--grep`/`--delay`/`--lag`/`--text`/`--source buffer|history`
 
 ## 7. 注入与授权
 
-- `runtime_mode`: `native` | `injected`（见 `STATUS.md`）
+- 模式判定：`tty` 决定 I/O 形态（`true` = PTY / `false` = 管道）；`runtime_id` 是否存在决定是否注入（无 → native；有 → injected，需 `allow_injection` 且 `tty` 为 true）（见 `docs/process/STATUS.md`）
+- 创建入口（CLI）：`local [<cmd>...]` / `ssh <user@host[:port]>` / `docker <container> [--shell sh]`（均 `--tty/--no-tty`、`--runtime ID` + `--allow-injection`）/ `run "<cmd>" [--parent <id|path>] [--tty|--no-tty] [--timeout 120000] [-c/--cwd] [--env K=V] [--keep]`（一次性 native，默认管道、结束默认自动删除会话）；新会话名一律 `--name <path段>`（默认 `default`），已有会话一律 `-s, --session <id|path>` 定位
 - 注入写目标（本地/SSH/容器）必须显式授权：模型发起需审批，UI 发起展示警告后执行
 - 产物按 `id + version + sha256` 内容寻址缓存；提供清理入口；清理不触碰运行中会话
-- 注入失败必须显式：报错或降级为 `native` 并标 `best_effort`，不得伪装
+- 注入失败必须显式：报错，或降级为 `native` 并附 `injection_*` 错误/警告，不得伪装
 
 ## 8. 失败与降级
 
@@ -153,7 +156,7 @@ SessionInfo {
 |---|---|
 | relay 崩溃/异常退出 | 终止子树、发 `error`/`interrupted` 终态、清理 token/端点 |
 | manager 断线/重启 | 客户端明确收到状态；不静默悬挂 |
-| 注入失败（只读/noexec/架构不符） | 显式错误 + 可选降级 native（标 `best_effort`） |
+| 注入失败（只读/noexec/架构不符） | 显式错误 + 可选降级 native（附 `injection_*`） |
 | 资源超限 | 阻断新会话/新层，显式原因；不杀已有会话 |
 
 ## 9. 验收标准（确认后作为实现门禁）
@@ -162,8 +165,8 @@ SessionInfo {
 2. 超软阈值发 `resource_warning`（模型工具输出可见）；超硬上限返回 `blocked` 并给出解除方式。
 3. relay：3 层嵌套下 `exit 7` 逐层回传 7；`Ctrl-C` 只影响当前 session；`resize` 沿链传播；`vim`/`python` REPL 正常。
 4. 断线/崩溃后无孤儿进程与残留端点；token 不可跨会话写。
-5. 注入失败时错误明确且不静默降级；降级时 `best_effort` 在模型与 UI 可见。
-6. 原生模式（不注入）：`send + read`（tail/差异）可用，结果标 `best_effort`；不连事件通道。
+5. 注入失败时错误明确且不静默降级；降级为 native 必须显式（`injection_*` 在模型与 UI 可见）。
+6. 原生模式（不注入）：`send + read`（默认最后 100 行（`-n/--lines`），或 `--diff`/`--grep`）可用，不产生任何推断标记；不连事件通道。
 
 ## 10. 风险与未决
 

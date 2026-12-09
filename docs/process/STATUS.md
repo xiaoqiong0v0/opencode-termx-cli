@@ -1,6 +1,6 @@
 # 项目状态与能力矩阵
 
-- 更新：2026-11-18（master `9c642d8` 之后；docker 纯 PTY 版为未提交的工作区改动）
+- 更新：2026-11-18（协议 v2 冻结；旧 docker 纯 PTY 原型已丢弃，备份在 `.tmp/patches/`）
 - 用途：一眼看清「什么算完美、哪些已达到、哪些还有问题」，作为逐项分析的基线。
 
 ## 1. 完美判定标准（不可含糊）
@@ -10,12 +10,12 @@
 1. **命令边界**来自 shell/宿主事件或 OS 事实（fork/wait），不是输出文本、提示符或静默推断。
 2. **退出码/信号**来自 wait/事件，不伪造；无法确定时必须缺省并显式降级。
 3. **输出归属**由边界界定：A→D 之间的全部输出属于该命令，不靠尾段猜测。
-4. **降级必须显式**：任何 `best_effort`/推断路径都要在协议与客户端明示，不能静默伪装成精确。
+4. **降级必须显式**：任何推断/降级路径都要在协议与客户端明示，不能静默伪装成精确（注入失败 = 显式 `injection_*`，或降级 native）。
 5. **不修改用户全局配置**（不改 `~/.bashrc`、不抢占 `PROMPT_COMMAND`/`DEBUG` 等 shell 全局变量）。
 
 推论：
 
-- 「用 rc/PROMPT_COMMAND 钩子发事件」只能算 best-effort，不算完美（变量会被用户配置/框架覆盖）。
+- 「用 rc/PROMPT_COMMAND 钩子发事件」只能算受控降级，不算完美（变量会被用户配置/框架覆盖）。
 - 「靠静默超时判定完成」不算完美（只在无法拥有 wait 的 raw 路径作为显式降级）。
 - 要做到完美，必须由 termx 控制的执行体发事件：源码补丁的受管 shell（如 `termx-pwsh`）或拥有 wait 的自有执行循环。
 
@@ -32,14 +32,14 @@
 | 进程监督（组/前台 pgrp/树/信号/中断/终态） | `termx-proc`，OS 级 |
 | 生命周期/attach/detach/idle、事件唯一终态 | `registry.rs` / `PROTOCOL.md` |
 | SSH + helper + `termx-pwsh` 的远端 `O` 事件 | `1509daa` |
-| exec/read 契约、payload、`--last` 总预算 | 已提交（`407f56f` 等） |
+| exec/read 契约、payload、`transcript --limit` 总预算 | 已提交（`407f56f` 等） |
 
 ### 2.2 部分（有真实状态，但边界或语义不完美）
 
 | 能力 | 问题 |
 |---|---|
-| 普通 `bash/sh`（本地、SSH、容器） | 无事件源，边界靠 1s 静默 → `best_effort` |
-| `waiting_input` 对非受管程序 | 启发式（前台 pgrp/静默），带 confidence，不是精确事件 |
+| 普通 `bash/sh`（本地、SSH、容器） | 无事件源 → 只能是 native：无命令边界/退出码，`exec`/`transcript` 不可用 |
+| `waiting_input` 对非受管程序 | 启发式（前台 pgrp/静默），带 confidence，不是精确事件（v2：native 不产生该事件，仅 injected 有） |
 | `termx-pwsh` 的 `Read-Host` | 提示/输入回显计入 `O`；只有 `interactive` 弱标记，无文本过滤 |
 | 宽限窗内交互回显 | 可能被计入上一条命令（有界，方向保守） |
 
@@ -48,10 +48,11 @@
 | 缺口 | 说明 |
 |---|---|
 | 受管 Linux shell | `termx-bash` 只有 ID 识别与 runtime catalog 占位，**无实现**；Linux 侧没有事件源 |
-| docker exec | 当前只有纯 PTY（工作区未提交）：`best_effort`、无精确 exit code、无 `O` 事件 |
+| docker exec | 未实现（旧纯 PTY 原型已丢弃）；v2 走 helper/2 + 受管 shell 注入，才能达到精确语义 |
 | 容器内 helper 注入 | 未实现（helper 的容器内 PTY 重定向内核已具备） |
 | 无超时路径 | raw 路径仍用 1s/5s；只有切到受管 shell/自有循环才能移除 |
 | 受管 shell 的许可/构建/分发方案 | 未决策（bash=GPLv3，需评估 zsh/dash 或自研） |
+| `session.run`（v2 新增一次性 native 执行） | 未实现；随 M1 落地（等待 `exited`、stdout/stderr 各 64 KiB `truncated`、结束默认自动删除、`run.timeout`=120000 / `limits.maxOneshotChildren`=3） |
 
 ## 3. `termx-pwsh` 专项分析（逐项）
 
@@ -87,7 +88,7 @@
 
 1. ~~两种模式契约~~ **已定稿**：`docs/design/MODES.md`（v1），已并入 `PROTOCOL.md` §7。
 2. ~~会话树/嵌套方案~~ **已定稿**：`docs/design/SESSION_TREE.md`（v1），已并入 `PROTOCOL.md` §10。
-3. **M1 按 v2 实现**：`session` 对象与 `session.*` RPC、native/injected 模式边界、`session.read` 语义、错误码（含 `unsupported_in_native` / `depth_blocked` / `resource_blocked` / `runtime_unavailable` / `injection_denied` / `injection_failed`）。
+3. **M1 按 v2 实现**：`session` 对象（含 `tty`）与 `session.*` RPC、`tty`/`runtime_id` 决定的 I/O 形态与注入边界、`session.run` 一次性 native 执行、`session.read` 语义、错误码（含 `unsupported_in_native` / `depth_blocked` / `resource_blocked` / `runtime_unavailable` / `injection_denied` / `injection_failed`）。
 4. 受管 Linux shell 底座：fork bash（GPLv3）/ fork zsh-dash（许可友好）/ 自研执行循环。
 5. 容器：helper（容器内 PTY 重定向）+ 受管 shell 注入；注入默认策略 A（拒绝）/ B（允许）。
-6. 当前 docker 纯 PTY 改动：提交并明确标注为「显式降级路径」。
+6. 旧 docker 纯 PTY 原型已丢弃（备份 `.tmp/patches/`）；按 v2 重做，不保留旧实现。
