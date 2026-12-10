@@ -15,7 +15,9 @@ use std::{
 
 use termx_protocol::{
     InjectionConsentMode, InjectionPathError, InjectionPlan, SshConfig,
-    contract::{Limits, READ_BUFFER_BYTES, READ_MAX_WAIT_MS, RUN_TIMEOUT_DEFAULT_MS},
+    contract::{
+        Limits, READ_BUFFER_BYTES, READ_MAX_WAIT_MS, RUN_TIMEOUT_DEFAULT_MS, RUN_TIMEOUT_MAX_MS,
+    },
     validate_path_spec,
 };
 
@@ -33,6 +35,8 @@ const TERMX_INTERACTION_REPEAT_MS_ENV: &str = "TERMX_INTERACTION_REPEAT_MS";
 const TERMX_INTERACTION_ENABLED_ENV: &str = "TERMX_INTERACTION_ENABLED";
 /// 覆盖运行中终端数量上限的环境变量；缺失或 0 表示不限制。
 const TERMX_MAX_TERMINALS_ENV: &str = "TERMX_MAX_TERMINALS";
+/// 覆盖 `session.exec` 默认超时的环境变量，单位为毫秒。
+const TERMX_EXEC_TIMEOUT_MS_ENV: &str = "TERMX_EXEC_TIMEOUT_MS";
 /// 覆盖 stdio 写队列容量的环境变量。
 const TERMX_STDIO_WRITE_QUEUE_ENV: &str = "TERMX_STDIO_WRITE_QUEUE";
 /// 覆盖每终端命令记录容量的环境变量。
@@ -103,6 +107,8 @@ pub const DEFAULT_STDIO_WRITE_QUEUE_CAPACITY: usize =
 pub const DEFAULT_LOG_MAX_DAYS: u32 = 7;
 /// SSH 连接历史默认条数上限；`0` 表示禁用历史。
 pub const DEFAULT_SSH_HISTORY_LIMIT: usize = 64;
+/// `session.exec` 默认有界等待超时（ms）。
+pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 5_000;
 
 /// 无存活会话超过超时后的处理策略。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -449,6 +455,9 @@ pub struct ServiceConfig {
     pub limits: Limits,
     /// `session.run` 默认超时（ms）。
     pub run_timeout: u64,
+    /// `session.exec` 默认有界等待超时（ms）；`0` 表示不等待。
+    /// 缺省 [`DEFAULT_EXEC_TIMEOUT_MS`]，可被 `TERMX_EXEC_TIMEOUT_MS` 覆盖。
+    pub exec_timeout: u64,
     /// `session.read` 条件等待上限（ms）。
     pub read_max_wait: u64,
     /// 每 session 输出环形缓冲上限（字节）。
@@ -508,6 +517,7 @@ impl fmt::Debug for ServiceConfig {
             .field("max_frame_bytes", &self.max_frame_bytes)
             .field("limits", &self.limits)
             .field("run_timeout", &self.run_timeout)
+            .field("exec_timeout", &self.exec_timeout)
             .field("read_max_wait", &self.read_max_wait)
             .field("read_buffer_bytes", &self.read_buffer_bytes)
             .field("idle_tick_interval", &self.idle_tick_interval)
@@ -558,6 +568,7 @@ impl ServiceConfig {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             limits: Limits::default(),
             run_timeout: RUN_TIMEOUT_DEFAULT_MS,
+            exec_timeout: DEFAULT_EXEC_TIMEOUT_MS,
             read_max_wait: READ_MAX_WAIT_MS,
             read_buffer_bytes: READ_BUFFER_BYTES,
             idle_tick_interval: DEFAULT_IDLE_TICK_INTERVAL,
@@ -758,6 +769,8 @@ impl ServiceConfig {
     /// 会话 TTL 由 `TERMX_SESSION_TTL_MS`（毫秒）覆盖。
     /// `TERMX_MAX_TERMINALS`（0 或缺失 = 不限制）与
     /// `TERMX_STDIO_WRITE_QUEUE`（0 或缺失 = 默认容量）同理。
+    /// `TERMX_EXEC_TIMEOUT_MS` 覆盖 `session.exec` 默认超时（毫秒，`0` 有效，
+    /// 上限 [`RUN_TIMEOUT_MAX_MS`]）。
     #[must_use]
     pub fn from_env(config_dir: PathBuf) -> Self {
         Self::from_env_with(config_dir, |key: &str| std::env::var_os(key))
@@ -798,6 +811,8 @@ impl ServiceConfig {
         );
         config.interaction_enabled = bool_from_env(TERMX_INTERACTION_ENABLED_ENV, true, &env);
         config.max_terminals = positive_usize_from_env(TERMX_MAX_TERMINALS_ENV, &env);
+        config.exec_timeout = u64_from_env(TERMX_EXEC_TIMEOUT_MS_ENV, &env)
+            .map_or(DEFAULT_EXEC_TIMEOUT_MS, |ms| ms.min(RUN_TIMEOUT_MAX_MS));
         config.transcript_capacity = positive_usize_from_env(TERMX_TRANSCRIPT_CAPACITY_ENV, &env)
             .unwrap_or(DEFAULT_TRANSCRIPT_CAPACITY);
         config.ssh_history_limit =
@@ -894,6 +909,16 @@ where
     env(name)
         .and_then(|value| value.into_string().ok())
         .and_then(|value| value.trim().parse::<usize>().ok())
+}
+
+/// 读取非负整数的环境变量；缺失或非法返回 `None`（`0` 有效）。
+fn u64_from_env<F>(name: &str, env: F) -> Option<u64>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    env(name)
+        .and_then(|value| value.into_string().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
 /// 读取正整数值的环境变量；缺失、非法或 0 返回 `None`。
@@ -1189,6 +1214,40 @@ mod tests {
                 (key == TERMX_SSH_HISTORY_LIMIT_ENV).then(|| OsString::from(invalid))
             });
             assert_eq!(fallback.ssh_history_limit, 64, "非法值 {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn exec_timeout_reads_env_with_default_and_cap() {
+        let default = ServiceConfig::new(PathBuf::from("/tmp/termx"));
+        assert_eq!(default.exec_timeout, DEFAULT_EXEC_TIMEOUT_MS);
+        assert_eq!(default.exec_timeout, 5_000);
+
+        let custom = ServiceConfig::from_env_with(PathBuf::from("/tmp/termx"), |key| {
+            (key == TERMX_EXEC_TIMEOUT_MS_ENV).then(|| OsString::from("250"))
+        });
+        assert_eq!(custom.exec_timeout, 250);
+
+        // 0 表示不等待，必须保留而不是回退默认。
+        let zero = ServiceConfig::from_env_with(PathBuf::from("/tmp/termx"), |key| {
+            (key == TERMX_EXEC_TIMEOUT_MS_ENV).then(|| OsString::from("0"))
+        });
+        assert_eq!(zero.exec_timeout, 0);
+
+        // 超过协议上限时钳到上限。
+        let capped = ServiceConfig::from_env_with(PathBuf::from("/tmp/termx"), |key| {
+            (key == TERMX_EXEC_TIMEOUT_MS_ENV).then(|| OsString::from("900001"))
+        });
+        assert_eq!(capped.exec_timeout, RUN_TIMEOUT_MAX_MS);
+
+        for invalid in ["abc", "-1", "  "] {
+            let fallback = ServiceConfig::from_env_with(PathBuf::from("/tmp/termx"), |key| {
+                (key == TERMX_EXEC_TIMEOUT_MS_ENV).then(|| OsString::from(invalid))
+            });
+            assert_eq!(
+                fallback.exec_timeout, DEFAULT_EXEC_TIMEOUT_MS,
+                "非法值 {invalid:?}"
+            );
         }
     }
 

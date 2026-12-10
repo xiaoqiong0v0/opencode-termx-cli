@@ -13,6 +13,8 @@ mod backend;
 mod error;
 mod event;
 mod interaction;
+mod managed_backend;
+mod managed_transcript;
 mod output;
 mod registry;
 pub mod native_backend;
@@ -33,6 +35,11 @@ pub use interaction::{
     DEFAULT_NO_OUTPUT_THRESHOLD, DEFAULT_REPEAT_INTERVAL, InteractionAnalyzer, InteractionConfig,
     InteractionUpdate, InteractiveTarget, REASON_NO_OUTPUT, REASON_SHELL_INTEGRATION,
 };
+pub use managed_transcript::{
+    DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT, DEFAULT_TRANSCRIPT_LIMIT,
+    ManagedTranscript,
+};
+pub use managed_backend::{ManagedSpawn, ManagedSpawnError, spawn_managed};
 pub use output::{clean_raw_output, search, tail_chars, tail_lines};
 pub use registry::{
     CLIENT_TIMEOUT_SOURCE, ClientlessCandidate, DEFAULT_READ_MAX_BYTES,

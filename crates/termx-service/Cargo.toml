@@ -18,6 +18,9 @@ termx-protocol = { path = "../termx-protocol" }
 termx-core = { path = "../termx-core" }
 # 事件摄取任务直接消费 termx-proc 的 `ProcEvent` 流。
 termx-proc = { path = "../termx-proc" }
+# 受管 runtime：manifest catalog 与带外 shell 事件通道。
+termx-runtime = { path = "../termx-runtime" }
+termx-shell-events = { path = "../termx-shell-events" }
 base64 = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }

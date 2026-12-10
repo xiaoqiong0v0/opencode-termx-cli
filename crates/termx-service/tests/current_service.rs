@@ -18,6 +18,7 @@ use termx_protocol::{
     contract::{ErrorCode, Event, EventKind, LeaseAction, Response, SessionState},
     from_json, to_json,
 };
+use termx_runtime::{current_arch, current_platform};
 use termx_service::{CurrentService, CurrentServiceError, ServiceConfig, TOKEN_FILE_NAME};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -50,10 +51,18 @@ struct TestService {
 }
 
 impl TestService {
-    /// 用临时目录启动新 service。
+    /// 用临时目录启动新 service（默认配置）。
     async fn start() -> Self {
+        Self::start_with(|root| ServiceConfig::new(root.to_path_buf())).await
+    }
+
+    /// 用临时目录启动新 service，并由调用方补齐配置（如 runtime catalog）。
+    async fn start_with<F>(configure: F) -> Self
+    where
+        F: FnOnce(&std::path::Path) -> ServiceConfig,
+    {
         let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let config = ServiceConfig::new(dir.path().to_path_buf());
+        let config = configure(dir.path());
         let service = CurrentService::bind(config).await.expect("服务绑定失败");
         let addr = service.local_addr();
         let token = fs::read_to_string(dir.path().join(TOKEN_FILE_NAME))
@@ -963,5 +972,404 @@ async fn attach_since_seq_skips_consumed_events() {
         .await;
     assert!(terminate.ok, "terminate 应成功: {terminate:?}");
 
+    service.stop().await;
+}
+
+/// 受管测试 runtime 的持续运行参数（不依赖 termx-pwsh 产物）。
+fn managed_runtime_args() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec![
+            "/C".to_string(),
+            "ping -n 30 127.0.0.1 >nul".to_string(),
+        ]
+    }
+    #[cfg(unix)]
+    {
+        vec!["-c".to_string(), "sleep 30".to_string()]
+    }
+}
+
+/// 当前平台的真实 shell 路径（用于构造无带外事件源的受管 runtime）。
+fn managed_runtime_source() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        std::path::PathBuf::from(
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()),
+        )
+    }
+    #[cfg(unix)]
+    {
+        std::path::PathBuf::from("/bin/sh")
+    }
+}
+
+/// 把 `source` 复制到 `runtime_dir/bin`，并写一份 `termx-test` 的 index.json。
+fn write_runtime_manifest(
+    runtime_dir: &std::path::Path,
+    source: &std::path::Path,
+    args: Vec<String>,
+) {
+    let bin_dir = runtime_dir.join("bin");
+    fs::create_dir_all(&bin_dir).expect("创建 runtime bin 目录失败");
+    let file_name = source
+        .file_name()
+        .expect("runtime 源缺少文件名")
+        .to_string_lossy()
+        .into_owned();
+    let dest = bin_dir.join(&file_name);
+    fs::copy(source, &dest).expect("复制测试 runtime 可执行文件失败");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
+            .expect("设置测试 runtime 执行权限失败");
+    }
+    let manifest = json!({
+        "runtimes": [{
+            "id": "termx-test",
+            "name": "termx-test",
+            "version": "9.9.9",
+            "platform": current_platform(),
+            "arch": current_arch(),
+            "bin": format!("bin/{file_name}"),
+            "args": args,
+        }]
+    });
+    fs::write(runtime_dir.join("index.json"), manifest.to_string())
+        .expect("写入 runtime manifest 失败");
+}
+
+/// 在 `runtime_dir` 写入 index.json，并把当前平台的真实 shell 复制为 bin。
+fn write_managed_runtime(runtime_dir: &std::path::Path, args: Vec<String>) {
+    write_runtime_manifest(runtime_dir, &managed_runtime_source(), args);
+}
+
+/// 用真实 termx-pwsh 构造受管 runtime（仅 `TERMX_TEST_PWSH` 设置时使用）。
+fn write_pwsh_runtime(runtime_dir: &std::path::Path, pwsh: &std::path::Path) {
+    write_runtime_manifest(runtime_dir, pwsh, Vec::new());
+}
+
+/// 启动带受管测试 runtime 的 service。
+async fn start_with_managed_runtime() -> TestService {
+    TestService::start_with(|root| {
+        let runtime_dir = root.join("runtimes");
+        write_managed_runtime(&runtime_dir, managed_runtime_args());
+        ServiceConfig::new(root.to_path_buf()).with_runtime_dir(runtime_dir)
+    })
+    .await
+}
+
+/// 读取错误响应码。
+fn error_code(response: &Response) -> Option<ErrorCode> {
+    response.error.as_ref().map(|error| error.code)
+}
+
+/// `runtime.list` 返回当前平台可用的 catalog 条目。
+#[tokio::test]
+async fn runtime_list_reports_current_platform_entry() {
+    let mut service = start_with_managed_runtime().await;
+    let mut client = Client::connect(service.addr).await;
+    client.handshake(&service.token).await;
+
+    let response = client.call("runtime.list", json!({})).await;
+    assert!(response.ok, "runtime.list 应成功: {response:?}");
+    let result = response.result.as_ref().expect("缺少 result");
+    let runtimes = result["runtimes"].as_array().expect("缺少 runtimes");
+    assert_eq!(runtimes.len(), 1, "应只返回当前平台条目: {runtimes:?}");
+    let entry = &runtimes[0];
+    assert_eq!(entry["id"], json!("termx-test"));
+    assert_eq!(entry["version"], json!("9.9.9"));
+    assert_eq!(entry["platform"], json!(current_platform()));
+    assert_eq!(entry["arch"], json!(current_arch()));
+    assert_eq!(entry["available"], json!(true));
+    assert!(entry.get("bin").is_none(), "runtime.list 不得暴露本机路径");
+
+    service.stop().await;
+}
+
+/// 受管 create 返回 runtime 元数据并可在 terminate 后结束。
+#[tokio::test]
+async fn managed_create_reports_runtime_and_terminates() {
+    let mut service = start_with_managed_runtime().await;
+    let mut client = Client::connect(service.addr).await;
+    client.handshake(&service.token).await;
+
+    let created = client
+        .call(
+            "session.create",
+            json!({
+                "runtime_id": "termx-test",
+                "allow_injection": true,
+                "tty": true,
+                "name": "managed",
+            }),
+        )
+        .await;
+    let (_session_id, path) = session_fields(&created);
+    let result = created.result.as_ref().expect("缺少 result");
+    let session = &result["session"];
+    assert_eq!(session["runtime"]["id"], json!("termx-test"));
+    assert_eq!(session["runtime"]["version"], json!("9.9.9"));
+    assert_eq!(session["tty"], json!(true));
+
+    let terminate = client
+        .call("session.terminate", json!({ "path": path }))
+        .await;
+    assert!(terminate.ok, "terminate 应成功: {terminate:?}");
+    let status = client.call("session.status", json!({ "path": path })).await;
+    assert!(
+        matches!(
+            parse_state(&status),
+            SessionState::Exited | SessionState::Interrupted | SessionState::Error
+        ),
+        "terminate 后应为终态: {status:?}"
+    );
+
+    service.stop().await;
+}
+
+/// injected 创建参数校验与 runtime 解析错误映射。
+#[tokio::test]
+async fn managed_create_rejects_missing_authorization_tty_and_unknown_runtime() {
+    let mut service = start_with_managed_runtime().await;
+    let mut client = Client::connect(service.addr).await;
+    client.handshake(&service.token).await;
+
+    let denied = client
+        .call(
+            "session.create",
+            json!({ "runtime_id": "termx-test", "tty": true }),
+        )
+        .await;
+    assert_eq!(
+        error_code(&denied),
+        Some(ErrorCode::InjectionDenied),
+        "缺 allow_injection 应拒绝: {denied:?}"
+    );
+
+    let no_tty = client
+        .call(
+            "session.create",
+            json!({ "runtime_id": "termx-test", "allow_injection": true, "tty": false }),
+        )
+        .await;
+    assert_eq!(
+        error_code(&no_tty),
+        Some(ErrorCode::BadRequest),
+        "tty=false 应拒绝: {no_tty:?}"
+    );
+
+    let unknown = client
+        .call(
+            "session.create",
+            json!({ "runtime_id": "missing-runtime", "allow_injection": true, "tty": true }),
+        )
+        .await;
+    assert_eq!(
+        error_code(&unknown),
+        Some(ErrorCode::NotFound),
+        "未知 runtime 应为 not_found: {unknown:?}"
+    );
+
+    let bash = client
+        .call(
+            "session.create",
+            json!({ "runtime_id": "termx-bash", "allow_injection": true, "tty": true }),
+        )
+        .await;
+    assert_eq!(
+        error_code(&bash),
+        Some(ErrorCode::RuntimeUnavailable),
+        "termx-bash 应不可用: {bash:?}"
+    );
+
+    service.stop().await;
+}
+
+/// 受管会话无事件源时：exec 超时返回 running，transcript 可读且不崩。
+#[tokio::test]
+async fn managed_exec_times_out_running_and_transcript_reads_empty() {
+    let mut service = start_with_managed_runtime().await;
+    let mut client = Client::connect(service.addr).await;
+    client.handshake(&service.token).await;
+
+    let created = client
+        .call(
+            "session.create",
+            json!({
+                "runtime_id": "termx-test",
+                "allow_injection": true,
+                "tty": true,
+                "name": "managed-exec",
+            }),
+        )
+        .await;
+    let (_session_id, path) = session_fields(&created);
+
+    let exec = client
+        .call(
+            "session.exec",
+            json!({ "path": path, "command": "echo hi", "timeout": 50 }),
+        )
+        .await;
+    assert!(exec.ok, "exec 应成功: {exec:?}");
+    let result = exec.result.as_ref().expect("缺少 exec 结果");
+    assert_eq!(result["status"], json!("running"));
+    assert_eq!(result["timed_out"], json!(true));
+    assert!(
+        result["exit_code"].is_null(),
+        "超时不得伪造退出码: {result:?}"
+    );
+    let command_id = result["command_id"]
+        .as_str()
+        .expect("缺少 command_id")
+        .to_string();
+
+    // pending 尚未由 C 转正：按 command_id 过滤应为空，整体读取也不报错。
+    let by_id = client
+        .call(
+            "session.transcript",
+            json!({ "path": path, "command_id": command_id }),
+        )
+        .await;
+    assert!(by_id.ok, "transcript 应成功: {by_id:?}");
+    assert_eq!(by_id.result.as_ref().unwrap()["commands"], json!([]));
+
+    let records = client
+        .call("session.transcript", json!({ "path": path }))
+        .await;
+    assert!(records.ok, "transcript 应成功: {records:?}");
+    assert_eq!(records.result.as_ref().unwrap()["commands"], json!([]));
+
+    let terminate = client
+        .call("session.terminate", json!({ "path": path }))
+        .await;
+    assert!(terminate.ok, "terminate 应成功: {terminate:?}");
+    service.stop().await;
+}
+
+/// `timeout=0` 写入后立即返回；超过 900000 为 `bad_request`。
+#[tokio::test]
+async fn managed_exec_zero_timeout_returns_immediately_and_rejects_overflow() {
+    let mut service = start_with_managed_runtime().await;
+    let mut client = Client::connect(service.addr).await;
+    client.handshake(&service.token).await;
+
+    let created = client
+        .call(
+            "session.create",
+            json!({
+                "runtime_id": "termx-test",
+                "allow_injection": true,
+                "tty": true,
+                "name": "managed-exec-timeout",
+            }),
+        )
+        .await;
+    let (_session_id, path) = session_fields(&created);
+
+    let started = Instant::now();
+    let exec = client
+        .call(
+            "session.exec",
+            json!({ "path": path, "command": "echo hi", "timeout": 0 }),
+        )
+        .await;
+    assert!(exec.ok, "timeout=0 应成功: {exec:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "timeout=0 应立即返回: {:?}",
+        started.elapsed()
+    );
+    let result = exec.result.as_ref().expect("缺少 exec 结果");
+    assert_eq!(result["status"], json!("running"));
+    assert_eq!(result["timed_out"], json!(true));
+
+    let overflow = client
+        .call(
+            "session.exec",
+            json!({ "path": path, "command": "echo hi", "timeout": 900001 }),
+        )
+        .await;
+    assert_eq!(
+        error_code(&overflow),
+        Some(ErrorCode::BadRequest),
+        "超上限应为 bad_request: {overflow:?}"
+    );
+
+    let terminate = client
+        .call("session.terminate", json!({ "path": path }))
+        .await;
+    assert!(terminate.ok, "terminate 应成功: {terminate:?}");
+    service.stop().await;
+}
+
+/// 真实 termx-pwsh 端到端：`exit 7` 的精确退出码与记录（`TERMX_TEST_PWSH` 门控）。
+#[tokio::test]
+async fn real_pwsh_exec_reports_exit_code_and_transcript() {
+    let Ok(pwsh) = std::env::var("TERMX_TEST_PWSH") else {
+        return;
+    };
+    let pwsh = std::path::PathBuf::from(pwsh);
+    if !pwsh.is_file() {
+        return;
+    }
+
+    let mut service = TestService::start_with(|root| {
+        let runtime_dir = root.join("runtimes");
+        write_pwsh_runtime(&runtime_dir, &pwsh);
+        ServiceConfig::new(root.to_path_buf()).with_runtime_dir(runtime_dir)
+    })
+    .await;
+    let mut client = Client::connect(service.addr).await;
+    client.handshake(&service.token).await;
+
+    let created = client
+        .call(
+            "session.create",
+            json!({
+                "runtime_id": "termx-test",
+                "allow_injection": true,
+                "tty": true,
+                "name": "managed-pwsh",
+            }),
+        )
+        .await;
+    let (_session_id, path) = session_fields(&created);
+
+    let exec = client
+        .call(
+            "session.exec",
+            json!({ "path": path, "command": "exit 7", "timeout": 4000 }),
+        )
+        .await;
+    assert!(exec.ok, "exec 应成功: {exec:?}");
+    let result = exec.result.as_ref().expect("缺少 exec 结果");
+    assert_eq!(result["status"], json!("done"), "结果: {result:?}");
+    assert_eq!(result["exit_code"], json!(7), "结果: {result:?}");
+    assert_eq!(result["timed_out"], json!(false));
+    let command_id = result["command_id"]
+        .as_str()
+        .expect("缺少 command_id")
+        .to_string();
+
+    let transcript = client
+        .call(
+            "session.transcript",
+            json!({ "path": path, "command_id": command_id }),
+        )
+        .await;
+    assert!(transcript.ok, "transcript 应成功: {transcript:?}");
+    let commands = transcript.result.as_ref().unwrap()["commands"]
+        .as_array()
+        .expect("缺少 commands");
+    assert_eq!(commands.len(), 1, "应取到一条记录: {commands:?}");
+    assert_eq!(commands[0]["exit_code"], json!(7));
+
+    let terminate = client
+        .call("session.terminate", json!({ "path": path }))
+        .await;
+    assert!(terminate.ok, "terminate 应成功: {terminate:?}");
     service.stop().await;
 }

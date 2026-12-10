@@ -172,7 +172,7 @@ pub fn spawn_native(tty: bool, cfg: PtyConfig) -> Result<SpawnedNative, ProcErro
 /// - 上层事件通道关闭时，线程收到 `None` 并退出。
 ///
 /// 线程名固定，便于诊断；线程随通道结束自然回收，无需 join。
-fn relay_events(
+pub(crate) fn relay_events(
     mut async_events: tokio::sync::mpsc::Receiver<ProcEvent>,
 ) -> Result<Receiver<ProcEvent>, ProcError> {
     let (tx, rx) = mpsc::channel();

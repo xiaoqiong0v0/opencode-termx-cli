@@ -26,11 +26,11 @@
 | 能力 | 依据 |
 |---|---|
 | 本地 `termx-pwsh` 命令边界/退出码 | 宿主源码补丁发 `A/B/C/D/O`（`terminals/termx-pwsh`、`ConsoleHostShellEvents.cs`） |
-| `O` 权威输出、PTY 仅显示 | `server.rs` transcript 分流 + `output_from_events` |
+| `O` 权威输出、PTY 仅显示 | `CurrentService` + `ManagedTranscript`；M2 代码路径已接，真实 patched 产物待验 |
 | 混合 host+native 的 `incomplete` | settle 覆盖比对 + 证据保留（`cb5bc11`） |
 | 迟到输出归因 | `last_ended` + 5s 本地时钟宽限窗 + pre-command 暂存（`cb5bc11`） |
 | 进程监督（组/前台 pgrp/树/信号/中断/终态） | `termx-proc`，OS 级 |
-| 生命周期/attach/detach/idle、事件唯一终态 | `registry.rs` / `PROTOCOL.md` |
+| 生命周期/attach/detach、事件唯一终态 | `session_tree.rs` / `CurrentService` / `PROTOCOL.md` |
 | SSH + helper + `termx-pwsh` 的远端 `O` 事件 | `1509daa` |
 | exec/read 契约、payload、`transcript --limit` 总预算 | 已提交（`407f56f` 等） |
 
@@ -38,6 +38,7 @@
 
 | 能力 | 问题 |
 |---|---|
+| Windows 受管 `termx-pwsh`（M2） | 代码路径已接：`managed_backend` + `shell_events` + `ManagedTranscript` + `session.exec/transcript`；真实 patched `termx-pwsh` 产物 e2e 未验证（仓库 `.tmp` 是原版 7.6.9，不发事件） |
 | 普通 `bash/sh`（本地、SSH、容器） | 无事件源 → 只能是 native：无命令边界/退出码，`exec`/`transcript` 不可用 |
 | `waiting_input` 对非受管程序 | 启发式（前台 pgrp/静默），带 confidence，不是精确事件（本契约：native 不产生该事件，仅 injected 有） |
 | `termx-pwsh` 的 `Read-Host` | 提示/输入回显计入 `O`；只有 `interactive` 弱标记，无文本过滤 |

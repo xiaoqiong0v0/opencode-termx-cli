@@ -1,0 +1,570 @@
+//! M2-S1 事件驱动命令记录：只由 `A/B/C/D/O/X` 带外事件驱动，供受管 shell 的
+//! `session.exec` / `session.transcript` 使用。
+//!
+//! 与旧 `transcript` 的差异（契约见 `docs/specs/PROTOCOL.md` §8.3/§9 与
+//! `docs/design/HOST_OUTPUT_EVENTS.md`）：
+//! - 不依赖静默 / 文本标记 / prompt 字符，也不做 `best_effort` 推断；
+//! - 命令结束只由 `D` 决定，退出码原样透传，不伪造；
+//! - 记录状态只有 `running` / `done`，失败退出码仍是 `done` + `exit_code`；
+//! - `O` 输出以 base64 承载 UTF-8 文本，读取时剥离 ANSI；单条超限截断并标记
+//!   `incomplete`，`D{dropped:true}` 同样标记 `incomplete` 且不可被清除。
+//!
+//! 本模块只做内存记录，不接进程 / PTY / service。
+
+use std::collections::VecDeque;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use termx_protocol::contract::{CommandRecord, ExecResult, TranscriptResult};
+use termx_protocol::shell_events::{ShellEvent, ShellEventKind};
+use time::OffsetDateTime;
+use ulid::Ulid;
+
+/// 默认保留的命令记录条数。
+pub const DEFAULT_MANAGED_CAPACITY: usize = 64;
+
+/// 默认单条命令输出上限（64 KiB）。
+pub const DEFAULT_PER_COMMAND_LIMIT: usize = 64 * 1024;
+
+/// `session.transcript` 缺省返回的最近记录条数。
+pub const DEFAULT_TRANSCRIPT_LIMIT: u32 = 20;
+
+/// 事件来源标识：受管 shell 的带外事件。
+const SOURCE_SHELL_INTEGRATION: &str = "shell_integration";
+
+/// 记录状态；失败退出码仍是 `Done`，不引入 `error`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagedStatus {
+    /// 命令已开始、尚未收到 `D`。
+    Running,
+    /// 命令已由 `D` 结束。
+    Done,
+}
+
+impl ManagedStatus {
+    /// 线上状态字符串。
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// 单条已发出的命令（`send` / `exec` 写入前生成，`C` 到达前存在）。
+#[derive(Debug, Clone)]
+struct PendingCommand {
+    /// 预分配的 command-id。
+    id: String,
+    /// 命令文本（已去末尾 CR/LF）。
+    command: String,
+    /// 发送时间（Unix 毫秒）。
+    started_at_ms: i64,
+}
+
+/// 一条命令记录。
+#[derive(Debug, Clone)]
+struct ManagedCommand {
+    /// command-id。
+    id: String,
+    /// 命令文本（已去末尾 CR/LF）。
+    command: String,
+    /// 开始时间（Unix 毫秒）。
+    started_at_ms: i64,
+    /// 结束时间（Unix 毫秒）；未结束为 `None`。
+    ended_at_ms: Option<i64>,
+    /// 记录状态。
+    status: ManagedStatus,
+    /// 累积的原始输出（UTF-8，读取时再剥离 ANSI）。
+    output: String,
+    /// 真实退出码；未知为 `None`。
+    exit_code: Option<i32>,
+    /// 结束证据来源。
+    source: String,
+    /// 输出文本是否已知可能缺失（截断 / 丢弃 / 非 UTF-8）。
+    incomplete: bool,
+    /// 宿主 `D{dropped:true}` 标记的不可逆文本丢失。
+    dropped: bool,
+    /// 是否收到过任何 `O` 输出。
+    seen_output: bool,
+}
+
+impl ManagedCommand {
+    /// 转换为协议 `CommandRecord`，输出在读取时剥离 ANSI。
+    fn to_record(&self) -> CommandRecord {
+        CommandRecord {
+            command_id: self.id.clone(),
+            command: self.command.clone(),
+            started_at: ms_to_rfc3339(self.started_at_ms),
+            ended_at: self.ended_at_ms.map(ms_to_rfc3339),
+            status: self.status.as_str().to_string(),
+            output: strip_ansi(&self.output),
+            exit_code: self.exit_code,
+            source: self.source.clone(),
+            incomplete: Some(self.incomplete),
+            interactive: None,
+        }
+    }
+}
+
+/// 事件驱动的命令记录缓冲；可 `Clone`。
+#[derive(Debug, Clone)]
+pub struct ManagedTranscript {
+    /// 保留的命令记录，按开始顺序。
+    records: VecDeque<ManagedCommand>,
+    /// 最大保留条数（至少 1）。
+    capacity: usize,
+    /// 已发送、`C` 尚未到达的 pending 命令。
+    pending: Option<PendingCommand>,
+    /// 当前运行中记录在 `records` 中的下标。
+    current: Option<usize>,
+    /// 每次状态 / 输出变化递增的修订号。
+    revision: u64,
+    /// 单条命令输出上限（字节）。
+    per_command_limit: usize,
+}
+
+impl Default for ManagedTranscript {
+    fn default() -> Self {
+        Self::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT)
+    }
+}
+
+impl ManagedTranscript {
+    /// 以显式容量（记录条数）与单条输出上限（字节）创建空记录。
+    pub fn new(capacity: usize, per_command_limit: usize) -> Self {
+        Self {
+            records: VecDeque::new(),
+            capacity: capacity.max(1),
+            pending: None,
+            current: None,
+            revision: 0,
+            per_command_limit,
+        }
+    }
+
+    /// 记录 `send` / `exec` 已发送但 `C` 未到的命令，返回预分配 command-id。
+    ///
+    /// 命令文本去掉末尾 CR/LF；已有 pending 时被替换（旧命令未被执行）。
+    pub fn begin_pending(&mut self, command: &str, now_ms: i64) -> String {
+        let id = Ulid::generate().to_string();
+        self.pending = Some(PendingCommand {
+            id: id.clone(),
+            command: clean_command(command),
+            started_at_ms: now_ms,
+        });
+        self.revision += 1;
+        id
+    }
+
+    /// 收到 `X`：撤销 pending，不产生记录。返回是否确有 pending 被撤销。
+    pub fn cancel_pending(&mut self) -> bool {
+        if self.pending.take().is_some() {
+            self.revision += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 应用一条 shell 事件，返回发生变化的 command-id。
+    ///
+    /// - `C`：绑定 pending（或新建记录），以 `C` 自带 id/command 为准；
+    /// - `O`：base64 解码后追加到当前运行记录；
+    /// - `D`：结束当前 / 按 id 匹配的运行记录，写入真实退出码；
+    /// - `X`：只撤销 pending，不伪造完成；
+    /// - `A` / `B`：不改变记录。
+    pub fn apply(&mut self, event: &ShellEvent) -> Option<String> {
+        match event.kind {
+            ShellEventKind::CommandStart => self.apply_command_start(event),
+            ShellEventKind::CommandOutput => self.apply_output(event),
+            ShellEventKind::CommandEnd => self.apply_command_end(event),
+            ShellEventKind::CommandAbort => {
+                let pending = self.pending.take()?;
+                self.revision += 1;
+                Some(pending.id)
+            }
+            ShellEventKind::PromptStart | ShellEventKind::PromptEnd => None,
+        }
+    }
+
+    /// 处理 `C`：pending 优先绑定，`C` 自带 id/command 覆盖 pending 值。
+    fn apply_command_start(&mut self, event: &ShellEvent) -> Option<String> {
+        let pending = self.pending.take();
+        let id = event
+            .id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| pending.as_ref().map(|value| value.id.clone()))
+            .unwrap_or_else(|| Ulid::generate().to_string());
+        let command = event
+            .command
+            .as_deref()
+            .map(clean_command)
+            .or_else(|| pending.as_ref().map(|value| value.command.clone()))
+            .unwrap_or_default();
+        let started_at_ms = event
+            .started_at_ms
+            .or_else(|| pending.as_ref().map(|value| value.started_at_ms))
+            .unwrap_or_else(now_ms);
+        let record = ManagedCommand {
+            id: id.clone(),
+            command,
+            started_at_ms,
+            ended_at_ms: None,
+            status: ManagedStatus::Running,
+            output: String::new(),
+            exit_code: None,
+            source: SOURCE_SHELL_INTEGRATION.to_string(),
+            incomplete: false,
+            dropped: false,
+            seen_output: false,
+        };
+        self.current = Some(self.push_record(record));
+        self.revision += 1;
+        Some(id)
+    }
+
+    /// 处理 `O`：严格 UTF-8 解码，超限截断并标记 `incomplete`。
+    fn apply_output(&mut self, event: &ShellEvent) -> Option<String> {
+        let index = self.current.filter(|index| {
+            self.records
+                .get(*index)
+                .is_some_and(|record| record.status == ManagedStatus::Running)
+        })?;
+        let data = event.data.as_deref()?;
+        let limit = self.per_command_limit;
+        let decoded = BASE64
+            .decode(data)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        let record = &mut self.records[index];
+        match decoded {
+            Some(text) => {
+                if append_bounded(&mut record.output, &text, limit) {
+                    record.incomplete = true;
+                }
+                record.seen_output = true;
+            }
+            None => {
+                // 非 UTF-8 / 非法 base64：跳过该帧并标记文本可能缺失，不 panic。
+                record.incomplete = true;
+            }
+        }
+        self.revision += 1;
+        Some(self.records[index].id.clone())
+    }
+
+    /// 处理 `D`：结束运行记录，写入真实退出码；`dropped` 透传为 `incomplete`。
+    fn apply_command_end(&mut self, event: &ShellEvent) -> Option<String> {
+        let wanted = event.id.as_deref().filter(|value| !value.is_empty());
+        let index = self.find_running(wanted)?;
+        let ended_at_ms = event.ended_at_ms.unwrap_or_else(now_ms);
+        let record = &mut self.records[index];
+        record.status = ManagedStatus::Done;
+        record.ended_at_ms = Some(ended_at_ms);
+        record.exit_code = event.code;
+        record.source = SOURCE_SHELL_INTEGRATION.to_string();
+        if event.dropped {
+            record.dropped = true;
+            record.incomplete = true;
+        }
+        let id = record.id.clone();
+        if self.current == Some(index) {
+            self.current = None;
+        }
+        self.revision += 1;
+        Some(id)
+    }
+
+    /// `session.exec` 结果；命令不存在返回 `None`。
+    pub fn exec_result(&self, command_id: &str) -> Option<ExecResult> {
+        let record = self.records.iter().find(|record| record.id == command_id)?;
+        Some(ExecResult {
+            command_id: record.id.clone(),
+            status: record.status.as_str().to_string(),
+            output: strip_ansi(&record.output),
+            exit_code: record.exit_code,
+            incomplete: Some(record.incomplete),
+            timed_out: false,
+        })
+    }
+
+    /// `session.transcript`：`command_id` 优先，否则最近 `limit` 条（默认 20）。
+    ///
+    /// pending 不在 `records` 中，因此天然被跳过；运行中记录会以 `running` 返回。
+    pub fn read(&self, limit: Option<u32>, command_id: Option<&str>) -> TranscriptResult {
+        let selected: Vec<&ManagedCommand> = match command_id {
+            Some(id) => self
+                .records
+                .iter()
+                .filter(|record| record.id == id)
+                .collect(),
+            None => {
+                let limit = limit.unwrap_or(DEFAULT_TRANSCRIPT_LIMIT) as usize;
+                let skip = self.records.len().saturating_sub(limit);
+                self.records.iter().skip(skip).collect()
+            }
+        };
+        TranscriptResult {
+            commands: selected.into_iter().map(ManagedCommand::to_record).collect(),
+        }
+    }
+
+    /// 当前修订号；每次状态 / 输出变化递增。
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// 指定命令是否仍在运行（未知 id 视为 `false`）。
+    pub fn is_running(&self, command_id: &str) -> bool {
+        self.records
+            .iter()
+            .any(|record| record.id == command_id && record.status == ManagedStatus::Running)
+    }
+
+    /// 查找运行中记录：优先按 id，其次回退到当前记录。
+    fn find_running(&self, id: Option<&str>) -> Option<usize> {
+        if let Some(id) = id {
+            if let Some(index) = self
+                .records
+                .iter()
+                .position(|record| record.id == id && record.status == ManagedStatus::Running)
+            {
+                return Some(index);
+            }
+        }
+        self.current.filter(|index| {
+            self.records
+                .get(*index)
+                .is_some_and(|record| record.status == ManagedStatus::Running)
+        })
+    }
+
+    /// 追加记录并维持容量；返回新记录下标，必要时修正 `current`。
+    fn push_record(&mut self, record: ManagedCommand) -> usize {
+        self.records.push_back(record);
+        while self.records.len() > self.capacity {
+            self.records.pop_front();
+            self.current = match self.current {
+                Some(0) | None => None,
+                Some(index) => Some(index - 1),
+            };
+        }
+        self.records.len() - 1
+    }
+}
+
+/// 去掉命令文本末尾的 CR/LF。
+fn clean_command(command: &str) -> String {
+    command.trim_end_matches(['\r', '\n']).to_string()
+}
+
+/// 按字节上限追加文本（按 UTF-8 字符边界截断）；返回是否发生截断。
+fn append_bounded(output: &mut String, text: &str, limit: usize) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    if output.len() >= limit {
+        return true;
+    }
+    let remaining = limit - output.len();
+    if text.len() <= remaining {
+        output.push_str(text);
+        return false;
+    }
+    let mut end = remaining;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    output.push_str(&text[..end]);
+    true
+}
+
+/// Unix 毫秒转 RFC3339 UTC；越界回退到纪元。
+fn ms_to_rfc3339(ms: i64) -> String {
+    match OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000) {
+        Ok(at) => crate::format_rfc3339(at),
+        Err(_) => "1970-01-01T00:00:00Z".to_string(),
+    }
+}
+
+/// 当前 Unix 毫秒时间戳。
+fn now_ms() -> i64 {
+    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+/// 剥离 ANSI 转义序列（复用会话树同款清洗）。
+fn strip_ansi(input: &str) -> String {
+    crate::output::strip_ansi(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 构造基础事件，字段按需填充。
+    fn event(kind: ShellEventKind) -> ShellEvent {
+        ShellEvent {
+            kind,
+            code: None,
+            id: None,
+            command: None,
+            started_at_ms: None,
+            ended_at_ms: None,
+            data: None,
+            dropped: false,
+        }
+    }
+
+    /// 构造带 base64 数据的 `O` 事件。
+    fn output_event(text: &str) -> ShellEvent {
+        let mut event = event(ShellEventKind::CommandOutput);
+        event.data = Some(BASE64.encode(text.as_bytes()));
+        event
+    }
+
+    /// 构造带退出码的 `D` 事件。
+    fn end_event(code: i32) -> ShellEvent {
+        let mut event = event(ShellEventKind::CommandEnd);
+        event.code = Some(code);
+        event
+    }
+
+    #[test]
+    fn command_start_output_end_records_exit_and_source() {
+        let mut transcript = ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let pending_id = transcript.begin_pending("echo hi\n", 1_000);
+        let revision_before = transcript.revision();
+
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("echo hi".to_string());
+        start.started_at_ms = Some(1_000);
+        assert_eq!(transcript.apply(&start), Some(pending_id.clone()));
+
+        let out_id = transcript.apply(&output_event("hi\n")).expect("输出应命中当前记录");
+        assert_eq!(out_id, pending_id);
+
+        let revision_after_output = transcript.revision();
+        assert!(revision_after_output > revision_before);
+
+        let mut end = end_event(0);
+        end.ended_at_ms = Some(1_250);
+        assert_eq!(transcript.apply(&end), Some(pending_id.clone()));
+
+        let executed = transcript.exec_result(&pending_id).expect("应存在 exec 结果");
+        assert_eq!(executed.status, "done");
+        assert_eq!(executed.output, "hi\n");
+        assert_eq!(executed.exit_code, Some(0));
+        assert_eq!(executed.incomplete, Some(false));
+        assert!(!executed.timed_out);
+        assert!(!transcript.is_running(&pending_id));
+
+        let records = transcript.read(None, None);
+        assert_eq!(records.commands.len(), 1);
+        let record = &records.commands[0];
+        assert_eq!(record.command_id, pending_id);
+        assert_eq!(record.command, "echo hi");
+        assert_eq!(record.source, SOURCE_SHELL_INTEGRATION);
+        assert_eq!(record.status, "done");
+        assert!(record.ended_at.is_some());
+    }
+
+    #[test]
+    fn end_without_output_is_empty_done() {
+        let mut transcript = ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("true", 2_000);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("true".to_string());
+        transcript.apply(&start);
+        transcript.apply(&end_event(0));
+
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.output, "");
+        assert_eq!(executed.status, "done");
+        assert_eq!(executed.exit_code, Some(0));
+    }
+
+    #[test]
+    fn output_truncation_and_dropped_set_sticky_incomplete() {
+        let mut transcript = ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, 4);
+        let _ = transcript.begin_pending("cat", 3_000);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("cat".to_string());
+        let id = transcript.apply(&start).expect("C 应产生记录");
+
+        transcript.apply(&output_event("abcdef"));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.output, "abcd");
+        assert_eq!(executed.incomplete, Some(true));
+
+        // 后续输出不会清掉 incomplete。
+        transcript.apply(&output_event("x"));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(true));
+
+        // D 的 dropped 同样置 incomplete。新命令验证透传。
+        let _ = transcript.begin_pending("cat2", 3_100);
+        let mut start2 = event(ShellEventKind::CommandStart);
+        start2.command = Some("cat2".to_string());
+        let id2 = transcript.apply(&start2).expect("C 应产生记录");
+        let mut end = end_event(0);
+        end.dropped = true;
+        transcript.apply(&end);
+        let executed2 = transcript.exec_result(&id2).expect("应存在 exec 结果");
+        assert_eq!(executed2.incomplete, Some(true));
+    }
+
+    #[test]
+    fn abort_cancels_pending_without_record() {
+        let mut transcript = ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let pending_id = transcript.begin_pending("multi\nline", 4_000);
+        let changed = transcript.apply(&event(ShellEventKind::CommandAbort));
+        assert_eq!(changed, Some(pending_id));
+        assert!(transcript.read(None, None).commands.is_empty());
+        // 再次 X 无 pending，不产生变化。
+        assert_eq!(transcript.apply(&event(ShellEventKind::CommandAbort)), None);
+    }
+
+    #[test]
+    fn manual_commands_record_and_filter_by_limit_or_id() {
+        let mut transcript = ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let mut ids = Vec::new();
+        for index in 0..3 {
+            let mut start = event(ShellEventKind::CommandStart);
+            start.command = Some(format!("cmd{index}"));
+            start.started_at_ms = Some(5_000 + index);
+            let id = transcript.apply(&start).expect("C 应产生记录");
+            transcript.apply(&end_event(index as i32));
+            ids.push(id);
+        }
+
+        let last_two = transcript.read(Some(2), None);
+        assert_eq!(last_two.commands.len(), 2);
+        assert_eq!(last_two.commands[0].command_id, ids[1]);
+        assert_eq!(last_two.commands[1].command_id, ids[2]);
+
+        let single = transcript.read(None, Some(&ids[0]));
+        assert_eq!(single.commands.len(), 1);
+        assert_eq!(single.commands[0].command, "cmd0");
+        assert_eq!(single.commands[0].exit_code, Some(0));
+    }
+
+    #[test]
+    fn non_utf8_output_does_not_panic_and_marks_incomplete() {
+        let mut transcript = ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("binary", 6_000);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("binary".to_string());
+        transcript.apply(&start);
+
+        let mut bad = event(ShellEventKind::CommandOutput);
+        bad.data = Some(BASE64.encode([0xff_u8, 0xfe]));
+        transcript.apply(&bad);
+
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.output, "");
+        assert_eq!(executed.incomplete, Some(true));
+    }
+}

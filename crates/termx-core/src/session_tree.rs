@@ -20,12 +20,15 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use regex::Regex;
 use regex::bytes::Regex as BytesRegex;
 use termx_protocol::contract::{
-    AttachView, CreateParams, DroppedRange, ErrorCode, Event, EventKind, LeaseAction, Limits,
-    READ_BUFFER_BYTES, ReadParams, ReadResult, Resources, ResourcesResult, RuntimeSource, Session,
-    SessionPhase, SessionRef, SessionRuntime, SessionState, Severity, SimpleResult, Snapshot,
-    Warning,
+    AttachView, CreateParams, DroppedRange, ErrorCode, Event, EventKind, ExecResult, LeaseAction,
+    Limits, READ_BUFFER_BYTES, ReadParams, ReadResult, Resources, ResourcesResult, RuntimeSource,
+    Session, SessionPhase, SessionRef, SessionRuntime, SessionState, Severity, SimpleResult,
+    Snapshot, TranscriptResult, Warning,
 };
+use termx_protocol::shell_events::{ShellEvent, ShellEventKind};
 use time::OffsetDateTime;
+
+use crate::ManagedTranscript;
 
 /// 根会话未给 `name` 时的默认路径段。
 const DEFAULT_SEGMENT: &str = "default";
@@ -302,6 +305,8 @@ struct SessionEntry {
     one_shot_children: u32,
     /// 已广播过的资源阈值警告：code -> severity。
     resource_warned: HashMap<String, String>,
+    /// 事件驱动命令记录；仅受管（injected）会话启用。
+    managed: Option<ManagedTranscript>,
 }
 
 /// 纯内存会话树。
@@ -493,6 +498,7 @@ impl SessionTree {
             idle_timeout_ms: params.idle_timeout.unwrap_or(0),
             one_shot_children: 0,
             resource_warned: HashMap::new(),
+            managed: None,
         };
         self.sessions.insert(id.clone(), entry);
         self.paths.insert(path, id);
@@ -1060,6 +1066,179 @@ impl SessionTree {
         count
     }
 }
+
+impl SessionTree {
+    /// 为会话启用事件驱动命令记录（injected 会话创建时调用）。
+    ///
+    /// `capacity` 为保留记录条数，`per_command_limit` 为单条输出字节上限。
+    /// 会话不存在返回 [`SessionTreeError::NotFound`]；重复启用会重置记录。
+    pub fn enable_managed(
+        &mut self,
+        id: &str,
+        capacity: usize,
+        per_command_limit: usize,
+    ) -> Result<(), SessionTreeError> {
+        let entry = self
+            .sessions
+            .get_mut(id)
+            .ok_or(SessionTreeError::NotFound)?;
+        entry.managed = Some(ManagedTranscript::new(capacity, per_command_limit));
+        Ok(())
+    }
+
+    /// 写入会话 runtime 元数据（`id` / `version` / `sha256` / `source`）。
+    ///
+    /// 由 service 在解析出实际 runtime 后调用；不改变会话状态与生命周期。
+    /// 会话不存在返回 [`SessionTreeError::NotFound`]。
+    pub fn set_runtime(
+        &mut self,
+        id: &str,
+        runtime: SessionRuntime,
+    ) -> Result<(), SessionTreeError> {
+        let entry = self
+            .sessions
+            .get_mut(id)
+            .ok_or(SessionTreeError::NotFound)?;
+        entry.session.runtime = runtime;
+        Ok(())
+    }
+
+    /// 记录已发送、`C` 未到的命令；返回预分配 command-id。
+    pub fn managed_begin(
+        &mut self,
+        id: &str,
+        command: &str,
+        now_ms: i64,
+    ) -> Result<String, SessionTreeError> {
+        let entry = self
+            .sessions
+            .get_mut(id)
+            .ok_or(SessionTreeError::NotFound)?;
+        if is_terminal(entry.session.state) {
+            return Err(SessionTreeError::AlreadyTerminal);
+        }
+        let managed = entry
+            .managed
+            .as_mut()
+            .ok_or_else(managed_unavailable)?;
+        Ok(managed.begin_pending(command, now_ms))
+    }
+
+    /// 收到 `X`：撤销 pending，不产生记录。
+    pub fn managed_cancel(&mut self, id: &str) -> Result<bool, SessionTreeError> {
+        let entry = self
+            .sessions
+            .get_mut(id)
+            .ok_or(SessionTreeError::NotFound)?;
+        if is_terminal(entry.session.state) {
+            return Err(SessionTreeError::AlreadyTerminal);
+        }
+        let managed = entry
+            .managed
+            .as_mut()
+            .ok_or_else(managed_unavailable)?;
+        Ok(managed.cancel_pending())
+    }
+
+    /// 应用一条 shell 事件并同步会话状态：
+    ///
+    /// - `B`（PromptEnd）→ `waiting_input` 状态并写 `waiting_input` 事件；
+    /// - `C`（CommandStart）→ 若处于 `waiting_input` 回到 `running`；
+    /// - `D`（CommandEnd）→ 保持 `running`（命令结束但 shell 仍在运行）。
+    ///
+    /// M2 只发 `waiting_input`，不发 `interactive_changed`；记录 `revision` 由
+    /// service 层轮询。
+    pub fn managed_apply(
+        &mut self,
+        id: &str,
+        event: &ShellEvent,
+        now: &str,
+    ) -> Result<Option<String>, SessionTreeError> {
+        let entry = self
+            .sessions
+            .get_mut(id)
+            .ok_or(SessionTreeError::NotFound)?;
+        if is_terminal(entry.session.state) {
+            return Err(SessionTreeError::AlreadyTerminal);
+        }
+        let managed = entry
+            .managed
+            .as_mut()
+            .ok_or_else(managed_unavailable)?;
+        let changed = managed.apply(event);
+        match event.kind {
+            ShellEventKind::PromptEnd => mark_waiting_input(entry, "shell_integration", now),
+            ShellEventKind::CommandStart | ShellEventKind::CommandEnd
+                if entry.session.state == SessionState::WaitingInput =>
+            {
+                entry.session.state = SessionState::Running;
+                entry.session.last_activity_at = now.to_string();
+            }
+            _ => {}
+        }
+        Ok(changed)
+    }
+
+    /// `session.exec` 读取命令结果；会话或记录不存在返回 `None`。
+    pub fn managed_exec(&self, id: &str, command_id: &str) -> Option<ExecResult> {
+        self.sessions
+            .get(id)?
+            .managed
+            .as_ref()?
+            .exec_result(command_id)
+    }
+
+    /// `session.transcript` 读取命令记录；未启用记录返回双语
+    /// [`SessionTreeError::BadRequest`]。
+    pub fn managed_read(
+        &self,
+        id: &str,
+        limit: Option<u32>,
+        command_id: Option<&str>,
+    ) -> Result<TranscriptResult, SessionTreeError> {
+        let entry = self.sessions.get(id).ok_or(SessionTreeError::NotFound)?;
+        let managed = entry
+            .managed
+            .as_ref()
+            .ok_or_else(managed_unavailable)?;
+        Ok(managed.read(limit, command_id))
+    }
+
+    /// 当前记录修订号；未启用返回 `None`。
+    pub fn managed_revision(&self, id: &str) -> Option<u64> {
+        self.sessions
+            .get(id)?
+            .managed
+            .as_ref()
+            .map(ManagedTranscript::revision)
+    }
+}
+
+/// 会话未启用事件驱动记录时的双语错误。
+fn managed_unavailable() -> SessionTreeError {
+    SessionTreeError::BadRequest(
+        "会话未启用事件驱动命令记录 / session has no event-driven transcript".to_string(),
+    )
+}
+
+/// 把会话切到 `waiting_input` 并写入 `waiting_input` 事件。
+///
+/// 由 `B`（PromptEnd）触发；来源为 `shell_integration`。终态会话不改状态。
+fn mark_waiting_input(entry: &mut SessionEntry, reason: &str, ts: &str) {
+    if is_terminal(entry.session.state) {
+        return;
+    }
+    entry.session.state = SessionState::WaitingInput;
+    entry.session.last_activity_at = ts.to_string();
+    entry.events.emit(
+        EventKind::WaitingInput {
+            confidence: "high".to_string(),
+            reason: reason.to_string(),
+        },
+        ts,
+    );
+}
+
 /// 资源阈值判定：返回应发出的 `resource_warning{severity}` 列表。
 ///
 /// 阈值口径（`PROTOCOL.md` §10.3）：`processes` / `rss_bytes` / `fds` 任一达到
@@ -2429,5 +2608,104 @@ mod tests {
         let now_ms = offset_ms(crate::parse_rfc3339("2026-01-01T00:10:00Z").unwrap());
         assert_eq!(tree.prune(None, Some(600_001), now_ms), 0);
         assert_eq!(tree.prune(None, Some(600_000), now_ms), 1);
+    }
+
+    /// 构造基础 shell 事件。
+    fn shell_event(kind: ShellEventKind) -> ShellEvent {
+        ShellEvent {
+            kind,
+            code: None,
+            id: None,
+            command: None,
+            started_at_ms: None,
+            ended_at_ms: None,
+            data: None,
+            dropped: false,
+        }
+    }
+
+    #[test]
+    fn managed_events_drive_state_and_records() {
+        let (mut tree, root) = tree_with_root();
+        tree.mark_started(&root, NOW).expect("started");
+        tree.enable_managed(&root, 8, 1024).expect("enable");
+        let pending = tree
+            .managed_begin(&root, "echo hi\n", 1_000)
+            .expect("begin");
+
+        // B -> waiting_input 状态与事件。
+        tree.managed_apply(&root, &shell_event(ShellEventKind::PromptEnd), NOW)
+            .expect("B");
+        assert_eq!(tree.status(&root).unwrap().state, SessionState::WaitingInput);
+        let events = tree.events_since(&root, 0).expect("events");
+        assert!(events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::WaitingInput { reason, .. } if reason.as_str() == "shell_integration"
+        )));
+
+        // C -> 回 running，并绑定 pending 的 command-id。
+        let mut start = shell_event(ShellEventKind::CommandStart);
+        start.command = Some("echo hi".to_string());
+        let changed = tree.managed_apply(&root, &start, NOW).expect("C");
+        assert_eq!(changed.as_deref(), Some(pending.as_str()));
+        assert_eq!(tree.status(&root).unwrap().state, SessionState::Running);
+
+        // O -> 追加输出。
+        let mut output = shell_event(ShellEventKind::CommandOutput);
+        output.data = Some(BASE64.encode(b"hi\n"));
+        tree.managed_apply(&root, &output, NOW).expect("O");
+
+        // D -> 记录结束，状态保持 running。
+        let mut end = shell_event(ShellEventKind::CommandEnd);
+        end.code = Some(0);
+        tree.managed_apply(&root, &end, NOW).expect("D");
+        assert_eq!(tree.status(&root).unwrap().state, SessionState::Running);
+
+        let executed = tree.managed_exec(&root, &pending).expect("exec");
+        assert_eq!(executed.status, "done");
+        assert_eq!(executed.output, "hi\n");
+        assert_eq!(executed.exit_code, Some(0));
+
+        let transcript = tree
+            .managed_read(&root, None, Some(&pending))
+            .expect("read");
+        assert_eq!(transcript.commands.len(), 1);
+        assert!(tree.managed_revision(&root).is_some());
+    }
+
+    #[test]
+    fn managed_apis_reject_non_managed_session() {
+        let (mut tree, root) = tree_with_root();
+        assert!(matches!(
+            tree.managed_read(&root, None, None),
+            Err(SessionTreeError::BadRequest(_))
+        ));
+        assert!(
+            matches!(
+                tree.managed_begin(&root, "ls", 1),
+                Err(SessionTreeError::BadRequest(_))
+            ),
+            "未启用记录时 begin 应返回 BadRequest"
+        );
+        assert_eq!(tree.managed_revision(&root), None);
+        assert!(tree.managed_exec(&root, "missing").is_none());
+    }
+
+    #[test]
+    fn set_runtime_updates_metadata_and_rejects_missing() {
+        let (mut tree, root) = tree_with_root();
+        let runtime = SessionRuntime {
+            id: Some("termx-pwsh".to_string()),
+            version: Some("0.1.0".to_string()),
+            sha256: Some("abc123".to_string()),
+            source: RuntimeSource::Cache,
+        };
+        tree.set_runtime(&root, runtime.clone())
+            .expect("写入 runtime 应成功");
+        assert_eq!(tree.status(&root).unwrap().runtime, runtime);
+        assert_eq!(
+            tree.set_runtime("missing", runtime).unwrap_err(),
+            SessionTreeError::NotFound
+        );
     }
 }

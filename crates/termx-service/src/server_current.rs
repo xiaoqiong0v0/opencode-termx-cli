@@ -5,9 +5,9 @@
 //! `Service` 的任何类型或状态。传输为 TCP，首帧必须是 `hello`，之后每条
 //! 请求 / 响应 / 事件都是一行 JSON。
 //!
-//! 目前接入原生（native）会话与一次性 `session.run`（§8.6）；不实现 web / ssh /
-//! relay / helper / injection。`session.exec` / `session.transcript` 明确返回
-//! `unsupported_in_native`。
+//! 目前接入原生（native）会话、受管（injected）会话与一次性 `session.run`
+//! （§8.6）；不实现 web / ssh / relay / helper / injection。`session.exec` /
+//! `session.transcript` 只在受管会话可用，原生会话返回 `unsupported_in_native`。
 
 use std::{
     collections::HashMap,
@@ -26,24 +26,31 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use subtle::ConstantTimeEq as _;
 use termx_core::{
+    DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT, ManagedSpawn, ManagedSpawnError,
     native_backend::{ProcHandle, spawn_native},
     now_rfc3339,
-    session_tree::{SessionTree, SessionTreeError, resource_warnings},
+    session_tree::{CreateOutcome, SessionTree, SessionTreeError, resource_warnings},
+    spawn_managed,
 };
-use termx_proc::{OutputStream, ProcError, ProcEvent, PtyConfig, resource_snapshot};
+use termx_proc::{
+    BarrierHandle, DEFAULT_BARRIER_TIMEOUT, OutputStream, ProcError, ProcEvent, PtyConfig,
+    resource_snapshot,
+};
 use termx_protocol::{
     PROTOCOL_VERSION,
     contract::{
         AttachParams, AttachResult, AttachView, ClaimParams, CreateParams, CreateResult,
-        DetachParams, ErrorCode, Event, HelloParams, HelloResult, Limits, PruneParams, PruneResult,
-        RUN_OUTPUT_LIMIT_BYTES, RUN_TIMEOUT_MAX_MS, ReadParams, ReleaseParams, Request,
-        ResizeParams, Resources,
-        ResourcesParams, ResourcesResult, Response, RunParams, RunResult, RuntimeListResult,
-        SendParams, SignalParams, SimpleResult, StatusParams, TerminateParams, TreeParams,
-        TreeResult,
+        DetachParams, ErrorCode, Event, ExecParams, ExecResult, HelloParams, HelloResult, Limits,
+        PruneParams, PruneResult, RUN_OUTPUT_LIMIT_BYTES, RUN_TIMEOUT_MAX_MS, ReadParams,
+        ReleaseParams, Request, ResizeParams, Resources, ResourcesParams, ResourcesResult,
+        Response, RunParams, RunResult, RuntimeInfo, RuntimeListResult, RuntimeSource, SendParams,
+        SessionRuntime, SignalParams, SimpleResult, StatusParams, TerminateParams, TranscriptParams,
+        TreeParams, TreeResult,
     },
     from_json, to_json,
 };
+use termx_runtime::{ResolvedRuntime, RuntimeCatalog, RuntimeError, current_arch, current_platform};
+use termx_shell_events::{ShellEvent, ShellEventCancel, ShellEventKind};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -51,7 +58,7 @@ use tokio::{
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
     sync::{mpsc, watch},
-    time::timeout,
+    time::{sleep, timeout},
 };
 use ulid::Ulid;
 
@@ -74,6 +81,10 @@ const MIN_OUTBOUND_CAPACITY: usize = 1;
 const RUN_TIMEOUT_DRAIN: Duration = Duration::from_millis(500);
 /// `session.run` 返回输出上限（字节，与协议 `RUN_OUTPUT_LIMIT_BYTES` 一致）。
 const RUN_OUTPUT_LIMIT: usize = RUN_OUTPUT_LIMIT_BYTES as usize;
+/// `session.exec` 轮询命令记录的间隔。
+const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// 命令记录运行中状态字符串（与 §8.3 的 `TranscriptStatus` 一致）。
+const STATUS_RUNNING: &str = "running";
 
 /// 每会话进程句柄（PTY 或 stdio）。
 type Handle = Arc<Mutex<ProcHandle>>;
@@ -81,31 +92,66 @@ type Handle = Arc<Mutex<ProcHandle>>;
 /// `session.run` 并发计数键：`None` 表示根（无父会话）。
 type OneshotKey = Option<String>;
 
+/// 受管会话的启动计划：解析后的 runtime 与要写入会话的元数据。
+struct ManagedPlan {
+    /// 规范化 runtime ID。
+    runtime_id: String,
+    /// catalog 解析结果。
+    resolved: ResolvedRuntime,
+    /// catalog 版本。
+    version: String,
+}
+
+/// 受管（injected）会话的运行时资源。
+///
+/// `barrier` 供 `session.exec`（S4b）在 `D` 前排空 PTY 输出；`cancel` 持有事件
+/// 通道的取消/清理句柄，会话终止时显式释放以结束监听与泵线程。
+struct ManagedResources {
+    /// PTY 输出屏障句柄。
+    barrier: BarrierHandle,
+    /// 带外事件通道取消句柄。
+    cancel: ShellEventCancel,
+}
+
+impl ManagedResources {
+    /// 释放通道资源：drop `cancel` 关闭监听端点并让 shell 泵退出。
+    fn shutdown(self) {
+        drop(self.barrier);
+        drop(self.cancel);
+    }
+}
+
 /// 全部连接共享的状态：会话树、进程句柄与 attach 订阅。
 struct Shared {
     /// 纯内存会话树。
     tree: SessionTree,
     /// `session_id` -> 进程句柄。
     handles: HashMap<String, Handle>,
+    /// 受管会话的运行时资源（`barrier` / 事件通道取消句柄）。
+    managed: HashMap<String, ManagedResources>,
     /// `session_id` -> `connection_id` -> 订阅者。
     subscribers: HashMap<String, HashMap<String, Subscriber>>,
     /// 每个父会话当前在途的并发 `session.run` 数量（`None` 为根）。
     oneshot: HashMap<OneshotKey, u32>,
     /// `session.run` 默认超时（ms）。
     run_timeout: u64,
+    /// `session.exec` 默认有界等待超时（ms）。
+    exec_timeout: u64,
     /// 每会话已广播到的事件高水位（`session_id -> seq`）；用于增量广播与 attach 去重。
     last_seq: HashMap<String, u64>,
 }
 
 impl Shared {
     /// 新建空共享状态。
-    fn new(limits: Limits, read_buffer_bytes: u64, run_timeout: u64) -> Self {
+    fn new(limits: Limits, read_buffer_bytes: u64, run_timeout: u64, exec_timeout: u64) -> Self {
         Self {
             tree: SessionTree::with_read_buffer(limits, read_buffer_bytes),
             handles: HashMap::new(),
+            managed: HashMap::new(),
             subscribers: HashMap::new(),
             oneshot: HashMap::new(),
             run_timeout,
+            exec_timeout,
             last_seq: HashMap::new(),
         }
     }
@@ -137,6 +183,29 @@ pub enum CurrentServiceError {
     Lock(io::Error),
 }
 
+/// 从配置目录加载 runtime catalog。
+///
+/// 加载失败只记录警告并返回空 catalog：旧 cmd/args 路径与 native 会话不受影响，
+/// 也不允许因 manifest 缺失或非法导致 service 启动失败。
+fn load_runtime_catalog(config: &ServiceConfig) -> Arc<RuntimeCatalog> {
+    let dir = config.runtime_dir();
+    let (catalog, error) = RuntimeCatalog::load(&dir);
+    if let Some(error) = error {
+        tracing::warn!(
+            %error,
+            dir = %dir.display(),
+            "runtime catalog 加载失败，保持空 catalog / failed to load runtime catalog; keeping it empty"
+        );
+    } else {
+        tracing::debug!(
+            dir = %dir.display(),
+            count = catalog.len(),
+            "runtime catalog 已加载"
+        );
+    }
+    Arc::new(catalog)
+}
+
 /// 新 service：绑定环回 TCP，按行 JSON 处理 `termx/1` 请求。
 pub struct CurrentService {
     /// 监听器。
@@ -147,6 +216,8 @@ pub struct CurrentService {
     token: String,
     /// 实际监听地址。
     local_addr: SocketAddr,
+    /// 只读 runtime catalog；加载失败时保持空 catalog。
+    runtimes: Arc<RuntimeCatalog>,
     /// 单帧字节上限。
     max_frame_bytes: usize,
     /// 每连接待发队列容量。
@@ -172,20 +243,24 @@ impl CurrentService {
         let listener = TcpListener::bind(config.bind_addr).await?;
         let local_addr = listener.local_addr()?;
         write_port_file(&config, local_addr.port())?;
+        let runtimes = load_runtime_catalog(&config);
         let max_frame_bytes = config.max_frame_bytes;
         let outbound_capacity = config.subscriber_queue_capacity.max(MIN_OUTBOUND_CAPACITY);
         let limits = config.limits.clone();
         let read_buffer_bytes = config.read_buffer_bytes;
         let run_timeout = config.run_timeout;
+        let exec_timeout = config.exec_timeout;
         Ok(Self {
             listener,
             shared: Arc::new(Mutex::new(Shared::new(
                 limits,
                 read_buffer_bytes,
                 run_timeout,
+                exec_timeout,
             ))),
             token,
             local_addr,
+            runtimes,
             max_frame_bytes,
             outbound_capacity,
             _lock: lock,
@@ -206,6 +281,7 @@ impl CurrentService {
             listener,
             shared,
             token,
+            runtimes,
             max_frame_bytes,
             outbound_capacity,
             // 持有单实例锁直到本函数结束，避免提前释放。
@@ -223,6 +299,7 @@ impl CurrentService {
                                 stream,
                                 Some(peer),
                                 Arc::clone(&shared),
+                                Arc::clone(&runtimes),
                                 token.clone(),
                                 max_frame_bytes,
                                 outbound_capacity,
@@ -243,6 +320,7 @@ fn spawn_connection(
     stream: TcpStream,
     peer: Option<SocketAddr>,
     shared: SharedState,
+    runtimes: Arc<RuntimeCatalog>,
     token: String,
     max_frame_bytes: usize,
     outbound_capacity: usize,
@@ -252,6 +330,7 @@ fn spawn_connection(
             stream,
             peer,
             shared,
+            runtimes,
             token,
             max_frame_bytes,
             outbound_capacity,
@@ -267,6 +346,10 @@ fn spawn_connection(
 fn terminate_all(shared: &SharedState) {
     let handles: Vec<Handle> = {
         let mut state = lock_shared(shared);
+        let managed: Vec<ManagedResources> = state.managed.drain().map(|(_, value)| value).collect();
+        for resources in managed {
+            resources.shutdown();
+        }
         state.handles.drain().map(|(_, handle)| handle).collect()
     };
     for handle in handles {
@@ -304,6 +387,7 @@ async fn serve(
     stream: TcpStream,
     peer: Option<SocketAddr>,
     shared: SharedState,
+    runtimes: Arc<RuntimeCatalog>,
     token: String,
     max_frame_bytes: usize,
     outbound_capacity: usize,
@@ -326,6 +410,7 @@ async fn serve(
         out_tx: out_tx.clone(),
         disconnect: disconnect_tx.clone(),
         shared,
+        runtimes,
         cursors: HashMap::new(),
     };
     drop(out_tx);
@@ -536,6 +621,16 @@ fn error_response(id: String, code: ErrorCode, message: String) -> Response {
     }
 }
 
+/// 命令级能力用于非 injected 会话时的错误（§8.3）。
+fn unsupported_in_native(method: &str) -> RpcError {
+    RpcError::new(
+        ErrorCode::UnsupportedInNative,
+        format!(
+            "{method} 仅 injected 会话支持 / {method} is only supported for injected sessions"
+        ),
+    )
+}
+
 /// 单条已鉴权连接的可变状态。
 struct Conn {
     /// 连接级唯一 id；同时作为输入 lease owner。
@@ -546,6 +641,8 @@ struct Conn {
     disconnect: watch::Sender<bool>,
     /// 共享状态。
     shared: SharedState,
+    /// 只读 runtime catalog。
+    runtimes: Arc<RuntimeCatalog>,
     /// 连接级 `read` 游标（`session_id -> cursor`）。
     cursors: HashMap<String, u64>,
 }
@@ -603,16 +700,10 @@ impl Conn {
             "session.signal" => self.signal(parse_params(request)?),
             "session.terminate" => self.terminate(parse_params(request)?),
             "session.prune" => self.prune(parse_params(request)?),
-            "session.exec" => Err(RpcError::new(
-                ErrorCode::UnsupportedInNative,
-                "原生模式不支持 session.exec / session.exec unsupported in native mode",
-            )),
-            "session.transcript" => Err(RpcError::new(
-                ErrorCode::UnsupportedInNative,
-                "原生模式不支持 session.transcript / session.transcript unsupported in native mode",
-            )),
+            "session.exec" => self.exec(parse_params(request)?).await,
+            "session.transcript" => self.transcript(parse_params(request)?),
             "session.run" => self.run(parse_params(request)?).await,
-            "runtime.list" => ok(RuntimeListResult::default()),
+            "runtime.list" => self.runtime_list(),
             other => Err(RpcError::new(
                 ErrorCode::BadRequest,
                 format!("未知方法 / unknown method: {other}"),
@@ -629,9 +720,33 @@ impl Conn {
         })
     }
 
+    /// `runtime.list`：只返回当前平台/架构兼容的 catalog 条目。
+    fn runtime_list(&self) -> Result<Dispatch, RpcError> {
+        let runtimes = self
+            .runtimes
+            .list(&current_platform(), &current_arch())
+            .into_iter()
+            .map(|summary| RuntimeInfo {
+                id: summary.id,
+                name: summary.name,
+                version: summary.version,
+                platform: summary.platform,
+                arch: summary.arch,
+                available: summary.available,
+            })
+            .collect();
+        ok(RuntimeListResult { runtimes })
+    }
+
     /// `session.create`：建树 -> spawn -> mark_started -> 保存句柄 -> 起事件泵。
     fn create(&mut self, params: CreateParams) -> Result<Dispatch, RpcError> {
         reject_unimplemented(&params)?;
+        let managed_runtime = managed_runtime_id(&params)?;
+        // 先解析 runtime 再建会话：未知/不可用 ID 不得留下空的 Created 会话。
+        let managed = match managed_runtime.as_deref() {
+            Some(runtime_id) => Some(self.resolve_runtime(runtime_id)?),
+            None => None,
+        };
         sample_running(&self.shared);
         if !params.allow_resource.unwrap_or(false) {
             let exceeded = {
@@ -657,6 +772,29 @@ impl Conn {
                 .create_with_id(id.clone(), params.clone(), &now)?
         };
 
+        match (managed_runtime, managed) {
+            (Some(runtime_id), Some((resolved, version))) => self.create_managed(
+                params,
+                id,
+                now,
+                ManagedPlan {
+                    runtime_id,
+                    resolved,
+                    version,
+                },
+                outcome,
+            ),
+            _ => self.create_native(params, id, outcome),
+        }
+    }
+
+    /// 原生会话路径：按 `tty` 选择 PTY / 管道并启动事件泵。
+    fn create_native(
+        &self,
+        params: CreateParams,
+        id: String,
+        outcome: CreateOutcome,
+    ) -> Result<Dispatch, RpcError> {
         let tty = params.effective_tty();
         let config = pty_config(&params);
         let spawned = match spawn_native(tty, config) {
@@ -688,6 +826,116 @@ impl Conn {
             session: outcome.session,
             warnings: outcome.warnings,
         })
+    }
+
+    /// 受管（injected）会话路径：spawn PTY -> 登记 runtime 元数据与 managed
+    /// 资源 -> 起进程事件泵与 shell 事件泵。
+    ///
+    /// `resolved` / `version` 已在建会话前解析，避免未知 runtime 留下空会话。
+    fn create_managed(
+        &self,
+        params: CreateParams,
+        id: String,
+        now: String,
+        plan: ManagedPlan,
+        outcome: CreateOutcome,
+    ) -> Result<Dispatch, RpcError> {
+        let ManagedPlan {
+            runtime_id,
+            resolved,
+            version,
+        } = plan;
+        let spawn = match spawn_managed(&resolved, pty_config(&params)) {
+            Ok(spawn) => spawn,
+            Err(error) => {
+                let code = managed_spawn_error_code(&error);
+                let mut state = lock_shared(&self.shared);
+                let _ = state.tree.mark_error(&id, code, &error.to_string(), &now_rfc3339());
+                return Err(RpcError::new(code, error.to_string()));
+            }
+        };
+
+        let ManagedSpawn {
+            handle,
+            proc_events,
+            shell_events,
+            cancel,
+            pid: _,
+            pgid: _,
+            barrier,
+        } = spawn;
+        let handle: Handle = Arc::new(Mutex::new(handle));
+        let mut state = lock_shared(&self.shared);
+        let started = state
+            .tree
+            .mark_started(&id, &now)
+            .and_then(|()| {
+                state.tree.enable_managed(
+                    &id,
+                    DEFAULT_MANAGED_CAPACITY,
+                    DEFAULT_PER_COMMAND_LIMIT,
+                )
+            })
+            .and_then(|()| {
+                state.tree.set_runtime(
+                    &id,
+                    SessionRuntime {
+                        id: Some(runtime_id),
+                        version: Some(version),
+                        sha256: None,
+                        source: RuntimeSource::Local,
+                    },
+                )
+            });
+        if let Err(error) = started {
+            drop(state);
+            if let Ok(mut handle) = handle.lock() {
+                let _ = handle.terminate();
+            }
+            return Err(error.into());
+        }
+        let session = state
+            .tree
+            .status(&id)
+            .unwrap_or_else(|_| outcome.session.clone());
+        state.handles.insert(id.clone(), handle);
+        state.managed.insert(
+            id.clone(),
+            ManagedResources { barrier, cancel },
+        );
+        broadcast_pending(&mut state, &id);
+        drop(state);
+
+        spawn_pump(Arc::clone(&self.shared), id.clone(), proc_events);
+        spawn_shell_pump(Arc::clone(&self.shared), id.clone(), shell_events);
+
+        ok(CreateResult {
+            session,
+            warnings: outcome.warnings,
+        })
+    }
+
+    /// 解析 runtime ID 并返回其版本。
+    ///
+    /// 未知 ID 为 `not_found`，其余失败（`termx-bash` 未实现、平台不兼容、
+    /// bin 缺失/不安全）统一为 `runtime_unavailable`。
+    fn resolve_runtime(&self, runtime_id: &str) -> Result<(ResolvedRuntime, String), RpcError> {
+        if runtime_id == "termx-bash" {
+            return Err(RpcError::new(
+                ErrorCode::RuntimeUnavailable,
+                "termx-bash 暂未实现 / termx-bash is not implemented",
+            ));
+        }
+        let resolved = self.runtimes.resolve(runtime_id).map_err(|error| match error {
+            RuntimeError::NotFound(_) => RpcError::new(ErrorCode::NotFound, error.to_string()),
+            other => RpcError::new(ErrorCode::RuntimeUnavailable, other.to_string()),
+        })?;
+        let version = self
+            .runtimes
+            .get(runtime_id)
+            .map(|entry| entry.version.clone())
+            .unwrap_or_default();
+        Ok((resolved, version))
     }
 
     /// `session.run`：建一次性 native 会话，等 OS `exited`，返回真实退出码（§8.6）。
@@ -962,6 +1210,108 @@ impl Conn {
         ok(SimpleResult { ok: true })
     }
 
+    /// `session.exec`：仅 injected；发送命令并在有界时间内轮询记录（§8.3）。
+    ///
+    /// 命令边界由带外事件决定；超时时返回 `status=running`、`timed_out=true`，
+    /// 不杀进程、不伪造退出码，客户端可继续用 `transcript` 查询。`timeout`
+    /// 缺省取 [`Shared::exec_timeout`]，`0` 表示写入后立即返回。
+    async fn exec(&mut self, params: ExecParams) -> Result<Dispatch, RpcError> {
+        let (id, timeout_ms) = {
+            let state = lock_shared(&self.shared);
+            let id = state.tree.resolve(&params.target)?;
+            if state.tree.managed_revision(&id).is_none() {
+                return Err(unsupported_in_native("session.exec"));
+            }
+            (id, params.timeout.unwrap_or(state.exec_timeout))
+        };
+        if timeout_ms > RUN_TIMEOUT_MAX_MS {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "timeout 必须在 0..={RUN_TIMEOUT_MAX_MS} ms / \
+                     timeout must be in 0..={RUN_TIMEOUT_MAX_MS} ms"
+                ),
+            ));
+        }
+
+        let command_id = {
+            let mut state = lock_shared(&self.shared);
+            state
+                .tree
+                .managed_begin(&id, &params.command, unix_ms() as i64)?
+        };
+        let handle = {
+            let state = lock_shared(&self.shared);
+            state.handles.get(&id).cloned()
+        };
+        let Some(handle) = handle else {
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                "会话缺少进程句柄 / session has no process handle",
+            ));
+        };
+
+        // 受管会话恒为 PTY：命令文本后追加回车触发执行。
+        let mut bytes = params.command.into_bytes();
+        bytes.push(b'\r');
+        let written = {
+            let mut handle = handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            handle.write(&bytes)
+        };
+        if let Err(error) = written {
+            let mut state = lock_shared(&self.shared);
+            let _ = state.tree.managed_cancel(&id);
+            return Err(RpcError::proc(error));
+        }
+
+        // 每次短暂持锁读取结果，锁外 sleep；记录可能仍是 pending（`None`）。
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let current = {
+                let state = lock_shared(&self.shared);
+                state.tree.managed_exec(&id, &command_id)
+            };
+            let current = match current {
+                Some(result) if result.status != STATUS_RUNNING => return ok(result),
+                other => other,
+            };
+            if Instant::now() >= deadline {
+                let (output, incomplete) = match current {
+                    Some(result) => (result.output, result.incomplete),
+                    None => (String::new(), None),
+                };
+                return ok(ExecResult {
+                    command_id,
+                    status: STATUS_RUNNING.to_string(),
+                    output,
+                    exit_code: None,
+                    incomplete,
+                    timed_out: true,
+                });
+            }
+            sleep(EXEC_POLL_INTERVAL).await;
+        }
+    }
+
+    /// `session.transcript`：仅 injected；按命令读取记录（§8.3）。
+    ///
+    /// `limit` 缺省由记录层取 20；`command_id` 优先过滤。
+    fn transcript(&self, params: TranscriptParams) -> Result<Dispatch, RpcError> {
+        let result = {
+            let state = lock_shared(&self.shared);
+            let id = state.tree.resolve(&params.target)?;
+            if state.tree.managed_revision(&id).is_none() {
+                return Err(unsupported_in_native("session.transcript"));
+            }
+            state
+                .tree
+                .managed_read(&id, params.limit, params.command_id.as_deref())?
+        };
+        ok(result)
+    }
+
     /// `session.read`：`diff` 使用并推进连接级游标；`lines` / `grep` 不推进。
     fn read(&mut self, params: ReadParams) -> Result<Dispatch, RpcError> {
         let id = {
@@ -1040,6 +1390,9 @@ impl Conn {
             state.tree.terminate(&id, subtree)?;
             for terminated in &ids {
                 state.handles.remove(terminated);
+                if let Some(resources) = state.managed.remove(terminated) {
+                    resources.shutdown();
+                }
             }
             for terminated in &ids {
                 broadcast_pending(&mut state, terminated);
@@ -1056,9 +1409,24 @@ impl Conn {
                 .tree
                 .prune(params.states.as_deref(), params.older_than, unix_ms());
             if pruned > 0 {
-                // 会话移除后清掉高水位，避免状态随会话轮换无限增长。
-                let Shared { tree, last_seq, .. } = &mut *state;
+                // 会话移除后清掉高水位与受管资源，避免状态随会话轮换无限增长。
+                let Shared {
+                    tree,
+                    last_seq,
+                    managed,
+                    ..
+                } = &mut *state;
                 last_seq.retain(|id, _| tree.status(id).is_ok());
+                let stale: Vec<String> = managed
+                    .keys()
+                    .filter(|id| tree.status(id).is_err())
+                    .cloned()
+                    .collect();
+                for id in stale {
+                    if let Some(resources) = managed.remove(&id) {
+                        resources.shutdown();
+                    }
+                }
             }
             pruned
         };
@@ -1237,19 +1605,10 @@ fn limit_exceeded(resources: &Resources, limits: &Limits) -> Option<&'static str
     None
 }
 
-/// 拒绝 M1 未实现的注入 / 远端创建参数（中英成对）。
+/// 拒绝尚未实现的 SSH / 容器创建参数（中英成对）。
+///
+/// `runtime_id` 不再在此拒绝：injected 会话由 [`Conn::create_managed`] 处理。
 fn reject_unimplemented(params: &CreateParams) -> Result<(), RpcError> {
-    let has_runtime = params
-        .runtime_id
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|id| !id.is_empty());
-    if has_runtime {
-        return Err(RpcError::new(
-            ErrorCode::RuntimeUnavailable,
-            "M1 未实现 runtime 注入 / runtime injection is unavailable in M1",
-        ));
-    }
     if params.ssh.as_ref().is_some_and(|value| !value.is_null()) {
         return Err(RpcError::new(
             ErrorCode::RuntimeUnavailable,
@@ -1263,6 +1622,35 @@ fn reject_unimplemented(params: &CreateParams) -> Result<(), RpcError> {
         ));
     }
     Ok(())
+}
+
+/// 校验 injected 创建参数并返回规范化 runtime ID。
+///
+/// 非空 `runtime_id` 要求显式授权注入且 `tty` 不得为 `false`；返回 `None`
+/// 表示 native 会话。
+fn managed_runtime_id(params: &CreateParams) -> Result<Option<String>, RpcError> {
+    let Some(runtime_id) = params
+        .runtime_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(None);
+    };
+    if params.tty == Some(false) {
+        return Err(RpcError::new(
+            ErrorCode::BadRequest,
+            "runtime_id 存在时 tty 不能为 false（runtime 仅支持 PTY） / \
+             tty must not be false when runtime_id is set (runtime is PTY-only)",
+        ));
+    }
+    if params.allow_injection != Some(true) {
+        return Err(RpcError::new(
+            ErrorCode::InjectionDenied,
+            "未授权注入 runtime / injection is not authorized for the runtime",
+        ));
+    }
+    Ok(Some(runtime_id.to_string()))
 }
 
 /// 由创建参数构造 `PtyConfig`；缺省命令走平台 shell。
@@ -1303,6 +1691,16 @@ fn spawn_error_code(error: &ProcError) -> ErrorCode {
     match error {
         ProcError::PtyFailed { .. } => ErrorCode::PtyFailed,
         _ => ErrorCode::SpawnFailed,
+    }
+}
+
+/// 受管 spawn 失败时写入会话的错误码。
+///
+/// 事件通道打开失败属于 runtime 不可用；PTY 启动失败沿用原生错误码。
+fn managed_spawn_error_code(error: &ManagedSpawnError) -> ErrorCode {
+    match error {
+        ManagedSpawnError::Io(_) => ErrorCode::RuntimeUnavailable,
+        ManagedSpawnError::Proc(error) => spawn_error_code(error),
     }
 }
 
@@ -1567,6 +1965,56 @@ fn pump(shared: SharedState, id: String, events: std::sync::mpsc::Receiver<ProcE
     }
 }
 
+/// 为受管会话启动 shell 事件泵线程。
+///
+/// 泵在阻塞线程中 `blocking_recv`，不与 tokio 调度器共享线程；通道结束或会话
+/// 进入终态时退出。
+fn spawn_shell_pump(shared: SharedState, id: String, events: mpsc::Receiver<ShellEvent>) {
+    let thread_name = format!("termx-shell-{}", &id[..id.len().min(8)]);
+    let _ = std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || shell_pump(shared, id, events));
+}
+
+/// shell 事件泵：`D` 前先排空 PTY 输出，再应用事件并广播。
+///
+/// 屏障等待有 2s 上限，超时只记录，不阻塞泵；会话终态或通道结束时退出。
+fn shell_pump(shared: SharedState, id: String, mut events: mpsc::Receiver<ShellEvent>) {
+    while let Some(event) = events.blocking_recv() {
+        if event.kind == ShellEventKind::CommandEnd {
+            let barrier = {
+                let state = lock_shared(&shared);
+                state
+                    .managed
+                    .get(&id)
+                    .map(|resources| resources.barrier.clone())
+            };
+            if let Some(barrier) = barrier {
+                if let Err(error) = barrier.barrier(DEFAULT_BARRIER_TIMEOUT) {
+                    tracing::debug!(
+                        %error,
+                        session = %id,
+                        "shell 事件屏障未在时限内排空 / shell event barrier timed out"
+                    );
+                }
+            }
+        }
+        let now = now_rfc3339();
+        let mut state = lock_shared(&shared);
+        match state.tree.managed_apply(&id, &event, &now) {
+            Ok(_) => broadcast_pending(&mut state, &id),
+            Err(SessionTreeError::AlreadyTerminal) | Err(SessionTreeError::NotFound) => break,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    session = %id,
+                    "应用 shell 事件失败 / failed to apply shell event"
+                );
+            }
+        }
+    }
+}
+
 /// 应用单个进程事件并广播产生的会话事件；返回是否已进入终态。
 fn apply_event(shared: &SharedState, id: &str, event: ProcEvent) -> bool {
     let now = now_rfc3339();
@@ -1580,7 +2028,7 @@ fn apply_event(shared: &SharedState, id: &str, event: ProcEvent) -> bool {
                 .tree
                 .mark_interrupted(id, signal_name(signal), "signal", &now)
         }
-        // 原生本地后端不产生 shell 带外事件；忽略。
+        // 原生本地后端不产生 shell 带外事件；受管会话走独立 shell 泵。
         ProcEvent::ShellEvent(_) => Ok(()),
     };
     if applied.is_ok() {
@@ -1588,6 +2036,9 @@ fn apply_event(shared: &SharedState, id: &str, event: ProcEvent) -> bool {
     }
     if terminal {
         state.handles.remove(id);
+        if let Some(resources) = state.managed.remove(id) {
+            resources.shutdown();
+        }
     }
     terminal
 }
