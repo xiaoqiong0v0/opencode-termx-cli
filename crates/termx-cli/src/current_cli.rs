@@ -1,4 +1,4 @@
-//! `termx` 新 CLI（M1-S6b）：基于 [`CurrentClient`] 的 `termx/1` 命令实现。
+//! `termx` CLI：基于 [`CurrentClient`] 的 `termx/1` 命令实现。
 //!
 //! 命令语义见 `docs/design/ADAPTER.md` §3；本模块只做参数映射、结果格式化与
 //! 退出码映射，不解析终端渲染状态。所有会话级命令用 `-s, --session <id|path>`
@@ -97,13 +97,13 @@ enum Command {
     Signal(SignalArgs),
     /// 列出会话树。
     List(ListArgs),
-    /// 执行命令（仅 injected；M1 返回 unsupported_in_native）。
+    /// 执行命令（仅 injected；native 返回 unsupported_in_native）。
     Exec(ExecArgs),
-    /// 读取命令记录（仅 injected；M1 返回 unsupported_in_native）。
+    /// 读取命令记录（仅 injected；native 返回 unsupported_in_native）。
     Transcript(TranscriptArgs),
-    /// SSH 会话（M1 未实现）。
+    /// SSH 会话（当前未实现）。
     Ssh(TrailingArgs),
-    /// 容器会话（M1 未实现）。
+    /// 容器会话（当前未实现）。
     Docker(TrailingArgs),
 }
 
@@ -153,7 +153,7 @@ struct LocalArgs {
     /// 同名冲突时先终止旧会话。
     #[arg(long)]
     force: bool,
-    /// 注入运行时 ID（M1 会得到 runtime_unavailable）。
+    /// 注入运行时 ID（存在即 injected；需 --allow-injection）。
     #[arg(long, value_name = "ID")]
     runtime: Option<String>,
     /// 当次授权注入。
@@ -232,7 +232,7 @@ struct ReadArgs {
     /// 剥离 ANSI 后返回文本。
     #[arg(long)]
     text: bool,
-    /// 数据源；M1 只支持 `buffer`。
+    /// 数据源；当前只支持 `buffer`。
     #[arg(long, value_enum, default_value = "buffer")]
     source: ReadSource,
 }
@@ -511,13 +511,13 @@ pub async fn run(cli: Cli) -> Result<i32, CliError> {
         Command::Ssh(args) => {
             let _ = args.rest;
             Err(CliError::Unsupported(
-                "M1 未实现 ssh 会话 / ssh sessions are unavailable in M1".to_string(),
+                "当前未实现 ssh 会话 / ssh sessions are unavailable".to_string(),
             ))
         }
         Command::Docker(args) => {
             let _ = args.rest;
             Err(CliError::Unsupported(
-                "M1 未实现容器会话 / container sessions are unavailable in M1".to_string(),
+                "当前未实现容器会话 / container sessions are unavailable".to_string(),
             ))
         }
     }
@@ -1085,7 +1085,7 @@ async fn run_list(global: &GlobalArgs, args: ListArgs, json: bool) -> Result<i32
     Ok(0)
 }
 
-/// `exec`：`session.exec`（M1 由 client 返回 unsupported，CLI 透传并退出 2）。
+/// `exec`：`session.exec`（仅 injected；native 由 service 返回 unsupported）。
 async fn run_exec(global: &GlobalArgs, args: ExecArgs, json: bool) -> Result<i32, CliError> {
     let mut client = connect(global).await?;
     let target = resolve_locator(&mut client, &args.session.session).await?;
@@ -1101,12 +1101,21 @@ async fn run_exec(global: &GlobalArgs, args: ExecArgs, json: bool) -> Result<i32
     } else {
         println!("command_id: {}", result.command_id);
         println!("status: {}", result.status);
+        if let Some(code) = result.exit_code {
+            println!("exit_code: {code}");
+        }
+        if result.timed_out {
+            println!("timed_out: true");
+        }
+        if result.incomplete.unwrap_or(false) {
+            println!("incomplete: true");
+        }
         print!("{}", result.output);
     }
-    Ok(0)
+    Ok(result.exit_code.unwrap_or(0).clamp(0, 255))
 }
 
-/// `transcript`：`session.transcript`（M1 由 client 返回 unsupported，CLI 透传并退出 2）。
+/// `transcript`：`session.transcript`（仅 injected；native 由 service 返回 unsupported）。
 async fn run_transcript(
     global: &GlobalArgs,
     args: TranscriptArgs,
@@ -1242,7 +1251,7 @@ const USAGE: &str = "\
   status | attach | detach | claim | release | terminate | prune | resize | signal
   list               会话树 / session tree
   exec | transcript  仅 injected / injected only
-  ssh | docker       M1 未实现 / unavailable in M1
+  ssh | docker       当前未实现 / unavailable
 
 定位 / Addressing:
   -s, --session <id|path>   会话 id 或 path（a/b 嵌套），缺省 default

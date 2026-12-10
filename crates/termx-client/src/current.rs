@@ -430,25 +430,21 @@ impl CurrentClient {
         self.call("runtime.list", serde_json::json!({})).await
     }
 
-    /// `session.exec`：当前 service 仅 injected 支持，返回
-    /// [`CurrentClientError::Unsupported`]。
-    pub async fn exec(&mut self, _params: ExecParams) -> Result<ExecResult, CurrentClientError> {
-        Err(CurrentClientError::Unsupported(
-            "session.exec 仅 injected 会话支持 / session.exec requires an injected session"
-                .to_string(),
-        ))
+    /// `session.exec`：仅 injected；native 由 service 返回
+    /// `unsupported_in_native`，客户端原样透传为 RPC 错误。
+    pub async fn exec(&mut self, params: ExecParams) -> Result<ExecResult, CurrentClientError> {
+        let wait = Duration::from_millis(params.timeout.unwrap_or(5_000)) + RUN_TIMEOUT_MARGIN;
+        self.call_with_timeout("session.exec", params, wait).await
     }
 
-    /// `session.transcript`：当前 service 仅 injected 支持，返回
-    /// [`CurrentClientError::Unsupported`]。
+    /// `session.transcript`：仅 injected；native 由 service 返回
+    /// `unsupported_in_native`。
     pub async fn transcript(
         &mut self,
-        _params: TranscriptParams,
+        params: TranscriptParams,
     ) -> Result<TranscriptResult, CurrentClientError> {
-        Err(CurrentClientError::Unsupported(
-            "session.transcript 仅 injected 会话支持 / session.transcript requires an injected session"
-                .to_string(),
-        ))
+        let wait = self.request_timeout;
+        self.call_with_timeout("session.transcript", params, wait).await
     }
 
     /// 带显式等待上限的请求实现。
