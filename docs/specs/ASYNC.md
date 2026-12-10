@@ -1,7 +1,7 @@
 # 并发交互点清单（ASYNC）
 
 > 术语按**本协议**同步（`docs/specs/PROTOCOL.md`）：RPC 一律 `session.*`、主键 `session_id`。
-> **生产路径已切到 `CurrentService`（`session.*` + `SessionTree` + `native_backend`）；旧 `Service` 仍在、S8 删除。**下表「位置」列含旧/新代码，方法名已按本契约统一；已定：不提供独立 `list` / `output` / 迁移 / 独立等待方法，事件投递只依附 `session.attach`，访问控制 manager 全局 + 输入 lease（`PROTOCOL.md` §8.1）。表内 `output_dropped` 为背压显式事件（`PROTOCOL.md` §13）。
+> **生产路径已切到 `CurrentService`（`session.*` + `SessionTree` + `native_backend`）；旧 `Service` 已删除；旧 core 模块保留给 M2/M3。**下表「位置」列含旧/新代码，方法名已按本契约统一；已定：不提供独立 `list` / `output` / 迁移 / 独立等待方法，事件投递只依附 `session.attach`，访问控制 manager 全局 + 输入 lease（`PROTOCOL.md` §8.1）。表内 `output_dropped` 为背压显式事件（`PROTOCOL.md` §13）。
 > §1.1 为本契约的会话树并发点（设计，代码尚未实现）。
 
 本文件登记 `termx-service` / `termx-core` / `termx-proc` 中所有**并发交互点**（共享状态、保护手段、顺序契约与位置）。新增或改动并发路径时同批更新本文件。

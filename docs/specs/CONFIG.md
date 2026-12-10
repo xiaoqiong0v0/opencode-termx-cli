@@ -167,7 +167,7 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 
 ## 3.4 会话树限额、等待上限与注入产物缓存
 
-- **状态**：协议已冻结（`docs/specs/PROTOCOL.md`），M1 已实现 `limits.*` / `run.timeout` / `read.maxWait` / `read.bufferBytes` 的服务端字段（`ServiceConfig`，`CurrentService` 已消费）；旧 `clientIdle` / `session_ttl` / `interaction.*` 字段随旧 `Service` 在 S8 删除。
+- **状态**：协议已冻结（`docs/specs/PROTOCOL.md`），M1 已实现 `limits.*` / `run.timeout` / `read.maxWait` / `read.bufferBytes` 的服务端字段（`ServiceConfig`，`CurrentService` 已消费）；旧 `clientIdle` / `session_ttl` / `interaction.*` 字段仍保留在 `ServiceConfig`，但已无生产消费者，待后续清理。
 - **限额**：`limits.maxDepth` / `limits.maxSessions` / `limits.maxProcesses` / `limits.maxSubtreeRssBytes` / `limits.maxFds`（默认见 §1，与 `PROTOCOL.md` §5.3 一致）。超软阈值发 `resource_warning`；超硬上限 `depth_blocked` / `resource_blocked` **默认阻断**，`allow_depth` / `allow_resource` 显式授权且仅本次解除。
 - **等待上限**：`read.maxWait`（默认 900000 ms）约束 `session.read` 的 `delay` / `lag` 与条件等待时长；越界返回 `bad_request` 并给出允许区间。
 - **输出缓冲**：`read.bufferBytes`（默认 4 MiB）为每 session raw 环形缓冲；覆盖时 `session.read` 返回 `dropped:true` + 区间，不伪装连续。

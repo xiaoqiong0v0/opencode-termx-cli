@@ -1,13 +1,9 @@
 [package]
 name = "termx-cli"
-description = "termx 客户端 CLI：local/exec/terminal 子命令"
+description = "termx 客户端 CLI：local/run/read/send/session 子命令"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-
-[[bin]]
-name = "termx-cli"
-path = "src/main.rs"
 
 [[bin]]
 name = "termx"

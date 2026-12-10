@@ -15,14 +15,10 @@ path = "src/main.rs"
 
 [dependencies]
 termx-protocol = { path = "../termx-protocol" }
-termx-shell-events = { path = "../termx-shell-events" }
 termx-core = { path = "../termx-core" }
-termx-runtime = { path = "../termx-runtime" }
 # 事件摄取任务直接消费 termx-proc 的 `ProcEvent` 流。
 termx-proc = { path = "../termx-proc" }
-axum = { workspace = true }
 base64 = { workspace = true }
-futures-util = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 subtle = { workspace = true }
@@ -30,7 +26,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
-tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }

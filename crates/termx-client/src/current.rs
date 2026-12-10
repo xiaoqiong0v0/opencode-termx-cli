@@ -3,8 +3,6 @@
 //! 传输形态：环回 TCP，首帧必须是 `hello`，之后每条请求 / 响应 / 事件都是
 //! 一行 JSON。客户端按 `id` 配对响应；读循环遇到 [`Event`] 时入队，供
 //! [`CurrentClient::next_event`] 拉取（`attach` 后 CLI 轮询）。
-//!
-//! 与旧 [`crate::Client`]（WebSocket + `terminal.*`）完全独立，互不影响。
 
 use std::{
     collections::VecDeque,

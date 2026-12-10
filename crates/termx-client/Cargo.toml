@@ -11,12 +11,10 @@ path = "src/lib.rs"
 
 [dependencies]
 termx-protocol = { path = "../termx-protocol" }
-futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
 # 集成测试起真实 service 与真实 PTY/ConPTY，并解码 output 事件。

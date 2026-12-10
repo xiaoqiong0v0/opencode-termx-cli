@@ -6,9 +6,9 @@
 ```text
 ┌──────────────┐   ┌──────────────┐   ┌──────────────┐
 │ opencode     │   │ Web          │   │ CLI / 其他   │
-│ 模型/工具     │   │ 浏览器        │   │ 客户端        │
+│ 模型/工具     │   │ 浏览器(M1 外)  │   │ 客户端        │
 └──────┬───────┘   └──────┬───────┘   └──────┬───────┘
-       │ WebSocket(环回)   │                 │
+       │ TCP 环回 JSON     │                 │
        └───────────────────┼─────────────────┘
                            ▼
                  ┌──────────────────┐
@@ -48,9 +48,9 @@
 附着（每客户端）：attached <-> detached（不影响生命周期）
 idle_timeout > 0：按配置仅 detach 或 terminate
 ```
-- `detach` 只是客户端动作；终端继续运行，re-attach 按 `terminal_id` + `cursor` 恢复。
+- `detach` 只是客户端动作；终端继续运行，re-attach 按 `session_id` + `cursor` 恢复。
 - terminal ID 由 service 生成并持久；opencode/root/child 会话不参与 ownership。
-- 客户端连接只建立 attachment：`attach(terminal_id)` / `detach`。
+- 客户端连接只建立 attachment：`attach(session_id)` / `detach`。
 - `opencode` 会话关闭/重启：只 detach；默认不杀终端。
 - `idle_timeout` 默认 0（永不）；配置为正数时，达到阈值后的行为必须在配置中明确：
   - `detach`：只断开客户端，进程继续；
@@ -60,10 +60,10 @@ idle_timeout > 0：按配置仅 detach 或 terminate
 
 ## 4. 客户端
 - `opencode adapter`：薄层，把模型工具调用映射为 service RPC；不解析终端渲染状态。
-- `Web`：订阅同一 service 事件；raw/transcript/命令输入都走 service，不直连本地 PTY。
-- **Web 每终端独立 xterm，禁止共用实例**：浏览器按 `terminal_id` 维护 `Map<terminal_id, TerminalView>`，每个视图拥有独立 xterm 实例、DOM 容器、游标/history、resize/focus 与输入 lease；切换终端只显隐对应视图，禁止用一个全局 xterm 跨终端复用，也不得用 `term.clear()` 充当隔离。输出事件按 `terminal_id` 写入对应实例；终止/删除/force 替换时 dispose 实例与 DOM。
+- `Web`：后续里程碑；订阅同一 service 事件，不直连本地 PTY。
+- **Web 每终端独立 xterm，禁止共用实例**：浏览器按 `session_id` 维护 `Map<session_id, TerminalView>`，每个视图拥有独立 xterm 实例、DOM 容器、游标/history、resize/focus 与输入 lease；切换终端只显隐对应视图，禁止用一个全局 xterm 跨终端复用，也不得用 `term.clear()` 充当隔离。输出事件按 `session_id` 写入对应实例；终止/删除/force 替换时 dispose 实例与 DOM。
 - `CLI`：调试/运维客户端，和 Web 使用同一协议。
-- `termx-client`：CLI 与 opencode adapter 共用的客户端库，负责服务发现、`hello`、按 `id` 配对请求与 `broadcast` 事件；不解析终端渲染状态。
+- `termx-client`：`termx` CLI 使用的当前契约客户端（`CurrentClient`），负责服务发现、`hello`、按 `id` 配对请求与事件队列；不解析终端渲染状态。
 - 多客户端：同一 terminal 可多 attach；输入冲突需定义 owner/lease，至少保证输出广播顺序。
 
 ## 5. 事件状态机
@@ -89,7 +89,7 @@ started -> output* -> interactive_changed* -> waiting_input*
 - 输出可有界丢弃；状态/终态事件不可丢。
 - 每 terminal 单调 seq；多客户端从 cursor 订阅，断线重连补发/重置。
 - 默认不把命令/输出写日志；历史落盘需显式开关并脱敏。
-- 本机 WebSocket 仅绑定环回地址并做 token 鉴权，避免任意进程/外部注入命令（见 `PROTOCOL.md` §2–§3）。
+- 本机 TCP 仅绑定环回地址并做 token 鉴权，避免任意进程/外部注入命令（见 `PROTOCOL.md` §2–§3）。
 
 ## 7. 依赖与质量门禁
 - 不引入 `node-pty`/`portable-pty` 作为终端实现；OS API 直接绑定。

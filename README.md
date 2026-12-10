@@ -2,9 +2,9 @@
 
 用 Rust 重写终端会话/进程监督层的独立项目，目标是为本地终端与 SSH 终端提供**真实进程状态**、**精确退出/中断**和**交互事件**，而不是依赖输出文本中的完成标记。
 
-> 当前状态：**M0–M6 已完成**（协议、service、本地 PTY/stdio、交互识别、客户端、SSH + helper）；M6 之后已增量落地：exec/read 有界契约、pwsh 宿主输出事件与 `incomplete`/`interactive` 语义、远端 `O` 事件转发、`transcript --limit` 总预算、e2e 固化进 `scripts/`。当前缺口与能力矩阵见 `docs/process/STATUS.md`。
+> 当前状态：**M1 native manager 已实现**（`contract` / `session_tree` / `native_backend` / `CurrentService` / `session.run` / 当前契约 `termx` CLI / 资源采样）。SSH、relay 嵌套、注入、plugin/Web 适配属于后续里程碑；旧 `terminal.*`/WebSocket 路径已删除。当前缺口与能力矩阵见 `docs/process/STATUS.md`。
 
-> 架构：**中心化 termx service**。终端归服务所有；opencode 模型/Web/CLI 都是客户端，经**本机 WebSocket（环回）+ token** 访问。opencode 会话重启只 detach，不杀终端。
+> 架构：**中心化 termx service**。终端归服务所有；opencode 模型/Web/CLI 都是客户端，经**本机 TCP 环回 + 按行 JSON + token** 访问。opencode 会话重启只 detach，不杀终端。
 
 ## 为什么独立
 - 与现有 `opencode-ssh-tool`（Node/TypeScript 插件）解耦，避免 npm 插件构建链与 Rust 二进制/跨平台发布互相牵制。
@@ -54,49 +54,43 @@
 - Linux/macOS：直接调用 PTY 系统接口（`/dev/ptmx`、`grantpt/unlockpt`、termios/ioctl）管理主从端。
 - Windows：直接绑定 `CreatePseudoConsole` / `ResizePseudoConsole` / `ClosePseudoConsole`，配合 `STARTUPINFOEX` 与 Job Object；ConPTY 只作为字节传输层。
 - **自研**：VT/ANSI 解析、屏幕/滚动缓冲、光标/模式、键盘编码、粘贴/焦点、进程组/前台进程、事件状态机。
-- 终端核心跑在**独立 daemon 进程**，绝不继承 opencode 的 stdin/stdout/控制终端；CLI/opencode 通过 WebSocket（环回）/JSON 事件通信。
+- 终端核心跑在**独立 daemon 进程**，绝不继承 opencode 的 stdin/stdout/控制终端；CLI/opencode 通过环回 TCP 的按行 JSON + `session.*` 通信。
 - 如果连 OS PTY/ConPTY 都不允许：只能支持普通程序的 stdin/stdout 管道模式，无法可靠支持 vim/top/ssh 密码提示等全屏交互程序；这是范围裁剪，不是实现细节。
 
 ## CLI 用法
-`termx-cli` 必须显式给出 `--config-dir <DIR>` 或 `--endpoint <URL>` 之一（也可用非空 `TERMX_CONFIG_DIR`），**不再推导平台默认配置目录**。只给 `--config-dir` 时读取其中的 `port` 与 `token` 自动连接；只给 `--endpoint` 时必须提供 `--token` 或非空 `TERMX_TOKEN`（或同时给 `--config-dir` 读取 token 文件）。token 优先级：`--token` > `TERMX_TOKEN` > `<config-dir>/token`；endpoint 必须是 `ws://127.0.0.1:<port>` 或 `ws://[::1]:<port>`。
+`termx` 通过环回 TCP 连接当前 `CurrentService`（`termx/1`）。默认从非空 `TERMX_CONFIG_DIR` 或 `--config-dir <DIR>` 读取 `port`/`token`；也可用 `--port <N>` + `--token <TOKEN>` 显式覆盖。token 优先级：`--token` > `TERMX_TOKEN` > `<config-dir>/token`。
 
 定位与命名：**已有会话一律 `-s, --session <id|path>`**（支持 `a/b` 嵌套路径，默认 `default`）；**创建命令的新会话名用 `--name <path段>`**（默认 `default`）；行数用 `-n, --lines <N>`（默认 100）。不设任何别名。
 
 ```sh
 # 创建命名 PTY（默认 %COMSPEC% / $SHELL）；新会话名走 --name
-termx-cli local --name build
-termx-cli local -c D:/work --env NODE_ENV=development --cols 120 --rows 30 --name build
-termx-cli ssh user@host:22 --name remote
-termx-cli docker my-container --shell sh --name cont
-termx-cli run "echo hi" --timeout 120000
-termx-cli run "make build" --parent build --keep
+termx --config-dir .tmp/termx local --name build
+termx --config-dir .tmp/termx local -c D:/work --env NODE_ENV=development --cols 120 --rows 30 --name build
+termx --config-dir .tmp/termx run "echo hi" --timeout 120000
+termx --config-dir .tmp/termx run "make build" --parent build --keep
 
-# 命令与读取（-s 定位；行数 -n/--lines；按命令收集用 transcript --limit）
-termx-cli exec "make test" -s build --timeout 5000
-termx-cli read -s build -n 100
-termx-cli read -s build --diff
-termx-cli read -s build --grep "ERROR" --only-matches
-termx-cli read -s build --source history
-termx-cli transcript -s build --limit 10 --json
+# 读取（-s 定位；行数 -n/--lines；--diff 使用本地 cursor 文件）
+termx --config-dir .tmp/termx read -s build -n 100
+termx --config-dir .tmp/termx read -s build --diff
+termx --config-dir .tmp/termx read -s build --grep "ERROR" --only-matches
 
 # 终端操作：一律 -s/--session 定位（id 或 path，默认 default）
-termx-cli list --tree
-termx-cli status -s build
-termx-cli send "make test" -s build --enter   # 同一连接内自动 claim
-termx-cli resize -s build --cols 120 --rows 30
-termx-cli signal -s build SIGINT
-termx-cli terminate -s build --subtree
-termx-cli detach --all
+termx --config-dir .tmp/termx list --tree
+termx --config-dir .tmp/termx status -s build
+termx --config-dir .tmp/termx send "make test" -s build --enter   # 同一连接内自动 claim
+termx --config-dir .tmp/termx resize -s build --cols 120 --rows 30
+termx --config-dir .tmp/termx signal -s build SIGINT
+termx --config-dir .tmp/termx terminate -s build --subtree
 
 # prune 必须显式给过滤；不隐式清空
-termx-cli prune --states exited
-termx-cli prune --states exited --older-than 3600000
+termx --config-dir .tmp/termx prune --states exited
+termx --config-dir .tmp/termx prune --states exited --older-than 3600000
 
-# 机器可读：事件/结果为单行 JSON（output 以 base64 承载）
-termx-cli --json list
+# 机器可读：结果为 JSON
+termx --config-dir .tmp/termx list --tree --json
 ```
 
-CLI 是「一次调用一条连接」：`send` 会在同一连接内先自动 `claim` 再发送；`--force` 可抢占他人持有的 lease。会话级子命令必须给 `-s, --session`（创建命令用 `--name` 命名新会话）；`terminate` 显式 `--subtree` 才处理子树，`prune` 必须显式给 `--states`/`--older-than`。创建子命令为 `local` / `ssh` / `docker <container>` / `run`（容器是独立子命令，不在 `local` 上挂开关）。`local`/`ssh`/`docker` 用 `--tty`/`--no-tty`（默认 tty；`tty` 决定 PTY 还是管道）与 `--runtime ID`（给出即注入，需 `--allow-injection`）。`run "<cmd>"` 是**一次性 native 执行**（`session.run`）：默认管道（`--no-tty`）、`--timeout` 默认 120000 ms（禁止 0，上限 900000），等待进程退出返回真实退出码/信号，`stdout`/`stderr` 各 64 KiB 超限 `truncated`；正常结束默认**自动删除会话**并自动清理其资源，`--keep` 才保留并返回 `session_id`，超时杀整个进程树并终止会话（`timed_out=true`），每个父会话默认最多 3 个并发 run（`limits.maxOneshotChildren`）。
+CLI 是「一次调用一条连接」：`send` 会在同一连接内先自动 `claim` 再发送；`--force` 可抢占他人持有的 lease。`exec`/`transcript` 仅 injected（M1 native 返回 `unsupported_in_native`）；`ssh`/`docker` 在 M1 显式未实现。`run "<cmd>"` 是**一次性 native 执行**（`session.run`）：默认管道、`--timeout` 默认 120000 ms（禁止 0，上限 900000），等待进程退出返回真实退出码/信号，`stdout`/`stderr` 各 64 KiB 超限 `truncated`；正常结束默认**自动删除会话**并自动清理其资源，`--keep` 才保留并返回 `session_id`，超时杀整个进程树并终止会话（`timed_out=true`），每个父会话默认最多 3 个并发 run（`limits.maxOneshotChildren`）。
 
 ## 构建与测试
 要求 stable Rust ≥ 1.85（edition 2024）。仓库提交 `Cargo.lock`，本机与 CI 门禁统一使用 `--locked`：
@@ -106,4 +100,4 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
-Windows 本机可用 `scripts/ci.ps1` 一次跑完上述三项门禁。
+Windows 本机可用 `scripts/ci.ps1` 一次跑完上述三项门禁；当前契约 native e2e 用 `pwsh scripts/run-termx-native-e2e.ps1`。

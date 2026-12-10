@@ -47,7 +47,7 @@ adapter 是**薄层**：只把模型工具调用映射为 `termx-service` 的 RP
 | `prune` | `session.prune` | `--states s1,s2`, `--older-than`（ms） | 清理终态会话，返回 `pruned`；不触碰运行中会话 |
 
 ## 4. 事件 → 模型
-- **先 `events()` 再 `attach`**：`termx-client` 把回放事件写入广播通道，没有接收者时会被直接丢弃；adapter 必须先注册接收者。
+- **`attach` 后消费事件**：`CurrentClient` 把事件放入队列，adapter 用 `next_event` 拉取；不要假设事件会自动回放给未 attach 的连接。
 - 处理 `attach` 回放，按 `seq` 去重；事件环已丢弃时由服务端返回 `resync` 快照，客户端整体替换后继续。
 - `waiting_input{confidence,reason}`、`interactive_changed{active,...}`：**仅 injected**，异步通知模型，不阻塞等待命令结束；native 模式不产生这两类事件，也不产生任何完成推断标记。
 - `lease_changed{action: acquired|released|revoked}`：输入 lease 变更广播，模型据此知道谁持有输入权。

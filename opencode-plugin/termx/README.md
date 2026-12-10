@@ -1,6 +1,6 @@
 # @xiaoqiong0v0/opencode-termx
 
-> 本文描述**当前实现**；契约（CLI/协议）以 `docs/specs/PROTOCOL.md` 与 `AGENTS.md` 为准，旧实现的 `-n name`/`read --last`/`-s buffer` 等写法已废弃。
+> **M1 期间未适配当前契约**：本插件仍走旧 `terminal.*`/`root_session_id`/`best_effort`，连当前 `CurrentService` 会得到 `version_mismatch`；插件/Web 适配属于后续里程碑。契约以 `docs/specs/PROTOCOL.md` 与 `AGENTS.md` 为准。
 
 opencode 插件：通过本机 `termx-service` 提供单个 **`termx_cli`** 终端工具（本地 PTY / stdio / SSH），事件与进程状态由 service 负责。参数只有 `{ args: string }`：一条完整命令行，首 token 为子命令。
 

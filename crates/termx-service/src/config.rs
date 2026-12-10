@@ -102,7 +102,7 @@ pub const DEFAULT_STDIO_WRITE_QUEUE_CAPACITY: usize =
 /// 文件日志默认保留天数（含当天）。
 pub const DEFAULT_LOG_MAX_DAYS: u32 = 7;
 /// SSH 连接历史默认条数上限；`0` 表示禁用历史。
-pub const DEFAULT_SSH_HISTORY_LIMIT: usize = crate::ssh_history::DEFAULT_SSH_HISTORY_LIMIT;
+pub const DEFAULT_SSH_HISTORY_LIMIT: usize = 64;
 
 /// 无存活会话超过超时后的处理策略。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
