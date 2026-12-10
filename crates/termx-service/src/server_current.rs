@@ -28,7 +28,7 @@ use subtle::ConstantTimeEq as _;
 use termx_core::{
     native_backend::{ProcHandle, spawn_native},
     now_rfc3339,
-    session_tree::{SessionTree, SessionTreeError},
+    session_tree::{SessionTree, SessionTreeError, resource_warnings},
 };
 use termx_proc::{OutputStream, ProcError, ProcEvent, PtyConfig, resource_snapshot};
 use termx_protocol::{
@@ -93,6 +93,8 @@ struct Shared {
     oneshot: HashMap<OneshotKey, u32>,
     /// `session.run` 默认超时（ms）。
     run_timeout: u64,
+    /// 每会话已广播到的事件高水位（`session_id -> seq`）；用于增量广播与 attach 去重。
+    last_seq: HashMap<String, u64>,
 }
 
 impl Shared {
@@ -104,6 +106,7 @@ impl Shared {
             subscribers: HashMap::new(),
             oneshot: HashMap::new(),
             run_timeout,
+            last_seq: HashMap::new(),
         }
     }
 }
@@ -629,6 +632,22 @@ impl Conn {
     /// `session.create`：建树 -> spawn -> mark_started -> 保存句柄 -> 起事件泵。
     fn create(&mut self, params: CreateParams) -> Result<Dispatch, RpcError> {
         reject_unimplemented(&params)?;
+        sample_running(&self.shared);
+        if !params.allow_resource.unwrap_or(false) {
+            let exceeded = {
+                let state = lock_shared(&self.shared);
+                let result = manager_resources(&state.tree);
+                limit_exceeded(&result.resources, &result.limits)
+            };
+            if let Some(metric) = exceeded {
+                return Err(RpcError::new(
+                    ErrorCode::ResourceBlocked,
+                    format!(
+                        "资源达到硬上限（{metric}），未带 allow_resource / resource hard limit reached ({metric}) without allow_resource"
+                    ),
+                ));
+            }
+        }
         let id = Ulid::generate().to_string();
         let now = now_rfc3339();
         let outcome = {
@@ -656,17 +675,14 @@ impl Conn {
 
         let (handle, events, _pid, _pgid) = spawned.into_parts();
         let handle: Handle = Arc::new(Mutex::new(handle));
-        let last_seq = {
+        {
             let mut state = lock_shared(&self.shared);
             state.tree.mark_started(&id, &now_rfc3339())?;
             state.handles.insert(id.clone(), handle);
-            state
-                .tree
-                .events_since(&id, 0)?
-                .last()
-                .map_or(0, |event| event.seq)
-        };
-        spawn_pump(Arc::clone(&self.shared), id.clone(), events, last_seq);
+            // 无 attach 时只推进高水位；泵随后只广播更新的事件。
+            broadcast_pending(&mut state, &id);
+        }
+        spawn_pump(Arc::clone(&self.shared), id.clone(), events);
 
         ok(CreateResult {
             session: outcome.session,
@@ -825,6 +841,9 @@ impl Conn {
                 Some(since) => state.tree.events_since(&id, since)?,
                 None => Vec::new(),
             };
+            // 已回放（或明确不回放）到当前最后序号：订阅后不再重复收到旧事件。
+            let high = replay.last().map_or(snapshot.seq, |event| event.seq);
+            state.last_seq.insert(id.clone(), high);
             state.subscribers.entry(id.clone()).or_default().insert(
                 self.conn_id.clone(),
                 Subscriber {
@@ -865,9 +884,11 @@ impl Conn {
         let result = {
             let mut state = lock_shared(&self.shared);
             let id = state.tree.resolve(&params.target)?;
-            state
+            let result = state
                 .tree
-                .claim(&id, &self.conn_id, params.force.unwrap_or(false))?
+                .claim(&id, &self.conn_id, params.force.unwrap_or(false))?;
+            broadcast_pending(&mut state, &id);
+            result
         };
         ok(result)
     }
@@ -877,7 +898,9 @@ impl Conn {
         let result = {
             let mut state = lock_shared(&self.shared);
             let id = state.tree.resolve(&params.target)?;
-            state.tree.release(&id, &self.conn_id)?
+            let result = state.tree.release(&id, &self.conn_id)?;
+            broadcast_pending(&mut state, &id);
+            result
         };
         ok(result)
     }
@@ -1018,6 +1041,9 @@ impl Conn {
             for terminated in &ids {
                 state.handles.remove(terminated);
             }
+            for terminated in &ids {
+                broadcast_pending(&mut state, terminated);
+            }
         }
         ok(SimpleResult { ok: true })
     }
@@ -1026,9 +1052,15 @@ impl Conn {
     fn prune(&mut self, params: PruneParams) -> Result<Dispatch, RpcError> {
         let pruned = {
             let mut state = lock_shared(&self.shared);
-            state
+            let pruned = state
                 .tree
-                .prune(params.states.as_deref(), params.older_than, unix_ms())
+                .prune(params.states.as_deref(), params.older_than, unix_ms());
+            if pruned > 0 {
+                // 会话移除后清掉高水位，避免状态随会话轮换无限增长。
+                let Shared { tree, last_seq, .. } = &mut *state;
+                last_seq.retain(|id, _| tree.status(id).is_ok());
+            }
+            pruned
         };
         ok(PruneResult { pruned })
     }
@@ -1069,7 +1101,9 @@ impl Conn {
             .map(|session| session.session_id.clone())
             .collect();
         for id in ids {
-            let _ = state.tree.release(&id, &self.conn_id);
+            if state.tree.release(&id, &self.conn_id).is_ok() {
+                broadcast_pending(&mut state, &id);
+            }
         }
     }
 }
@@ -1156,7 +1190,14 @@ fn sample_running(shared: &SharedState) {
             fds,
             children,
         };
-        let _ = state.tree.update_resources(&id, resources);
+        let _ = state.tree.update_resources(&id, resources.clone());
+        let limits = state.tree.limits().clone();
+        for warning in resource_warnings(&resources, &limits) {
+            let _ = state
+                .tree
+                .push_resource_warning(&id, &warning, &now_rfc3339());
+        }
+        broadcast_pending(&mut state, &id);
     }
 }
 
@@ -1180,6 +1221,20 @@ fn manager_resources(tree: &SessionTree) -> ResourcesResult {
         resources,
         limits: tree.limits().clone(),
     }
+}
+
+/// 返回已达硬上限的指标名；限额为 0 视为不设限。
+fn limit_exceeded(resources: &Resources, limits: &Limits) -> Option<&'static str> {
+    if limits.max_processes > 0 && resources.processes >= limits.max_processes {
+        return Some("processes");
+    }
+    if limits.max_subtree_rss_bytes > 0 && resources.rss_bytes >= limits.max_subtree_rss_bytes {
+        return Some("rss_bytes");
+    }
+    if limits.max_fds > 0 && resources.fds >= limits.max_fds {
+        return Some("fds");
+    }
+    None
 }
 
 /// 拒绝 M1 未实现的注入 / 远端创建参数（中英成对）。
@@ -1496,35 +1551,24 @@ fn mark_run_terminal(shared: &SharedState, id: &str, terminal: RunTerminal) {
 }
 
 /// 为会话启动事件泵线程。
-fn spawn_pump(
-    shared: SharedState,
-    id: String,
-    events: std::sync::mpsc::Receiver<ProcEvent>,
-    last_seq: u64,
-) {
+fn spawn_pump(shared: SharedState, id: String, events: std::sync::mpsc::Receiver<ProcEvent>) {
     let thread_name = format!("termx-pump-{}", &id[..id.len().min(8)]);
     let _ = std::thread::Builder::new()
         .name(thread_name)
-        .spawn(move || pump(shared, id, events, last_seq));
+        .spawn(move || pump(shared, id, events));
 }
 
 /// 事件泵：读 `ProcEvent`，更新会话树并广播新事件。
-fn pump(
-    shared: SharedState,
-    id: String,
-    events: std::sync::mpsc::Receiver<ProcEvent>,
-    mut last_seq: u64,
-) {
+fn pump(shared: SharedState, id: String, events: std::sync::mpsc::Receiver<ProcEvent>) {
     while let Ok(event) = events.recv() {
-        let terminal = apply_event(&shared, &id, event, &mut last_seq);
-        if terminal {
+        if apply_event(&shared, &id, event) {
             break;
         }
     }
 }
 
 /// 应用单个进程事件并广播产生的会话事件；返回是否已进入终态。
-fn apply_event(shared: &SharedState, id: &str, event: ProcEvent, last_seq: &mut u64) -> bool {
+fn apply_event(shared: &SharedState, id: &str, event: ProcEvent) -> bool {
     let now = now_rfc3339();
     let terminal = matches!(event, ProcEvent::Exited(_) | ProcEvent::Signaled(_));
     let mut state = lock_shared(shared);
@@ -1540,17 +1584,27 @@ fn apply_event(shared: &SharedState, id: &str, event: ProcEvent, last_seq: &mut 
         ProcEvent::ShellEvent(_) => Ok(()),
     };
     if applied.is_ok() {
-        if let Ok(events) = state.tree.events_since(id, *last_seq) {
-            if let Some(last) = events.last() {
-                *last_seq = last.seq;
-            }
-            broadcast(&mut state, id, &events);
-        }
+        broadcast_pending(&mut state, id);
     }
     if terminal {
         state.handles.remove(id);
     }
     terminal
+}
+
+/// 广播该会话自上次高水位以来的全部事件，并把高水位推进到最后一条。
+///
+/// 无新事件或没有订阅者时都不报错；调用方必须已持有 `Shared` 锁，且不得在
+/// 持锁期间 `await`（`broadcast` 只做非阻塞 `try_send`）。
+fn broadcast_pending(state: &mut Shared, id: &str) {
+    let since = state.last_seq.get(id).copied().unwrap_or(0);
+    let Ok(events) = state.tree.events_since(id, since) else {
+        return;
+    };
+    if let Some(last) = events.last() {
+        state.last_seq.insert(id.to_string(), last.seq);
+    }
+    broadcast(state, id, &events);
 }
 
 /// 把事件投递给该会话的全部订阅者；队满则标记对应连接断连。

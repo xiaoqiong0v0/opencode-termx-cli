@@ -7,7 +7,11 @@ use std::{fs, net::SocketAddr, time::Duration};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use termx_protocol::{PROTOCOL_VERSION, contract::Response, from_json, to_json};
+use termx_protocol::{
+    PROTOCOL_VERSION,
+    contract::{ErrorCode, Event, EventKind, Response},
+    from_json, to_json,
+};
 use termx_service::{CurrentService, CurrentServiceError, ServiceConfig, TOKEN_FILE_NAME};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -43,7 +47,16 @@ impl TestService {
     /// 用临时目录启动新 service。
     async fn start() -> Self {
         let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let config = ServiceConfig::new(dir.path().to_path_buf());
+        Self::start_with_config(ServiceConfig::new(dir.path().to_path_buf())).await
+    }
+
+    /// 用自定义配置启动新 service。
+    async fn start_with_config(config: ServiceConfig) -> Self {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let config = ServiceConfig {
+            config_dir: dir.path().to_path_buf(),
+            ..config
+        };
         let service = CurrentService::bind(config).await.expect("服务绑定失败");
         let addr = service.local_addr();
         let token = fs::read_to_string(dir.path().join(TOKEN_FILE_NAME))
@@ -145,6 +158,24 @@ impl Client {
                 continue;
             }
             return response;
+        }
+    }
+
+    /// 读取下一条事件帧（忽略非事件帧）。
+    async fn read_event(&mut self) -> Event {
+        loop {
+            let mut line = String::new();
+            let read = timeout(WAIT, self.reader.read_line(&mut line))
+                .await
+                .expect("等待事件超时")
+                .expect("读取事件失败");
+            assert!(read > 0, "连接在事件前关闭");
+            let value: Value =
+                from_json(line.trim_end_matches(['\r', '\n'])).expect("帧 JSON 非法");
+            if value.get("id").is_some() {
+                continue;
+            }
+            return serde_json::from_value(value).expect("Event 解析失败");
         }
     }
 }
@@ -261,5 +292,49 @@ async fn resources_of_pty_session() {
         .call("session.terminate", json!({ "session_id": id }))
         .await;
     assert!(terminate.ok, "terminate 应成功: {terminate:?}");
+    service.stop().await;
+}
+
+/// 资源硬上限：采样发 `session.blocked`，下一次未授权创建返回 `resource_blocked`。
+#[tokio::test]
+async fn resource_limit_emits_block_and_rejects_create() {
+    let mut config = ServiceConfig::new(std::path::PathBuf::new());
+    config.limits.max_processes = 1;
+    let mut service = TestService::start_with_config(config).await;
+    let mut actor = Client::connect(service.addr, &service.token).await;
+    let mut observer = Client::connect(service.addr, &service.token).await;
+
+    let (cmd, args) = long_stdio_command();
+    let created = actor
+        .call("session.create", json!({ "tty": false, "cmd": cmd, "args": args }))
+        .await;
+    let id = session_id(&created);
+    let attach = observer
+        .call("session.attach", json!({ "session_id": id }))
+        .await;
+    assert!(attach.ok, "attach 应成功: {attach:?}");
+
+    let _ = resources_until_ready(&mut actor, &id).await;
+    let event = observer.read_event().await;
+    assert!(
+        matches!(event.kind, EventKind::SessionBlocked { .. }),
+        "应收到 session.blocked: {event:?}"
+    );
+
+    let rejected = actor
+        .call(
+            "session.create",
+            json!({ "tty": false, "cmd": "cmd.exe", "args": ["/C", "echo hi"] }),
+        )
+        .await;
+    assert!(!rejected.ok, "达到硬上限应拒绝创建: {rejected:?}");
+    assert!(matches!(
+        rejected.error.expect("缺少 error").code,
+        ErrorCode::ResourceBlocked
+    ));
+
+    let _ = actor
+        .call("session.terminate", json!({ "session_id": id }))
+        .await;
     service.stop().await;
 }

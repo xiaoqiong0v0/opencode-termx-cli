@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use termx_protocol::{
     PROTOCOL_VERSION,
-    contract::{ErrorCode, Event, EventKind, Response, SessionState},
+    contract::{ErrorCode, Event, EventKind, LeaseAction, Response, SessionState},
     from_json, to_json,
 };
 use termx_service::{CurrentService, CurrentServiceError, ServiceConfig, TOKEN_FILE_NAME};
@@ -718,6 +718,250 @@ async fn run_rejects_out_of_range_timeout() {
             "timeout={timeout} 应映射为 bad_request"
         );
     }
+
+    service.stop().await;
+}
+
+/// 平台命令：长期运行且不产生输出（用于验证无输出时也能收到事件）。
+fn quiet_command() -> (String, Vec<String>) {
+    #[cfg(windows)]
+    {
+        (
+            "cmd.exe".to_string(),
+            vec![
+                "/C".to_string(),
+                "ping -n 300 127.0.0.1 >nul".to_string(),
+            ],
+        )
+    }
+    #[cfg(unix)]
+    {
+        ("sh".to_string(), vec!["-c".to_string(), "sleep 300".to_string()])
+    }
+}
+
+/// 由静默长驻命令构造 `session.create` 参数（stdio）。
+fn quiet_params(name: &str) -> Value {
+    let (program, args) = quiet_command();
+    json!({ "tty": false, "cmd": program, "args": args, "name": name })
+}
+
+/// 读取下一帧并要求它是事件帧（测试中不应有响应到达）。
+async fn next_event(client: &mut Client) -> Event {
+    match client.frame().await {
+        Frame::Event(event) => event,
+        Frame::Response(response) => panic!("不应收到响应: {response:?}"),
+    }
+}
+
+/// 读到满足条件的事件；先前到达的其它事件被丢弃。
+async fn expect_event<F>(client: &mut Client, predicate: F) -> Event
+where
+    F: Fn(&Event) -> bool,
+{
+    loop {
+        let event = next_event(client).await;
+        if predicate(&event) {
+            return event;
+        }
+    }
+}
+
+/// `attach` 响应里的当前最后事件 `seq`。
+fn attach_seq(response: &Response) -> u64 {
+    assert!(response.ok, "attach 应成功: {response:?}");
+    response.result.as_ref().expect("缺少 result")["seq"]
+        .as_u64()
+        .expect("缺少 seq")
+}
+
+/// attach 后不产生新输出也能收到 lease 变更：claim → acquired，release → released。
+#[tokio::test]
+async fn attach_receives_lease_changed_without_new_output() {
+    let mut service = TestService::start().await;
+
+    let mut observer = Client::connect(service.addr).await;
+    observer.handshake(&service.token).await;
+    let created = observer
+        .call("session.create", quiet_params("lease-events"))
+        .await;
+    let (_session_id, path) = session_fields(&created);
+
+    let attach = observer.call("session.attach", json!({ "path": path })).await;
+    assert!(attach.ok, "attach 应成功: {attach:?}");
+
+    let mut owner = Client::connect(service.addr).await;
+    owner.handshake(&service.token).await;
+    let claim = owner.call("session.claim", json!({ "path": path })).await;
+    assert!(claim.ok, "claim 应成功: {claim:?}");
+
+    let acquired = expect_event(&mut observer, |event| {
+        matches!(
+            &event.kind,
+            EventKind::LeaseChanged {
+                action: LeaseAction::Acquired,
+                ..
+            }
+        )
+    })
+    .await;
+
+    let release = owner.call("session.release", json!({ "path": path })).await;
+    assert!(release.ok, "release 应成功: {release:?}");
+
+    let released = expect_event(&mut observer, |event| {
+        matches!(
+            &event.kind,
+            EventKind::LeaseChanged {
+                action: LeaseAction::Released,
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(
+        released.seq > acquired.seq,
+        "release 事件 seq 应大于 claim: acquired={} released={}",
+        acquired.seq,
+        released.seq
+    );
+
+    service.stop().await;
+}
+
+/// terminate 后 attach 客户端收到终态事件，且 seq 严格单调、不重复。
+#[tokio::test]
+async fn terminate_broadcasts_terminal_event_with_monotonic_seq() {
+    let mut service = TestService::start().await;
+
+    let mut terminator = Client::connect(service.addr).await;
+    terminator.handshake(&service.token).await;
+    let created = terminator
+        .call("session.create", quiet_params("terminal-events"))
+        .await;
+    let (_session_id, path) = session_fields(&created);
+
+    let mut observer = Client::connect(service.addr).await;
+    observer.handshake(&service.token).await;
+    let attach = observer.call("session.attach", json!({ "path": path })).await;
+    assert!(attach.ok, "attach 应成功: {attach:?}");
+
+    let terminate = terminator
+        .call("session.terminate", json!({ "path": path }))
+        .await;
+    assert!(terminate.ok, "terminate 应成功: {terminate:?}");
+
+    let mut seqs = Vec::new();
+    loop {
+        let event = next_event(&mut observer).await;
+        if let Some(previous) = seqs.last() {
+            assert!(
+                event.seq > *previous,
+                "事件 seq 应严格单调: previous={previous} current={}",
+                event.seq
+            );
+        }
+        let terminal = matches!(
+            event.kind,
+            EventKind::Interrupted { .. } | EventKind::Exited { .. }
+        );
+        seqs.push(event.seq);
+        if terminal {
+            break;
+        }
+    }
+
+    service.stop().await;
+}
+
+/// attach 的 `since_seq` 不回放已消费事件；新建 attach 不会重复收到 claim 前事件。
+#[tokio::test]
+async fn attach_since_seq_skips_consumed_events() {
+    let mut service = TestService::start().await;
+
+    let mut creator = Client::connect(service.addr).await;
+    creator.handshake(&service.token).await;
+    let created = creator
+        .call("session.create", quiet_params("since-seq"))
+        .await;
+    let (_session_id, path) = session_fields(&created);
+
+    let mut owner = Client::connect(service.addr).await;
+    owner.handshake(&service.token).await;
+    let claim = owner.call("session.claim", json!({ "path": path })).await;
+    assert!(claim.ok, "claim 应成功: {claim:?}");
+
+    // 探测连接拿到当前最后 seq（含 claim 事件），随后断开订阅。
+    let mut probe = Client::connect(service.addr).await;
+    probe.handshake(&service.token).await;
+    let probed = probe.call("session.attach", json!({ "path": path })).await;
+    let consumed = attach_seq(&probed);
+    let detach = probe.call("session.detach", json!({ "path": path })).await;
+    assert!(detach.ok, "detach 应成功: {detach:?}");
+
+    // 从已消费 seq 起 attach：不回放旧事件，只收到之后的 release。
+    let mut observer = Client::connect(service.addr).await;
+    observer.handshake(&service.token).await;
+    let attach = observer
+        .call(
+            "session.attach",
+            json!({ "path": path, "since_seq": consumed }),
+        )
+        .await;
+    assert!(attach.ok, "attach 应成功: {attach:?}");
+    assert_eq!(attach_seq(&attach), consumed, "attach 不应推进 seq");
+
+    let release = owner.call("session.release", json!({ "path": path })).await;
+    assert!(release.ok, "release 应成功: {release:?}");
+    let released = next_event(&mut observer).await;
+    assert!(
+        matches!(
+            &released.kind,
+            EventKind::LeaseChanged {
+                action: LeaseAction::Released,
+                ..
+            }
+        ),
+        "since_seq 后第一条事件应为 release，不应回放旧事件: {:?}",
+        released.kind
+    );
+    assert!(
+        released.seq > consumed,
+        "新事件 seq 应大于已消费 seq: consumed={consumed} released={}",
+        released.seq
+    );
+
+    // 不带 since_seq 的新 attach 同样不回放 claim 前事件。
+    let mut fresh = Client::connect(service.addr).await;
+    fresh.handshake(&service.token).await;
+    let attach = fresh.call("session.attach", json!({ "path": path })).await;
+    assert!(attach.ok, "attach 应成功: {attach:?}");
+
+    let reclaim = owner.call("session.claim", json!({ "path": path })).await;
+    assert!(reclaim.ok, "再次 claim 应成功: {reclaim:?}");
+    let acquired = next_event(&mut fresh).await;
+    assert!(
+        matches!(
+            &acquired.kind,
+            EventKind::LeaseChanged {
+                action: LeaseAction::Acquired,
+                ..
+            }
+        ),
+        "新建 attach 第一条事件应为新的 claim，不应回放旧事件: {:?}",
+        acquired.kind
+    );
+    assert!(
+        acquired.seq > released.seq,
+        "新 attach 收到的 seq 应大于历史事件: released={} acquired={}",
+        released.seq,
+        acquired.seq
+    );
+
+    let terminate = creator
+        .call("session.terminate", json!({ "path": path }))
+        .await;
+    assert!(terminate.ok, "terminate 应成功: {terminate:?}");
 
     service.stop().await;
 }

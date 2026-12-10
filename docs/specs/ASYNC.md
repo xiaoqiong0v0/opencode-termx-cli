@@ -73,8 +73,8 @@
 | 38 | 会话树结构（`session_id` / `parent` / `depth` / `path` / `state`）与限额计数（`max_sessions` / `max_processes` / `max_subtree_rss` / `max_fds`） | 与 registry 同一把锁或独立树锁；**锁序固定、锁内不跨 `await`** | 创建/终止在锁内改树与计数并生成 `warnings[]`；超限判定**先于** spawn，超硬上限先阻断再响应；后端 PTY 操作一律锁外 `spawn_blocking` | `crates/termx-core/src/session_tree.rs`（树/限额/事件环）、`crates/termx-service/src/server_current.rs`（spawn/事件泵）；测试 `session_tree.rs` / `tests/current_service.rs` |
 | 39 | 每 session 事件端点与端点 token | 校验在锁内完成（常量时间比较）；token 不落日志 | 每 session 独立事件端点与端点 token（供 relay/helper 的事件通道）；客户端一律使用 manager token，**访问不分会话**，`hello` 不携带连接身份；端点 token 不参与客户端鉴权 | 待实现（`docs/specs/PROTOCOL.md` §3.1） |
 | 40 | relay（独立 PTY + 双向字节转发 + 信号转发 + exit code 回传） | 每 relay 独立任务；转发不持会话树锁 | 字节只在本 session 内转发，不解析文本、不做完成推断；`SIGWINCH` 沿会话链同步；`SIGINT`/`SIGTERM` 只送当前 session 的前台进程组；relay 退出 → 终止子树、发终态、清理 token/端点 | 待实现（`docs/design/SESSION_TREE.md` §4） |
-| 41 | 资源采样（`processes` / `rss_bytes` / `fds` 子树聚合） | 锁内取快照、锁外 `spawn_blocking` 采集；每 session 独立采样任务 | 采样**不得阻塞终端 I/O**；按需查询 + UI 附着周期采样；阈值跨越在锁内判定并投递 `resource_warning`，采样任务内不直接发事件 | 待实现（`docs/design/SESSION_TREE.md` §5.2） |
-| 42 | 警告/阻断投递（`warnings[]`、`depth_warning`、`resource_warning`、`session.blocked`） | 与树锁同域生成；事件经有界队列非阻塞投递 | 创建/查询响应必须带 `warnings[]`（模型与 UI 同源）；`depth >= 1` 每新增一层必发 `depth_warning`；超硬上限阻断时附原因与解除方式；警告/阻断事件永不因背压丢弃 | 待实现（`docs/specs/PROTOCOL.md` §9–§10） |
+| 41 | 资源采样（`processes` / `rss_bytes` / `fds` 子树聚合） | 锁内取快照、锁外 `spawn_blocking` 采集；每 session 独立采样任务 | 采样**不得阻塞终端 I/O**；按需查询 + UI 附着周期采样；阈值跨越在锁内判定并投递 `resource_warning`，采样任务内不直接发事件 | `crates/termx-proc`（`resource_snapshot`）、`crates/termx-service/src/server_current.rs`（`sample_running`） |
+| 42 | 警告/阻断投递（`warnings[]`、`depth_warning`、`resource_warning`、`session.blocked`） | 与树锁同域生成；事件经有界队列非阻塞投递 | 创建/查询响应必须带 `warnings[]`（模型与 UI 同源）；`depth >= 1` 每新增一层必发 `depth_warning`；超硬上限阻断时附原因与解除方式；警告/阻断事件永不因背压丢弃 | `crates/termx-core/src/session_tree.rs`（`push_resource_warning` / `resource_warnings`）、`server_current.rs`（create 阻断 + `broadcast_pending`） |
 
 ## 2. `session.send` / `resize` / `signal` / `terminate` 的锁纪律
 

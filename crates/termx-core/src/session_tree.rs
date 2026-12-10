@@ -300,6 +300,8 @@ struct SessionEntry {
     /// 并发一次性子会话数；S2a 仅存储，S4 使用。
     #[allow(dead_code)]
     one_shot_children: u32,
+    /// 已广播过的资源阈值警告：code -> severity。
+    resource_warned: HashMap<String, String>,
 }
 
 /// 纯内存会话树。
@@ -490,6 +492,7 @@ impl SessionTree {
             lease: None,
             idle_timeout_ms: params.idle_timeout.unwrap_or(0),
             one_shot_children: 0,
+            resource_warned: HashMap::new(),
         };
         self.sessions.insert(id.clone(), entry);
         self.paths.insert(path, id);
@@ -938,6 +941,46 @@ impl SessionTree {
             .ok_or(SessionTreeError::NotFound)?;
         entry.session.resources = resources;
         Ok(())
+    }
+
+    /// 追加资源阈值事件；同一 `code + severity` 只发一次。
+    ///
+    /// `warn` 写 `resource_warning`，`block` 写 `session.blocked`；事件入日志，
+    /// 由 service 的 `broadcast_pending` 推给已 attach 客户端。
+    pub fn push_resource_warning(
+        &mut self,
+        id: &str,
+        warning: &Warning,
+        ts: &str,
+    ) -> Result<bool, SessionTreeError> {
+        let limits = self.limits.clone();
+        let entry = self
+            .sessions
+            .get_mut(id)
+            .ok_or(SessionTreeError::NotFound)?;
+        let severity = format!("{:?}", warning.severity).to_ascii_lowercase();
+        if entry.resource_warned.get(&warning.code) == Some(&severity) {
+            return Ok(false);
+        }
+        entry
+            .resource_warned
+            .insert(warning.code.clone(), severity);
+        let kind = if warning.severity == Severity::Block {
+            EventKind::SessionBlocked {
+                code: ErrorCode::ResourceBlocked,
+                reason: warning.message.clone(),
+                limits,
+            }
+        } else {
+            EventKind::ResourceWarning {
+                code: warning.code.clone(),
+                severity: warning.severity,
+                metrics: warning.metrics.clone(),
+                message: warning.message.clone(),
+            }
+        };
+        entry.events.emit(kind, ts);
+        Ok(true)
     }
 
     /// 返回资源计数与限额；`subtree=true` 时递归聚合整棵子树。
@@ -2235,6 +2278,51 @@ mod tests {
             warnings[0].metrics["metric"],
             serde_json::json!("processes")
         );
+    }
+
+    #[test]
+    fn resource_warning_events_dedup_by_code_and_escalate() {
+        let mut tree = SessionTree::new(Limits::default());
+        tree.create_with_id("s".to_string(), root_params(None), NOW)
+            .expect("创建");
+        let warn = Warning {
+            code: "resource_warning".to_string(),
+            severity: Severity::Warn,
+            session_id: String::new(),
+            depth: 0,
+            metrics: serde_json::json!({ "metric": "processes" }),
+            message: "warn".to_string(),
+        };
+        assert!(tree.push_resource_warning("s", &warn, NOW).expect("warn"));
+        assert!(
+            !tree
+                .push_resource_warning("s", &warn, NOW)
+                .expect("重复不追加")
+        );
+        let block = Warning {
+            code: "resource_blocked".to_string(),
+            severity: Severity::Block,
+            message: "block".to_string(),
+            ..warn
+        };
+        assert!(
+            tree.push_resource_warning("s", &block, NOW)
+                .expect("block")
+        );
+        let events = tree.events_since("s", 0).expect("events");
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|event| &event.kind)
+            .filter(|kind| {
+                matches!(
+                    kind,
+                    EventKind::ResourceWarning { .. } | EventKind::SessionBlocked { .. }
+                )
+            })
+            .collect();
+        assert_eq!(kinds.len(), 2, "{kinds:?}");
+        assert!(matches!(kinds[0], EventKind::ResourceWarning { .. }));
+        assert!(matches!(kinds[1], EventKind::SessionBlocked { .. }));
     }
 
     #[test]
