@@ -1046,8 +1046,42 @@ fn write_managed_runtime(runtime_dir: &std::path::Path, args: Vec<String>) {
 }
 
 /// 用真实 termx-pwsh 构造受管 runtime（仅 `TERMX_TEST_PWSH` 设置时使用）。
+///
+/// PowerShell 的 `pwsh.exe` 只是 apphost，必须连同同目录的
+/// `Microsoft.PowerShell.ConsoleHost.dll` 等一起复制；只复制 exe 会得到
+/// 一个无法加载 ConsoleHost 的进程，事件通道永远不会连上。
 fn write_pwsh_runtime(runtime_dir: &std::path::Path, pwsh: &std::path::Path) {
-    write_runtime_manifest(runtime_dir, pwsh, Vec::new());
+    let source_dir = pwsh.parent().expect("pwsh 缺少父目录");
+    let bin_dir = runtime_dir.join("bin");
+    fs::create_dir_all(&bin_dir).expect("创建 runtime bin 目录失败");
+    copy_dir(source_dir, &bin_dir);
+    let manifest = json!({
+        "runtimes": [{
+            "id": "termx-test",
+            "name": "termx-test",
+            "version": "9.9.9",
+            "platform": current_platform(),
+            "arch": current_arch(),
+            "bin": "bin/pwsh.exe",
+            "args": [],
+        }]
+    });
+    fs::write(runtime_dir.join("index.json"), manifest.to_string())
+        .expect("写入 runtime manifest 失败");
+}
+
+/// 递归复制目录（测试 runtime 部署用）。
+fn copy_dir(source: &std::path::Path, dest: &std::path::Path) {
+    fs::create_dir_all(dest).expect("创建目标目录失败");
+    for entry in fs::read_dir(source).expect("读取 runtime 目录失败") {
+        let entry = entry.expect("读取 runtime 条目失败");
+        let target = dest.join(entry.file_name());
+        if entry.file_type().expect("读取文件类型失败").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).expect("复制 runtime 文件失败");
+        }
+    }
 }
 
 /// 启动带受管测试 runtime 的 service。

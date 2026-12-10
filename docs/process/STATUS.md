@@ -38,7 +38,7 @@
 
 | 能力 | 问题 |
 |---|---|
-| Windows 受管 `termx-pwsh`（M2） | 代码路径已接：`managed_backend` + `shell_events` + `ManagedTranscript` + `session.exec/transcript`；真实 patched `termx-pwsh` 产物 e2e 未验证（仓库 `.tmp` 是原版 7.6.9，不发事件） |
+| Windows 受管 `termx-pwsh`（M2） | 代码路径已接：`managed_backend` + `shell_events` + `ManagedTranscript` + `session.exec/transcript`；真实 patched `termx-pwsh` 已构建并通过 `exec "exit 7"` e2e（`TERMX_TEST_PWSH` 指向 publish/pwsh.exe）；`.tmp` 的原版 7.6.9 不发事件 |
 | 普通 `bash/sh`（本地、SSH、容器） | 无事件源 → 只能是 native：无命令边界/退出码，`exec`/`transcript` 不可用 |
 | `waiting_input` 对非受管程序 | 启发式（前台 pgrp/静默），带 confidence，不是精确事件（本契约：native 不产生该事件，仅 injected 有） |
 | `termx-pwsh` 的 `Read-Host` | 提示/输入回显计入 `O`；只有 `interactive` 弱标记，无文本过滤 |

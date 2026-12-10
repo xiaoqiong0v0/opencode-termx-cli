@@ -191,12 +191,18 @@ impl ManagedTranscript {
     /// 处理 `C`：pending 优先绑定，`C` 自带 id/command 覆盖 pending 值。
     fn apply_command_start(&mut self, event: &ShellEvent) -> Option<String> {
         let pending = self.pending.take();
-        let id = event
-            .id
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .or_else(|| pending.as_ref().map(|value| value.id.clone()))
+        // exec/send 预分配的 id 必须稳定；宿主 C 自带的 id 只用于内部记录，
+        // 不能覆盖调用方已拿到的 command_id。
+        let id = pending
+            .as_ref()
+            .map(|value| value.id.clone())
+            .or_else(|| {
+                event
+                    .id
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| Ulid::generate().to_string());
         let command = event
             .command
@@ -259,7 +265,16 @@ impl ManagedTranscript {
     /// 处理 `D`：结束运行记录，写入真实退出码；`dropped` 透传为 `incomplete`。
     fn apply_command_end(&mut self, event: &ShellEvent) -> Option<String> {
         let wanted = event.id.as_deref().filter(|value| !value.is_empty());
-        let index = self.find_running(wanted)?;
+        // 单会话同一时刻只有一个运行命令；优先结束 current，兼容宿主 C/D 的 id 与
+        // service 预分配 command_id 不一致。
+        let index = self
+            .current
+            .filter(|index| {
+                self.records
+                    .get(*index)
+                    .is_some_and(|record| record.status == ManagedStatus::Running)
+            })
+            .or_else(|| self.find_running(wanted))?;
         let ended_at_ms = event.ended_at_ms.unwrap_or_else(now_ms);
         let record = &mut self.records[index];
         record.status = ManagedStatus::Done;
