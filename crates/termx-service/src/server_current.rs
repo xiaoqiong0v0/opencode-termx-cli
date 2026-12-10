@@ -969,6 +969,7 @@ impl Conn {
             ));
         }
         let keep = params.keep.unwrap_or(false);
+        let id = Ulid::generate().to_string();
         let create_params = CreateParams {
             parent: params.parent.clone(),
             tty: Some(tty),
@@ -976,10 +977,10 @@ impl Conn {
             args: params.args.clone(),
             cwd: params.cwd.clone(),
             env: params.env.clone(),
+            // 一次性会话不占用 root 的 `default`；并发/已有 default 时路径必须唯一。
+            name: Some(format!("run-{id}")),
             ..CreateParams::default()
         };
-
-        let id = Ulid::generate().to_string();
         {
             let mut state = lock_shared(&self.shared);
             state

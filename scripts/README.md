@@ -8,6 +8,7 @@
 | `ci.ps1` | 本机 CI 门禁（fmt/clippy/test，与 `.github/workflows/ci.yml` 一致） | `pwsh scripts/ci.ps1` | cargo |
 | `termx-plugin-selftest.mjs` | 插件传输层自测：连 service 跑 list/exec/status/terminate | `node scripts/termx-plugin-selftest.mjs <config-dir>`（或 `TERMX_CONFIG_DIR` / `TERMX_ENDPOINT`） | node |
 | `run-termx-native-e2e.ps1` | 当前契约 native e2e：构建 service/`termx` CLI，跑 session/run/resources/client/CLI 套件 | `pwsh scripts/run-termx-native-e2e.ps1 [-SkipBuild] [-TargetDir <dir>]` | cargo |
+| `run-termx-managed-e2e.ps1` | 受管 shell e2e：patched `termx-pwsh` + 真实 `A/B/C/D/O`，验证 `exec "exit 7"`/transcript | `pwsh scripts/run-termx-managed-e2e.ps1 [-PwshPath <pwsh.exe>] [-SkipBuild]` | cargo；patched termx-pwsh 产物 |
 | `run-termx-e2e.ps1` | service e2e 统一入口：构建 → 逐套件启动 termx-service 跑 e2e → 按套件隔离 config 并收尾 | `pwsh scripts/run-termx-e2e.ps1 [-Suite payload\|read-last\|incomplete\|all] [-Port 8170] [-TargetDir <dir>] [-RuntimeSource <dir>] [-SkipBuild]` | cargo、node、npm；另需一份 runtime catalog 部署（`.tmp/termx-e2e-runtime`，含 `index.json` + `termx-pwsh/`，首次使用放置或用 `-RuntimeSource` 指向已有部署） |
 
 ## scripts/e2e/

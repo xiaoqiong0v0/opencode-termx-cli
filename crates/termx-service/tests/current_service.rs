@@ -561,6 +561,32 @@ async fn run_returns_exit_code_and_auto_deletes() {
     service.stop().await;
 }
 
+/// 已有 root `default` 时，`session.run` 仍应使用唯一 path，不报 `session_exists`。
+#[tokio::test]
+async fn run_does_not_conflict_with_existing_default_session() {
+    let mut service = TestService::start().await;
+    let mut client = Client::connect(service.addr).await;
+    client.handshake(&service.token).await;
+
+    let created = client
+        .call("session.create", interactive_params("default"))
+        .await;
+    assert!(created.ok, "创建 default 应成功: {created:?}");
+
+    let cmd = exit_command(7);
+    let response = client.call("session.run", run_params(&cmd)).await;
+    assert!(response.ok, "已有 default 时 run 应成功: {response:?}");
+    assert_eq!(
+        response.result.as_ref().expect("缺少 result")["exit_code"],
+        json!(7)
+    );
+
+    let _ = client
+        .call("session.terminate", json!({ "path": "default" }))
+        .await;
+    service.stop().await;
+}
+
 /// `keep=true`：保留会话并返回 `session_id`，会话处于终态。
 #[tokio::test]
 async fn run_keep_retains_terminal_session() {

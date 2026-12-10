@@ -32,7 +32,7 @@ export interface ServiceConfig {
   endpoint: string;
 }
 
-/** Web 服务配置（传给 termx-service）。 */
+/** Web 服务配置（预留给后续 Web，当前插件未实现）。 */
 export interface WebConfig {
   /** 监听端口；0 表示不启动 Web 服务。 */
   port: number;
@@ -41,9 +41,6 @@ export interface WebConfig {
   /** 登录密码；空表示未设置（远程访问时无法登录）。 */
   password: string;
 }
-
-/** 无存活会话到期策略。 */
-export type ClientIdlePolicy = "never" | "no_children" | "any";
 
 /** 远端注入授权策略：ask 每次确认 / allow 直接允许 / deny 一律拒绝。 */
 export type InjectionConsent = "ask" | "allow" | "deny";
@@ -80,12 +77,10 @@ export interface RemoteConfig {
   injection: InjectionConfig;
 }
 
-/** exec / read 共享的同步等待与轮询配置。 */
+/** exec 默认同步等待配置。 */
 export interface ExecConfig {
   /** 默认同步等待上限（毫秒）；0 = 立即异步/不等待。 */
   timeoutMs: number;
-  /** busy 时的轮询间隔（毫秒）。 */
-  pollMs: number;
 }
 
 /** 插件完整配置。 */
@@ -93,9 +88,9 @@ export interface TermxConfig {
   toolLang: Lang;
   webLang: Lang;
   service: ServiceConfig;
-  /** exec 默认同步等待与 busy 轮询。 */
+  /** exec 默认同步等待。 */
   exec: ExecConfig;
-  /** Web 服务配置：`password` 只经子进程环境变量传递。 */
+  /** Web 服务配置（预留给后续 Web，当前插件未实现）。 */
   web: WebConfig;
   /** 注入默认值：`local.injection` / `remote.injection` 未覆盖的字段继承这里。 */
   injection: InjectionConfig;
@@ -107,8 +102,6 @@ export interface TermxConfig {
   limits: {
     maxTerminals: number;
     sshHistoryLimit: number;
-    clientIdlePolicy: ClientIdlePolicy;
-    clientIdleTimeoutMs: number;
   };
   interaction: { tickMs: number; noOutputMs: number };
   /** 插件缓存根，也是 service 文件日志目录。 */
@@ -129,18 +122,12 @@ const DEFAULT_LOG_MAX_DAYS = 7;
 const DEFAULT_MAX_TERMINALS = 16;
 /** 默认 SSH 连接历史条数上限；0 表示禁用。 */
 const DEFAULT_SSH_HISTORY_LIMIT = 64;
-/** 默认无存活会话超时（毫秒）；0 表示关闭。 */
-const DEFAULT_CLIENT_IDLE_TIMEOUT_MS = 300_000;
-/** 默认无存活会话到期策略。 */
-const DEFAULT_CLIENT_IDLE_POLICY: ClientIdlePolicy = "no_children";
 /** 默认交互识别周期（毫秒）。 */
 const DEFAULT_TICK_MS = 250;
 /** 默认无输出阈值（毫秒）。 */
 const DEFAULT_NO_OUTPUT_MS = 5000;
 /** 默认 exec 同步等待上限（毫秒）。 */
 const DEFAULT_EXEC_TIMEOUT_MS = 5000;
-/** 默认 exec/read busy 轮询间隔（毫秒）。 */
-const DEFAULT_EXEC_POLL_MS = 1000;
 /** 默认 Web 端口；0 表示不启动 Web 服务。 */
 const DEFAULT_WEB_PORT = 0;
 /** 默认只允许本机访问 Web。 */
@@ -167,16 +154,15 @@ const TEMPLATE = `{
     "port": 0,
     // token 文件；留空使用 <configDir>/token
     "tokenFile": "",
-    // 显式 WebSocket endpoint；非空时优先且不自动启动
+    // 显式环回 endpoint（host:port，如 127.0.0.1:7878）；非空时优先且不自动启动
     "endpoint": ""
   },
   "exec": {
-    // exec 默认同步等待 / read busy 等待上限（毫秒）；0 = 立即异步/不等待
-    "timeoutMs": ${DEFAULT_EXEC_TIMEOUT_MS},
-    // busy 时的轮询间隔（毫秒）
-    "pollMs": ${DEFAULT_EXEC_POLL_MS}
+    // exec 默认同步等待上限（毫秒）；0 = 立即异步/不等待
+    "timeoutMs": ${DEFAULT_EXEC_TIMEOUT_MS}
   },
   "web": {
+    // 预留：当前插件未实现 Web
     // Web 服务端口；0 表示不启动 Web 服务
     "port": ${DEFAULT_WEB_PORT},
     // 是否允许远程访问 Web；false 只绑定 127.0.0.1（回环免登录）
@@ -209,11 +195,7 @@ const TEMPLATE = `{
     // 同时运行终端上限
     "maxTerminals": ${DEFAULT_MAX_TERMINALS},
     // SSH 连接历史条数上限；0 表示禁用
-    "sshHistoryLimit": ${DEFAULT_SSH_HISTORY_LIMIT},
-    // 无存活 opencode 会话时的到期策略：never / no_children / any
-    "clientIdlePolicy": "${DEFAULT_CLIENT_IDLE_POLICY}",
-    // 无存活 opencode 会话超时（毫秒）；0 表示关闭
-    "clientIdleTimeoutMs": ${DEFAULT_CLIENT_IDLE_TIMEOUT_MS}
+    "sshHistoryLimit": ${DEFAULT_SSH_HISTORY_LIMIT}
   },
   "interaction": { "tickMs": ${DEFAULT_TICK_MS}, "noOutputMs": ${DEFAULT_NO_OUTPUT_MS} }
 }
@@ -327,7 +309,6 @@ function normalizeConfig(raw: unknown): TermxConfig {
     },
     exec: {
       timeoutMs: asInt(exec.timeoutMs, DEFAULT_EXEC_TIMEOUT_MS, 0, 86_400_000),
-      pollMs: asInt(exec.pollMs, DEFAULT_EXEC_POLL_MS, 1, 60_000),
     },
     web: {
       port: asInt(web.port, DEFAULT_WEB_PORT, 0, 65535),
@@ -341,13 +322,6 @@ function normalizeConfig(raw: unknown): TermxConfig {
     limits: {
       maxTerminals: asInt(limits.maxTerminals, DEFAULT_MAX_TERMINALS, 1, 4096),
       sshHistoryLimit: asInt(limits.sshHistoryLimit, DEFAULT_SSH_HISTORY_LIMIT, 0, 4096),
-      clientIdlePolicy: asClientIdlePolicy(limits.clientIdlePolicy),
-      clientIdleTimeoutMs: asInt(
-        limits.clientIdleTimeoutMs,
-        DEFAULT_CLIENT_IDLE_TIMEOUT_MS,
-        0,
-        86_400_000,
-      ),
     },
     interaction: {
       tickMs: asInt(interaction.tickMs, DEFAULT_TICK_MS, 1, 3_600_000),
@@ -454,17 +428,6 @@ function asInt(value: unknown, fallback: number, min: number, max: number): numb
     return fallback;
   }
   return value;
-}
-
-/** 取无存活会话策略；无法识别回退默认值。 */
-function asClientIdlePolicy(value: unknown): ClientIdlePolicy {
-  if (typeof value !== "string") return DEFAULT_CLIENT_IDLE_POLICY;
-  const policy = value.trim().toLowerCase();
-  if (policy === "never" || policy === "any" || policy === "no_children") {
-    return policy;
-  }
-  if (policy === "no-children" || policy === "nochildren") return "no_children";
-  return DEFAULT_CLIENT_IDLE_POLICY;
 }
 
 /** 取注入授权策略：只接受 ask/allow/deny，其他值回退 `fallback`（默认 ask）。 */

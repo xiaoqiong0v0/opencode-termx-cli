@@ -9,7 +9,7 @@ import { join } from "node:path";
 import createLogger from "@xiaoqiong0v0/opencode-plugin-logger";
 import type { TermxConfig } from "./config.js";
 import { createI18n } from "./i18n.js";
-import { TermxClient } from "./termx-rpc.mjs";
+import { normalizeEndpoint, TermxClient } from "./termx-rpc.mjs";
 
 const log = createLogger("opencode-termx");
 
@@ -55,9 +55,13 @@ export async function ensureConnection(config: TermxConfig): Promise<TermxConnec
   const t = createI18n(config.toolLang);
   const service = config.service;
 
-  // 1) 显式 endpoint 优先，完全不 autostart。
+  // 1) 显式 endpoint 优先，完全不 autostart；只接受环回 host:port。
   if (service.endpoint) {
-    return { endpoint: service.endpoint, token: requireToken(config, t) };
+    try {
+      return { endpoint: normalizeEndpoint(service.endpoint), token: requireToken(config, t) };
+    } catch {
+      throw new Error(t("err.endpointInvalid", { endpoint: service.endpoint }));
+    }
   }
 
   // 2) 已有 port/token 且能握手成功，直接复用。
@@ -83,7 +87,7 @@ function readExistingConnection(config: TermxConfig): TermxConnection | null {
   const port = tryReadPort(config);
   const token = readOptionalToken(config);
   if (port === null || !token) return null;
-  return { endpoint: `ws://127.0.0.1:${port}`, token };
+  return { endpoint: `127.0.0.1:${port}`, token };
 }
 
 /** 尝试握手；失败返回 false（不抛错，便于回退 autostart）。 */
@@ -91,12 +95,10 @@ async function probe(connection: TermxConnection): Promise<boolean> {
   let client: TermxClient | null = null;
   try {
     client = await TermxClient.connect({
-      url: connection.endpoint,
+      endpoint: connection.endpoint,
       token: connection.token,
       client: "opencode-termx-probe",
       timeoutMs: PROBE_TIMEOUT_MS,
-      // 健康检查借用固定会话身份；不参与保活，连接随即关闭。
-      rootSessionId: "termx-probe",
     });
     return true;
   } catch {
@@ -195,8 +197,6 @@ function buildServiceEnv(config: TermxConfig): NodeJS.ProcessEnv {
     ...process.env,
     TERMX_MAX_TERMINALS: String(config.limits.maxTerminals),
     TERMX_SSH_HISTORY_LIMIT: String(config.limits.sshHistoryLimit),
-    TERMX_CLIENT_IDLE_POLICY: config.limits.clientIdlePolicy,
-    TERMX_CLIENT_IDLE_TIMEOUT_MS: String(config.limits.clientIdleTimeoutMs),
     TERMX_INTERACTION_TICK_MS: String(config.interaction.tickMs),
     TERMX_INTERACTION_NO_OUTPUT_MS: String(config.interaction.noOutputMs),
     TERMX_REMOTE_INJECTION_CONSENT: injection.consent,

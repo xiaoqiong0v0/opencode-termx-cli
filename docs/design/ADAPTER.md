@@ -6,7 +6,7 @@
 adapter 是**薄层**：只把模型工具调用映射为 `termx-service` 的 RPC，并接收事件做异步通知；**不解析终端渲染状态**，不持有终端对象。插件只暴露一个工具 **`termx_cli`**（参数 `{ args: string }`，完整命令行字符串），避免与旧全局 `term_cli` 重名；子命令解析规则与旧项目一致（单/双引号、空引号、未闭合引号报错）。本仓参考实现位于 `opencode-plugin/termx/src`；本文件定义契约，其他实现可复用 `termx-client`。
 
 ## 1. 连接与鉴权
-- 发现：读取配置目录下 `port` 与 `token`（`TERMX_CONFIG_DIR` 可覆盖），组装 `ws://127.0.0.1:<port>`。
+- 发现：读取配置目录下 `port` 与 `token`（`TERMX_CONFIG_DIR` 可覆盖），组装 `127.0.0.1:<port>` 的 TCP 行 JSON 连接。
 - 令牌优先级：`--token-file` > `TERMX_TOKEN` > 默认 token 文件；显式 `--endpoint` 只替换地址，不改变 token 优先级。
 - 首帧必须 `hello{proto:"termx/1", token, client}`；`hello` 不携带连接级身份字段。失败错误：`auth_failed` / `version_mismatch`。
 - **访问控制 manager 全局**：持 token 的客户端可对任意 session 执行只读/附着方法（`session.tree` / `session.status` / `session.read` / `session.attach` / `session.transcript`）；**输入**由 lease 控制（`session.claim` → `session.send`）。不存在按 opencode 会话划分的可见性或权限。

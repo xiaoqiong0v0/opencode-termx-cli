@@ -2,7 +2,7 @@
 
 用 Rust 重写终端会话/进程监督层的独立项目，目标是为本地终端与 SSH 终端提供**真实进程状态**、**精确退出/中断**和**交互事件**，而不是依赖输出文本中的完成标记。
 
-> 当前状态：**M1 native manager 已实现**（`contract` / `session_tree` / `native_backend` / `CurrentService` / `session.run` / 当前契约 `termx` CLI / 资源采样）。SSH、relay 嵌套、注入、plugin/Web 适配属于后续里程碑；旧 `terminal.*`/WebSocket 路径已删除。当前缺口与能力矩阵见 `docs/process/STATUS.md`。
+> 当前状态：**M1 native manager 已实现**（`contract` / `session_tree` / `native_backend` / `CurrentService` / `session.run` / 当前契约 `termx` CLI / 资源采样）。SSH、relay 嵌套、注入、Web 适配属于后续里程碑；opencode 插件已适配当前 TCP/`session.*` 契约，旧 `terminal.*`/WebSocket 路径已删除。当前缺口与能力矩阵见 `docs/process/STATUS.md`。
 
 > 架构：**中心化 termx service**。终端归服务所有；opencode 模型/Web/CLI 都是客户端，经**本机 TCP 环回 + 按行 JSON + token** 访问。opencode 会话重启只 detach，不杀终端。
 

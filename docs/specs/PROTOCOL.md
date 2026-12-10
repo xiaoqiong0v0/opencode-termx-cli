@@ -28,24 +28,22 @@
 
 - 客户端（opencode adapter / Web / CLI）与 `termx-service` 之间的本机通信。
 - `termx-service` 与远端 `termx-helper` 的握手与降级（复用同一事件语义）。
-- **仅本机**：WebSocket 绑定环回地址（`127.0.0.1` / `::1`），不监听外部地址、不做跨机访问。
+- **仅本机**：TCP 绑定环回地址（`127.0.0.1` / `::1`），不监听外部地址、不做跨机访问。
 - 会话树（嵌套 session、relay、层级/资源可见，见 §10）与注入产物投递（见 §11）。
 
 ## 2. 传输
 
-- 统一使用**本机 WebSocket**：`ws://127.0.0.1:<port>`（IPv6 为 `ws://[::1]:<port>`）。
+- 统一使用**本机 TCP**：`127.0.0.1:<port>`（IPv6 为 `[::1]:<port>`）。
 - 仅绑定环回地址，拒绝非环回连接；端口默认值由配置提供，避免硬编码。
-- 帧：每个 WebSocket **text frame 承载一个完整 JSON 对象**（纯 JSON 文本；前置换行可容忍）。二进制载荷用 base64。
+- 帧：每行承载一个完整 JSON 对象（JSON Lines；容忍空行与行首/行尾空白）。二进制载荷用 base64。
 - 单帧上限可配置；超限视为 `bad_request`。
 - 不提供 Unix socket / named pipe 客户端传输（后续如需再评估）。
 
-### 2.1 Web 网关（W1）
+### 2.1 Web 网关（后置）
 
-- `--web-port > 0` 时额外启动 HTTP + WebSocket 网关；`/ws` 代理到内部环回 service。
-- 浏览器不持有内部 token：网关先以 `hello{proto:"termx/1", token, client:"termx-web"}` 建立连接，再原样双向转发帧。
-- 默认只绑定 `127.0.0.1`（回环免登录）；`--web-allow-remote true` 时绑定 `0.0.0.0`，非回环请求必须经 `/login` 建立会话 Cookie（`termx_web`）。
-- 远程访问必须配置密码（环境变量 `TERMX_WEB_PASSWORD`）；未配置时登录必失败。密码与内部 token 不写日志、不进命令行。
-- `/ws` 升级前校验 Host/Origin 防 CSWSH：本机模式要求 Host 为回环主机且 Origin（若有）同源；远程模式要求 Origin 存在且同源；失败 403 不升级。
+- 当前 `CurrentService` 不提供 HTTP/WebSocket 网关；Web 适配为后续里程碑。
+- 需要时网关仍以 `hello{proto:"termx/1", token, client:"termx-web"}` 代持 token 连接内部 TCP，并双向转发行 JSON。
+- 浏览器不接触 manager token；远程访问须另行设计登录与 Origin 校验。
 
 ## 3. 鉴权
 
@@ -53,8 +51,8 @@
 - 服务端 token 优先级：`--token-file` > 非空 `TERMX_TOKEN` > `<config-dir>/token`（缺失时生成）。
 - 客户端必须显式提供配置目录或 endpoint（`--config-dir` / `--endpoint` / 非空 `TERMX_CONFIG_DIR`），不回退平台默认目录；客户端 token 优先级：`--token` > `TERMX_TOKEN` > `<config-dir>/token`。
 - token 同目录临时文件 + rename 原子写入；轮换 = 删除 token 文件或显式轮换（后续），旧 token 即失效；不写日志。
-- token 经 `hello.token` 校验，也可用 `Authorization: Bearer <token>`；两者同给时**头优先**。
-- 仅接受环回连接；非环回在 WebSocket 握手阶段拒绝。握手失败返回 `auth_failed` 并断开；无匿名访问。
+- token 经首帧 `hello.token` 校验；当前 TCP 传输不读取 `Authorization` 头。
+- 仅接受环回连接；非环回拒绝。握手失败返回 `auth_failed` 并断开；无匿名访问。
 
 ### 3.1 token 作用域（manager 全局）
 
