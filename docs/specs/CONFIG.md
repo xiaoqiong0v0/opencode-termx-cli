@@ -149,7 +149,7 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 - 启动前检查文件存在且可执行；Windows 按 `.exe/.cmd/.bat/.com`，Unix 检查执行位。
 - `platform` / `arch` 与 `std::env::consts` 对齐：`windows|linux|macos`、`x86_64|aarch64`。
 - `runtime.list` 只返回当前平台兼容项；`available` 表示 bin 存在且可执行（不暴露绝对路径）。
-- v2 中 `session.create` 用扁平 `runtime_id` 表达注入：`runtime_id` 非空即 injected（需 `allow_injection`，且 `tty` 必须为 true），缺失即 native；`tty` 决定 I/O 形态（默认 `true`，`session.run` 默认 `false`）。`runtime_id` 与自定义 `cmd/args` 互斥，服务端用 manifest 的 `bin`/`args` 覆盖。未知 ID → `not_found`；平台不兼容、路径越界、文件缺失/不可执行 → `bad_request`（见 `docs/specs/PROTOCOL.md` §8.2）。
+- 本契约中 `session.create` 用扁平 `runtime_id` 表达注入：`runtime_id` 非空即 injected（需 `allow_injection`，且 `tty` 必须为 true），缺失即 native；`tty` 决定 I/O 形态（默认 `true`，`session.run` 默认 `false`）。`runtime_id` 与自定义 `cmd/args` 互斥，服务端用 manifest 的 `bin`/`args` 覆盖。未知 ID → `not_found`；平台不兼容、路径越界、文件缺失/不可执行 → `bad_request`（见 `docs/specs/PROTOCOL.md` §8.2）。
 
 ## 3.3 SSH 连接历史
 
@@ -165,9 +165,9 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 - 淘汰：超限先淘汰 `use_count` 最小者；相同 `use_count` 淘汰 `last_used` 最旧者。
 - 列表：`ssh.history.list` 持 manager token 即可调用（manager 全局访问），按 `last_used` 降序；可选用 `ssh.history.remove` / `ssh.history.clear`。
 
-## 3.4 会话树限额、等待上限与注入产物缓存（v2）
+## 3.4 会话树限额、等待上限与注入产物缓存
 
-- **状态**：协议 v2 已冻结（`docs/specs/PROTOCOL.md`），**代码仍为 v1**；以下配置 M1 起生效，env 覆盖名待实现确认（沿用 §1 的 `limits.*` 由插件转传 service 的模式）。
+- **状态**：协议已冻结（`docs/specs/PROTOCOL.md`），**代码尚未按本契约重写**；以下配置 M1 起生效，env 覆盖名待实现确认（沿用 §1 的 `limits.*` 由插件转传 service 的模式）。
 - **限额**：`limits.maxDepth` / `limits.maxSessions` / `limits.maxProcesses` / `limits.maxSubtreeRssBytes` / `limits.maxFds`（默认见 §1，与 `PROTOCOL.md` §5.3 一致）。超软阈值发 `resource_warning`；超硬上限 `depth_blocked` / `resource_blocked` **默认阻断**，`allow_depth` / `allow_resource` 显式授权且仅本次解除。
 - **等待上限**：`read.maxWait`（默认 900000 ms）约束 `session.read` 的 `delay` / `lag` 与条件等待时长；越界返回 `bad_request` 并给出允许区间。
 - **输出缓冲**：`read.bufferBytes`（默认 4 MiB）为每 session raw 环形缓冲；覆盖时 `session.read` 返回 `dropped:true` + 区间，不伪装连续。
@@ -182,8 +182,8 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 - 必须显式 `--config-dir` 或 `--endpoint`（或非空 `TERMX_CONFIG_DIR`）；无平台默认。
 - token 优先级：`--token` > `TERMX_TOKEN` > `<config-dir>/token`。
 - 端口读 `<config-dir>/port`。
-- **访问控制（v2 已定）**：manager 全局——持 token 即可对任意会话 list/attach/read；**输入**由 lease 控制（`claim`/`release`）。CLI 不提供任何身份/作用域参数；`hello` 只带 `{ proto, token, client }`。
-- **内置 runtime**：v2 注入只由 `runtime_id` 是否存在决定（`PROTOCOL.md` §7/§8.2）——CLI 对应 `--runtime <ID>`（给出即注入）+ `--allow-injection`，I/O 形态用 `--tty`/`--no-tty`（默认 tty）。`--runtime` 与自定义 `cmd/args` 互斥。`termx-cli runtime list` 暂未实现（可通过 Web/协议 `runtime.list` 查询）。
+- **访问控制（已定）**：manager 全局——持 token 即可对任意会话 list/attach/read；**输入**由 lease 控制（`claim`/`release`）。CLI 不提供任何身份/作用域参数；`hello` 只带 `{ proto, token, client }`。
+- **内置 runtime**：注入只由 `runtime_id` 是否存在决定（`PROTOCOL.md` §7/§8.2）——CLI 对应 `--runtime <ID>`（给出即注入）+ `--allow-injection`，I/O 形态用 `--tty`/`--no-tty`（默认 tty）。`--runtime` 与自定义 `cmd/args` 互斥。`termx-cli runtime list` 暂未实现（可通过 Web/协议 `runtime.list` 查询）。
 - 插件按 `endpoint + token` 建立/复用连接；连接只是传输通道，不携带身份、不需要任何保活消息。opencode 会话关闭/重启只 `detach`，终端继续运行；Web 网关连接不经插件。
 
 ### 会话存活

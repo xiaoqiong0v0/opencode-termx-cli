@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
+pub mod contract;
 pub mod helper;
 pub mod injection;
 pub mod shell_events;

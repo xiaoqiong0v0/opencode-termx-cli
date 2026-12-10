@@ -1,6 +1,6 @@
 # 参考实现与已知坑
 
-> 历史文档（v1）：仅作背景记录，v2 契约以 docs/specs/PROTOCOL.md 为准；文中 root_session_id/admin/heartbeat/best_effort 等概念已废弃。
+> 历史文档：仅作背景记录，当前契约以 docs/specs/PROTOCOL.md 为准；文中 root_session_id/admin/heartbeat/best_effort 等概念已废弃。
 
 本文写给 `opencode-termx-cli` 的新会话；参考实现为旧项目 `opencode-ssh-tool`（v0.7.5，commit `481cca8`）。新项目不要复制旧实现，只借鉴其**已验证的语义**与踩坑。
 

@@ -17,6 +17,7 @@ pub mod logging;
 mod marker;
 mod ordering;
 mod server;
+mod server_current;
 pub mod shell_events;
 mod ssh_history;
 mod web;
@@ -30,3 +31,4 @@ pub use config::{
     TOKEN_FILE_NAME,
 };
 pub use server::{Service, ServiceError};
+pub use server_current::{CurrentService, CurrentServiceError};

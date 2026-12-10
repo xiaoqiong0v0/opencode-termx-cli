@@ -1,4 +1,4 @@
-# AGENTS.md（项目级 v2）
+# AGENTS.md（项目级）
 
 本文件是 `opencode-termx-cli` 的硬约束。与全局 AGENTS.md 冲突时，本文件优先。
 
@@ -27,7 +27,7 @@
 1. **模式判定（两个正交字段）**：`tty` 决定 I/O 形态——`true` 为 PTY（可 `resize`、跑 TUI），`false` 为管道（普通程序，无 TTY）；`runtime_id` 是否存在决定是否注入——无 `runtime_id` 即 native，有 `runtime_id`（如 `termx-bash`）即 injected（需 `allow_injection` 授权，且 `tty` 必须为 true，runtime 目前只支持 PTY）。创建默认：`local`/`ssh`/`docker` 为 `tty=true`，`run` 为 `tty=false`。
 2. **native（原生）**：只提供原始输入/输出（`lines`/`diff`/`grep`/`delay`/`lag`）；不做命令边界、完成、交互或缺失判断；**不得产生 `best_effort`/`incomplete`/`interactive`**。
 3. **injected（注入）**：受管程序发 `A/B/C/D/O/X` 事件；命令边界、退出码、输出归属精确；提供 `exec`/`transcript`；**精确路径不得带 `best_effort`**。
-4. **不存在 `best_effort`**：v2 没有“半精确”状态；注入失败就是 native（附 `injection_*` 错误/警告）。
+4. **不存在 `best_effort`**：本契约没有“半精确”状态；注入失败就是 native（附 `injection_*` 错误/警告）。
 5. `incomplete` 只属于 injected（文本可能缺失）；native 不产生。
 
 ## 5. 嵌套与资源
@@ -45,7 +45,7 @@
 
 ## 7. 协议与参数约定
 
-1. 主协议 `termx/2`，helper `termx-helper/2`；不保留 v1 字段/方法/名称。
+1. 主协议 `termx/1`，helper `termx-helper/1`；不保留旧实现的字段/方法/名称。
 2. **时间单位统一 ms，名称不加后缀**（`timeout`/`older_than`/`delay`/`lag`），文档与帮助只写“单位 ms”。
 3. 参数按常规习惯（CLI 契约，不设任何别名）：
    - **定位**：所有已存在会话的命令用 `-s, --session <id|path>`（支持 `a/b` 嵌套），默认 `default`；创建命令的新会话名用 `--name <path段>`（默认 `default`）；不存在按 name 定位的写法。
@@ -68,7 +68,7 @@
 
 - [ ] 是否引入了猜测、静默完成或文本标记作为主判据？
 - [ ] 是否留了兼容层、旧字段、别名或旧测试妥协？（应删除）
-- [ ] 是否使用了 `root_session_id`/`admin`/`@web`/`rebind`/`heartbeat`/`best_effort`/`revision` 等 v1 概念？（应删除）
+- [ ] 是否使用了 `root_session_id`/`admin`/`@web`/`rebind`/`heartbeat`/`best_effort`/`revision` 等旧概念？（应删除）
 - [ ] `-s` 是否按 `session_id`/`path` 定位、`-n` 是否为行数、创建名是否走 `--name`？时间参数是否 ms 且无后缀？
 - [ ] 模态（native/injected）边界是否清晰：native 无推断标记，injected 无 `best_effort`？
 - [ ] 协议/状态/能力矩阵是否同批更新？

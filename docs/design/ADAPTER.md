@@ -1,14 +1,14 @@
 # opencode adapter 映射（termx_cli 单工具 → RPC）
 
-> 术语按 **协议 v2** 同步（`docs/specs/PROTOCOL.md`）：RPC 一律 `session.*`、主键 `session_id`、首帧 `proto:"termx/2"`。
-> v2 已定：不提供独立订阅方法（事件依附 `attach`）、不提供会话绑定迁移（换客户端用 `attach` + `claim`）、不提供独立 `list`（用 `session.tree`）、不提供独立 `output`（用 `session.read` 的 `grep`）。`exec` / `transcript` **仅 injected 模式**可用，native 返回 `unsupported_in_native`；`run` 是 native 一次性执行（`session.run`），不受该错误约束。模式由 `tty`（I/O 形态）与 `runtime_id` 是否存在（注入）两个正交字段决定，见 `PROTOCOL.md` §7。
+> 术语按 **本协议** 同步（`docs/specs/PROTOCOL.md`）：RPC 一律 `session.*`、主键 `session_id`、首帧 `proto:"termx/1"`。
+> 已定：不提供独立订阅方法（事件依附 `attach`）、不提供会话绑定迁移（换客户端用 `attach` + `claim`）、不提供独立 `list`（用 `session.tree`）、不提供独立 `output`（用 `session.read` 的 `grep`）。`exec` / `transcript` **仅 injected 模式**可用，native 返回 `unsupported_in_native`；`run` 是 native 一次性执行（`session.run`），不受该错误约束。模式由 `tty`（I/O 形态）与 `runtime_id` 是否存在（注入）两个正交字段决定，见 `PROTOCOL.md` §7。
 
 adapter 是**薄层**：只把模型工具调用映射为 `termx-service` 的 RPC，并接收事件做异步通知；**不解析终端渲染状态**，不持有终端对象。插件只暴露一个工具 **`termx_cli`**（参数 `{ args: string }`，完整命令行字符串），避免与旧全局 `term_cli` 重名；子命令解析规则与旧项目一致（单/双引号、空引号、未闭合引号报错）。本仓参考实现位于 `opencode-plugin/termx/src`；本文件定义契约，其他实现可复用 `termx-client`。
 
 ## 1. 连接与鉴权
 - 发现：读取配置目录下 `port` 与 `token`（`TERMX_CONFIG_DIR` 可覆盖），组装 `ws://127.0.0.1:<port>`。
 - 令牌优先级：`--token-file` > `TERMX_TOKEN` > 默认 token 文件；显式 `--endpoint` 只替换地址，不改变 token 优先级。
-- 首帧必须 `hello{proto:"termx/2", token, client}`；`hello` 不携带连接级身份字段。失败错误：`auth_failed` / `version_mismatch`。
+- 首帧必须 `hello{proto:"termx/1", token, client}`；`hello` 不携带连接级身份字段。失败错误：`auth_failed` / `version_mismatch`。
 - **访问控制 manager 全局**：持 token 的客户端可对任意 session 执行只读/附着方法（`session.tree` / `session.status` / `session.read` / `session.attach` / `session.transcript`）；**输入**由 lease 控制（`session.claim` → `session.send`）。不存在按 opencode 会话划分的可见性或权限。
 - 连接缓存键为 `endpoint + token`；同一 opencode 会话可复用一条连接，也可多会话共用连接，语义无差别。
 - Web 网关连接是普通连接（`hello{client:"termx-web"}`），由网关代持 token 并双向转发，浏览器不接触 token。
@@ -16,7 +16,7 @@ adapter 是**薄层**：只把模型工具调用映射为 `termx-service` 的 RP
 
 ## 2. 会话键与寻址
 - 定位：`session_id` 或 `path`（见 `docs/specs/PROTOCOL.md` §8.2）。CLI 的 `-s, --session <id|path>` **就是定位**：`-s work`、`-s a/b` 表示嵌套路径，缺省 `default`；不存在独立的 `name` 定位键，`--name` 只是创建时给 path 用的一段；`-n` 归行数（`-n, --lines`），不参与定位。
-- **访问控制（v2 已定）**：manager 全局 + 输入 lease（见 §1）；无按会话隔离、无绑定迁移、无全局订阅。
+- **访问控制（已定）**：manager 全局 + 输入 lease（见 §1）；无按会话隔离、无绑定迁移、无全局订阅。
 - 同名且无 `force` → `session_exists`（错误里带旧 `session_id`），adapter 应把说明透传给用户/模型。
 - `force=true` 覆盖：旧会话落 `interrupted{source:"terminate"}`，再创建新会话。
 - 只有 **session 级方法**（`attach`/`detach`/`claim`/`release`/`status`/`read`/`send`/`resize`/`signal`/`terminate`/`transcript`/`exec`）使用定位器；服务级方法（`hello`/`runtime.list`/`ssh.history.*`）不使用。

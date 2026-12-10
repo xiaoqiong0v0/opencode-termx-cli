@@ -1,19 +1,19 @@
-# 协议规格：termx protocol v2
+# 协议规格：termx protocol
 
-> **协议 v2（设计冻结，代码尚未实现；当前实现为 v1）**
-> 自 M0 起本文件为唯一权威；M1 起按本文实现。v1 字段/RPC/配置**不留兼容层、不留别名**。
+> **协议（设计冻结，代码尚未按本契约重写）**
+> 自 M0 起本文件为唯一权威；M1 起按本文实现。旧实现的字段/RPC/配置**不留兼容层、不留别名**。
 
-- 状态：**v2 设计冻结**（M0）；破坏式演进。
+- 状态：**设计冻结**（M0）；破坏式演进。
 - 依据：`AGENTS.md`（完美优先、不做兼容、禁止猜、原生模式不判断、会话树、层级/资源可见、多语言）
 - 关联设计文档（语义契约以它们为准，本文只定义线协议）：
-  - `docs/design/MODES.md`（v1 已确认）——原生 / 注入两种模式与 `session.read` 语义
-  - `docs/design/SESSION_TREE.md`（v1 已确认）——会话树、relay、阈值、`Ctrl-Z`
+  - `docs/design/MODES.md`（已确认）——原生 / 注入两种模式与 `session.read` 语义
+  - `docs/design/SESSION_TREE.md`（已确认）——会话树、relay、阈值、`Ctrl-Z`
   - 原协议草案（会话树与两种模式）内容已并入本文，草案文件已删除
 - 本文件是**术语、状态、事件、RPC、错误码的唯一权威**；`docs/process/REQUIREMENTS.md`、`docs/design/ARCHITECTURE.md` 中出现的状态/事件名以本文为准。
 
-## 0. v1 → v2 破坏式变更摘要
+## 0. 与旧实现的破坏式差异
 
-| v1 | v2 |
+| 旧实现 | 本契约 |
 | --- | --- |
 | 对外主键（旧 ID 字段） | `session_id`；旧主键名与旧 RPC 前缀全文不再出现 |
 | 终端级 RPC 前缀 | 统一 `session.*`（无别名、无兼容层） |
@@ -22,7 +22,7 @@
 | 命令级能力默认可用 | `session.exec` / `session.transcript` 仅 injected；native 返回 `unsupported_in_native` |
 | 无层级/资源护栏 | `depth` / `path` / `resources` / `warnings` + 限额与授权（见 §10） |
 
-主协议版本号随之升为 `termx/2`（见 §15）。
+主协议标识为 `termx/1`（见 §15）。
 
 ## 1. 范围
 
@@ -42,7 +42,7 @@
 ### 2.1 Web 网关（W1）
 
 - `--web-port > 0` 时额外启动 HTTP + WebSocket 网关；`/ws` 代理到内部环回 service。
-- 浏览器不持有内部 token：网关先以 `hello{proto:"termx/2", token, client:"termx-web"}` 建立连接，再原样双向转发帧。
+- 浏览器不持有内部 token：网关先以 `hello{proto:"termx/1", token, client:"termx-web"}` 建立连接，再原样双向转发帧。
 - 默认只绑定 `127.0.0.1`（回环免登录）；`--web-allow-remote true` 时绑定 `0.0.0.0`，非回环请求必须经 `/login` 建立会话 Cookie（`termx_web`）。
 - 远程访问必须配置密码（环境变量 `TERMX_WEB_PASSWORD`）；未配置时登录必失败。密码与内部 token 不写日志、不进命令行。
 - `/ws` 升级前校验 Host/Origin 防 CSWSH：本机模式要求 Host 为回环主机且 Origin（若有）同源；远程模式要求 Origin 存在且同源；失败 403 不升级。
@@ -207,7 +207,7 @@
 | `ssh.history.list` / `ssh.history.remove` / `ssh.history.clear` | `{}`（见下注） | 见下注 |
 
 - `ssh.history.*`：持 manager token 即可调用（manager 全局访问）；去重键 `host + port + user`；字段只含 `host/port/user/auth_type/use_count/last_used`，**不含**密码/口令/私钥路径；存储与锁见 `docs/specs/CONFIG.md` §3.3。
-- **已定（v2）**：
+- **已定**：
   - 不提供 opencode 会话列表方法；需要时用 `session.tree`。
   - 不提供独立订阅方法：事件投递只依附 `session.attach`（可对多个 session 分别 attach）。
   - 不提供会话绑定迁移：会话归 manager 所有；换客户端用 `session.attach` + `claim`/`release`。
@@ -359,7 +359,7 @@ manager（每台目标机一个）
 
 ```jsonc
 { "id": "termx-bash", "version": "0.1.0", "platform": "linux", "arch": "x86_64",
-  "sha256": "…", "protocol_version": "termx/2", "bin": "bin/termx-bash", "args": [] }
+  "sha256": "…", "protocol_version": "termx/1", "bin": "bin/termx-bash", "args": [] }
 ```
 
 - 字段：`id` / `version` / `platform` / `arch` / `sha256` / `protocol_version` / `bin` / `args`。
@@ -430,7 +430,7 @@ manager（每台目标机一个）
 | `consent_required` | 注入需要用户授权；`error.injection` 描述将写入的文件 | true（补 `allow_injection` 后重试） |
 | `service_lost` | 服务崩溃 / 重启（客户端合成） | true（重建） |
 | `internal` | 未分类 | true |
-| **v2 新增** | | |
+| **新增** | | |
 | `unsupported_in_native` | 原生模式调用命令级能力（exec / transcript）；`session.run` 属 native，不报此错 | false |
 | `depth_blocked` | 超过深度硬上限且未授权 | false |
 | `resource_blocked` | 超过资源硬上限 | false |
@@ -438,21 +438,21 @@ manager（每台目标机一个）
 | `injection_denied` | 用户/策略明确拒绝注入（终态，不重试） | false |
 | `injection_failed` | 投递 / 校验失败 | false |
 
-- **保留**：v1 错误码均属传输 / 进程 / 授权层，不绑定旧 RPC 名，故全数保留。
+- **保留**：旧错误码均属传输 / 进程 / 授权层，不绑定旧 RPC 名，故全数保留。
 - **删除**：仅服务于旧 RPC 命名的码——当前无（实现中若出现，直接删除，不留别名）。
 - `consent_required` 与 `injection_denied` 边界：前者是「尚未授权、可走审批后带 `allow_injection` 重试」；后者是「用户或策略明确拒绝，终态不可重试」。实现必须有测试锁定两者，禁止混用。
 - `injection_failed` / `runtime_unavailable` 不自动重试；客户端可选择显式降级为 native（结果必须附 `injection_*` 错误/警告）。
 - 错误码文案必须中英成对（`AGENTS.md` 第 13 条），新增/修改时同批补齐。
 
-## 15. 版本协商
+## 15. 协议标识校验
 
-- 主协议 `proto: "termx/2"`（v2 破坏式变更，不接受 `termx/1`）；不匹配 → `version_mismatch` 并断开。
-- helper 协议 `termx-helper/2`（与主协议版本独立校验）：帧带 `session_id`，支持**多会话** `spawn/input/resize/signal/terminate` 与 **per-session token**；每台目标机一个 helper 作为 manager。`termx-helper/1` 不再接受（破坏式）。
+- 主协议 `proto: "termx/1"`；不匹配 → `version_mismatch` 并断开。
+- helper 协议 `termx-helper/1`（与主协议标识独立校验）：帧带 `session_id`，支持**多会话** `spawn/input/resize/signal/terminate` 与 **per-session token**；每台目标机一个 helper 作为 manager。
 - helper 本地 stdio 传输：stdin/stdout 各一行一个 UTF-8 JSON 对象（JSON Lines）；**stdout 只承载协议帧**，日志一律 stderr；首帧必须是 `hello` 且 `proto` 匹配，否则回 `error` 后退出；字段 snake_case；`input`/`resize`/`signal`/`terminate` 成功不回 ack、失败才回 `error`；终态由 `exited` / `signaled` 唯一表达；同一 session 同一时刻只允许一个 PTY 会话，活动会话未结束时同 `session_id` 再 `spawn` → `bad_request`；stdin EOF / helper 退出 → 终止该 manager 的全部会话与进程树并释放 PTY，不留孤儿；`error.code` 复用 §14 错误码表，避免两套词表漂移。
-- **能力协商**（不升协议版本）：`hello_ok.capabilities` 含 `shell_events` 表示支持带外事件通道；通道建立失败只降级（`started.events=false`）不阻塞 `spawn`，降级必须显式可见。
+- **能力协商**（不改协议标识）：`hello_ok.capabilities` 含 `shell_events` 表示支持带外事件通道；通道建立失败只降级（`started.events=false`）不阻塞 `spawn`，降级必须显式可见。
 - 事件格式：子进程按 JSON Lines 发 `A/B/C/D/O/X`（`O` 携带 base64 UTF-8 输出）；通道端点经 `TERMX_EVENT_ENDPOINT` / `TERMX_EVENT_TOKEN` 注入——只写专用缓存目录，**不写用户 rc、不抢 `PROMPT_COMMAND`/`DEBUG`、不注入 shell 全局变量**。
 - in-band OSC / 文本 marker 只能作为**受控降级**且必须显式标注，不得作为主事件源；静默超时不得作为完成判定主路径。
-- 同一主版本内新增字段向后兼容；破坏性变更升主版本。v2 **不为 v1 留任何兼容字段**。
+- 同一标识内新增字段向后兼容；破坏式变更直接改契约，不为旧实现留兼容字段。
 
 ## 16. 安全
 

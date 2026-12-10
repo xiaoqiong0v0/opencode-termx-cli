@@ -1,6 +1,6 @@
 # termx 框架重构方案：Runtime 自带 + 下拉选择
 
-> 历史文档（v1）：仅作背景记录，v2 契约以 docs/specs/PROTOCOL.md 为准；文中 root_session_id/admin/heartbeat/best_effort 等概念已废弃。
+> 历史文档：仅作背景记录，当前契约以 docs/specs/PROTOCOL.md 为准；文中 root_session_id/admin/heartbeat/best_effort 等概念已废弃。
 
 > 状态：设计提案，未改代码目录。目标是把“从 PTY 猜测语义”改成“运行时自己上报语义”。
 >
@@ -97,7 +97,7 @@ P1 使用本地最小 manifest（`<config_dir>/runtimes/index.json`）：
   "os": "windows",
   "arch": "x86_64",
   "libc": null,
-  "protocol": 2,
+  "protocol": 1,
   "min_plugin": "0.2.0",
   "sha256": "...",
   "size": 123456789,
@@ -105,7 +105,7 @@ P1 使用本地最小 manifest（`<config_dir>/runtimes/index.json`）：
   "signature": "...",
   "bin": "pwsh.exe",
   "args": ["-NoLogo"],
-  "event_protocol": "termx-osc-v1"
+  "event_protocol": "termx-osc"
 }
 ```
 
@@ -161,7 +161,7 @@ Windows: %LOCALAPPDATA%\termx\runtime\<artifact-id>\
 5. 启动运行时；失败降级到系统 shell + `best_effort`。
 6. 上传完整运行时需用户授权（首次询问/策略配置）。
 
-## 6. Protocol v2
+## 6. 本协议
 
 ### `terminal.create`
 
@@ -202,7 +202,7 @@ Windows: %LOCALAPPDATA%\termx\runtime\<artifact-id>\
 
 - `source`: `shell_integration` / `process_group` / `unknown`
 - 无 exit_code 时 `best_effort=true`，UI 显示 `~`。
-- `hello` 增加 capabilities：`runtime_catalog` / `transcript_v2` / `vt_screen`。
+- `hello` 增加 capabilities：`runtime_catalog` / `transcript` / `vt_screen`。
 
 ### Runtime RPC
 - `runtime.list`：**P1 已实现**；返回当前平台兼容项 `{id,name,version,platform,arch,available}`，不含绝对路径，admin/普通连接均可读。
@@ -297,7 +297,7 @@ termx-cli runtime ensure <id>
 
 ## 9. 实施阶段
 
-- **P0**：Protocol v2 + `termx-runtime` catalog/manifest/cache 抽象；根 workspace 只保留 Rust 库/服务。
+- **P0**：本协议 + `termx-runtime` catalog/manifest/cache 抽象；根 workspace 只保留 Rust 库/服务。
 - **P1**：`termx-pwsh` PowerShell fork + Windows x64 runtime + 下拉框；无 marker、OSC 事件、真实 exit。当前已 pin `v7.6.9`、完成 ConsoleHost OSC 补丁并通过 service 集成测试；已落地本地 manifest/catalog、`runtime.list`、`runtime_id` 创建、Web/CLI 选择；下载/传输与真实 artifact 校验仍在后续阶段。
 - **P2**：`termx-bash` 独立项目（先 wrapper/integration）；`termx-sh` 能力探测 + 降级；cmd system-only。
 - **P3**：远程探测/artifact 传输/缓存复用；失败降级。

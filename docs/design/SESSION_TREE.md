@@ -1,8 +1,8 @@
-# 会话树与嵌套终端（契约 v1）
+# 会话树与嵌套终端（契约）
 
-- 状态：**已确认（v1）**；relay、阈值、授权、Ctrl-Z、受管 shell 底座已定
+- 状态：**已确认**；relay、阈值、授权、Ctrl-Z、受管 shell 底座已定
 - 依据：`AGENTS.md`（完美优先、不兼容、不猜、唯一 manager、会话树、注入授权）
-- 关联：`docs/design/MODES.md`（v1）、`docs/specs/PROTOCOL.md`（v2；本契约已并入其中）、`docs/process/STATUS.md`
+- 关联：`docs/design/MODES.md`、`docs/specs/PROTOCOL.md`（本契约已并入其中）、`docs/process/STATUS.md`
 
 ## 1. 目标
 
@@ -116,7 +116,7 @@ manager 级汇总：`total_sessions` / `total_pty` / `total_processes` / `total_
 - 超限默认阻断；解除需显式参数（如 `allow_depth=true`）且走授权流程
 - 阈值可配置（`max_depth` / `max_sessions` / `max_subtree_rss` / `max_processes`），默认值在实现前定稿
 
-## 6. 协议要点（已并入 `PROTOCOL.md` v2，以该文件为准）
+## 6. 协议要点（已并入 `PROTOCOL.md`，以该文件为准）
 
 ```text
 session.create(parent?, tty?, runtime_id?, allow_depth?, ...) -> { session, warnings[] }
@@ -187,7 +187,7 @@ SessionInfo {
 5. 注入：产物投递（本地/SSH/容器）+ 授权 + 缓存清理
 6. e2e：3 层嵌套、信号、resize、资源警告、断线清理、注入失败
 
-## 12. 已确认决策（v1）
+## 12. 已确认决策
 
 | 项 | 决策 |
 |---|---|

@@ -1,6 +1,6 @@
 //! termx-service 可执行入口：解析显式参数、初始化 tracing、启动服务循环。
 
-use termx_service::{Command, Service, USAGE, cli::parse_args, logging::init_logging};
+use termx_service::{Command, CurrentService, USAGE, cli::parse_args, logging::init_logging};
 
 /// 参数错误的退出码（与运行期错误区分）。
 const EXIT_USAGE: i32 = 2;
@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // guard 必须活到进程退出，确保非阻塞日志 worker 的尾部日志被 flush。
     let _log_guard = init_logging(&config);
 
-    let service = Service::bind(config).await?;
+    let service = CurrentService::bind(config).await?;
     tracing::info!(addr = %service.local_addr(), "termx-service 启动");
     // 走 run_until：收到终止信号后停止 accept/ticker，并在退出前终止所有
     // 后端，避免 stdio 子进程随 service 退出而残留。

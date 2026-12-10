@@ -1,8 +1,8 @@
 # 并发交互点清单（ASYNC）
 
-> 术语按**协议 v2** 同步（`docs/specs/PROTOCOL.md`）：RPC 一律 `session.*`、主键 `session_id`。
-> **当前代码仍实现 v1**（下表「位置」列为现有代码，方法名已按 v2 统一，M1 起迁移代码）；v2 已定：不提供独立 `list` / `output` / 迁移 / 独立等待方法，事件投递只依附 `session.attach`，访问控制 manager 全局 + 输入 lease（`PROTOCOL.md` §8.1）。表内 `output_dropped` 为背压显式事件（`PROTOCOL.md` §13）。
-> §1.1 为 v2 会话树并发点（设计，代码尚未实现）。
+> 术语按**本协议**同步（`docs/specs/PROTOCOL.md`）：RPC 一律 `session.*`、主键 `session_id`。
+> **当前代码尚未按本契约重写**（下表「位置」列为现有代码，方法名已按本契约统一，M1 起迁移代码）；已定：不提供独立 `list` / `output` / 迁移 / 独立等待方法，事件投递只依附 `session.attach`，访问控制 manager 全局 + 输入 lease（`PROTOCOL.md` §8.1）。表内 `output_dropped` 为背压显式事件（`PROTOCOL.md` §13）。
+> §1.1 为本契约的会话树并发点（设计，代码尚未实现）。
 
 本文件登记 `termx-service` / `termx-core` / `termx-proc` 中所有**并发交互点**（共享状态、保护手段、顺序契约与位置）。新增或改动并发路径时同批更新本文件。
 
@@ -64,9 +64,9 @@
 | 36 | `termx-pwsh` 宿主事件通道的 `_commandLock` + `_currentCommandId` + `_outputDropped` | C# `lock (_commandLock)` | **C/O/D 顺序契约**：`C` 在同一把锁内生成 command-id、设置 active、清零 `_outputDropped` 并 `TryAdd` 入队 C；`O` 只在同一锁内校验 active id 后逐块入队（512 UTF-16、surrogate 安全、base64）；`D` 在同一锁内清 id、等 O 队列 drain（2s 上限）并读取/重置 `_outputDropped` 后入队。因此其他线程的 O 不可能先于 C 入队，也不可能在 D 之后入队。锁内只做字符串构造、`TryAdd` 与 drain 等待，不做 I/O；drain 只依赖 `_outputDrainLock`，写线程不取 `_commandLock`，无锁序反转 | `terminals/termx-pwsh/src/Microsoft.PowerShell.ConsoleHost/host/msh/ConsoleHostShellEvents.cs`（`Write` / `WriteOutput` / `TryEnqueue` / `WaitForOutputDrain`） |
 | 37 | `termx-pwsh` 宿主输出 drain 与有界队列：`_outputDrainLock` + `_pendingOutput` + `BlockingCollection`（`MaxQueuedEvents=1024`） | `Monitor`/`PulseAll`；`BlockingCollection.TryAdd`（非阻塞） | O 入队前在 `_outputDrainLock` 内 `_pendingOutput++`；写线程每写出一个 O 帧递减并 `PulseAll`。`D` 在持有 `_commandLock` 时调用 `WaitForOutputDrain(2000)`，pending 归零后入队 D（无 sleep，超时只影响顺序保证且 D 仍入队）；外部不再重复等待。队列满/关闭时 `TryAdd=false`：丢弃该 O 帧（及本条剩余分块）、回滚计数并置 `_outputDropped=true`，提示符永不阻塞、队列不会无限增长；下一条 D 带 `dropped:true`，service 据此标记 `incomplete`。写线程因连接失败/关闭退出时在 `finally` 内置 `_enabled=false`、清零 `_pendingOutput` 并 `PulseAll` | 同上（`WriteOutput` / `WaitForOutputDrain` / `Run` / `TryEnqueue`） |
 
-## 1.1 v2 会话树并发交互点（设计，代码尚未实现）
+## 1.1 本契约的会话树并发交互点（设计，代码尚未实现）
 
-> 以下为协议 v2（`docs/specs/PROTOCOL.md`）新增的并发交互点，M1 起实现；「位置」列在实现前保持待定，实现时必须补真实位置与测试。
+> 以下为本协议（`docs/specs/PROTOCOL.md`）新增的并发交互点，M1 起实现；「位置」列在实现前保持待定，实现时必须补真实位置与测试。
 
 | # | 共享状态 | 保护手段 | 顺序契约 | 位置 |
 | --- | --- | --- | --- | --- |

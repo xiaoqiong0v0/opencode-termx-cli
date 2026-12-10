@@ -27,7 +27,7 @@
 - `docs/reference/REFERENCE_AND_PITFALLS.md`：旧实现可参考点、已知坑、设计约束。
 - `docs/design/ADAPTER.md`：opencode `termx_*` 工具 → RPC 映射与事件通知契约。
 - `docs/specs/ASYNC.md`：并发交互点清单（共享状态/保护手段/顺序契约）。
-- `docs/design/FRAMEWORK_REDESIGN.md`：Runtime 自带 + 下拉选择、产物分发/缓存、协议 v2 与目标目录的重构方案（设计提案）。
+- `docs/design/FRAMEWORK_REDESIGN.md`：Runtime 自带 + 下拉选择、产物分发/缓存、协议与目标目录的重构方案（设计提案）。
 
 ## 实现顺序
 见 `docs/process/DEV_PLAN.md` 的里程碑 M0–M6：工程骨架 → service 骨架 → 本地 PTY → stdio/流控 → 交互识别 → CLI/adapter → SSH/helper。

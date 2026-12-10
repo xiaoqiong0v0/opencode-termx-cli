@@ -15,6 +15,8 @@ mod event;
 mod interaction;
 mod output;
 mod registry;
+pub mod native_backend;
+pub mod session_tree;
 mod terminal;
 
 pub use backend::{

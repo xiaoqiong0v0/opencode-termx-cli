@@ -1,8 +1,8 @@
-# 两种运行模式（契约 v1）
+# 两种运行模式（契约）
 
-- 状态：**已确认（v1）**；等待上限与 `--diff`/`--lag`/`-n`/`--lines` 语义已定
+- 状态：**已确认**；等待上限与 `--diff`/`--lag`/`-n`/`--lines` 语义已定
 - 依据：`AGENTS.md`（完美优先、禁止猜、降级显式）
-- 关联：`docs/design/SESSION_TREE.md`（会话树/嵌套）、`docs/specs/PROTOCOL.md`（v2；本契约与 SESSION_TREE 已并入其中）、`docs/process/STATUS.md`
+- 关联：`docs/design/SESSION_TREE.md`（会话树/嵌套）、`docs/specs/PROTOCOL.md`（本契约与 SESSION_TREE 已并入其中）、`docs/process/STATUS.md`
 
 ## 0. 一句话
 
@@ -84,7 +84,7 @@
 5. `send` 原样写入，不做 CRLF 归一、不加回车。
 6. 注入模式：`exit 7` 得到 `exit_code=7` 且无降级标记；`transcript` 精确记录；嵌套层可见。
 
-## 5. 已确认（v1）与剩余未决
+## 5. 已确认与剩余未决
 
 ### 5.1 已确认
 

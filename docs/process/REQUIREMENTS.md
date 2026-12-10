@@ -1,6 +1,6 @@
 # 需求：opencode-termx-cli（Rust 终端/进程监督）
 
-> 历史文档（v1）：仅作背景记录，v2 契约以 docs/specs/PROTOCOL.md 为准；文中 root_session_id/admin/heartbeat/best_effort 等概念已废弃。
+> 历史文档：仅作背景记录，当前契约以 docs/specs/PROTOCOL.md 为准；文中 root_session_id/admin/heartbeat/best_effort 等概念已废弃。
 
 日期：2026-11-02
 状态：需求与决策已确认（OQ-1~6 已定）；协议/开发计划随实现定稿

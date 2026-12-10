@@ -1,6 +1,6 @@
 # 项目状态与能力矩阵
 
-- 更新：2026-11-18（协议 v2 冻结；旧 docker 纯 PTY 原型已丢弃，备份在 `.tmp/patches/`）
+- 更新：2026-11-18（协议冻结；旧 docker 纯 PTY 原型已丢弃，备份在 `.tmp/patches/`）
 - 用途：一眼看清「什么算完美、哪些已达到、哪些还有问题」，作为逐项分析的基线。
 
 ## 1. 完美判定标准（不可含糊）
@@ -39,7 +39,7 @@
 | 能力 | 问题 |
 |---|---|
 | 普通 `bash/sh`（本地、SSH、容器） | 无事件源 → 只能是 native：无命令边界/退出码，`exec`/`transcript` 不可用 |
-| `waiting_input` 对非受管程序 | 启发式（前台 pgrp/静默），带 confidence，不是精确事件（v2：native 不产生该事件，仅 injected 有） |
+| `waiting_input` 对非受管程序 | 启发式（前台 pgrp/静默），带 confidence，不是精确事件（本契约：native 不产生该事件，仅 injected 有） |
 | `termx-pwsh` 的 `Read-Host` | 提示/输入回显计入 `O`；只有 `interactive` 弱标记，无文本过滤 |
 | 宽限窗内交互回显 | 可能被计入上一条命令（有界，方向保守） |
 
@@ -48,11 +48,11 @@
 | 缺口 | 说明 |
 |---|---|
 | 受管 Linux shell | `termx-bash` 只有 ID 识别与 runtime catalog 占位，**无实现**；Linux 侧没有事件源 |
-| docker exec | 未实现（旧纯 PTY 原型已丢弃）；v2 走 helper/2 + 受管 shell 注入，才能达到精确语义 |
+| docker exec | 未实现（旧纯 PTY 原型已丢弃）；本契约走 `termx-helper/1` + 受管 shell 注入，才能达到精确语义 |
 | 容器内 helper 注入 | 未实现（helper 的容器内 PTY 重定向内核已具备） |
 | 无超时路径 | raw 路径仍用 1s/5s；只有切到受管 shell/自有循环才能移除 |
 | 受管 shell 的许可/构建/分发方案 | 未决策（bash=GPLv3，需评估 zsh/dash 或自研） |
-| `session.run`（v2 新增一次性 native 执行） | 未实现；随 M1 落地（等待 `exited`、stdout/stderr 各 64 KiB `truncated`、结束默认自动删除、`run.timeout`=120000 / `limits.maxOneshotChildren`=3） |
+| `session.run`（新增一次性 native 执行） | 未实现；随 M1 落地（等待 `exited`、stdout/stderr 各 64 KiB `truncated`、结束默认自动删除、`run.timeout`=120000 / `limits.maxOneshotChildren`=3） |
 
 ## 3. `termx-pwsh` 专项分析（逐项）
 
@@ -84,11 +84,11 @@
 
 ## 4. 下一步（M1）
 
-> **协议 v2 已冻结（`docs/specs/PROTOCOL.md`），全部细节已定（无「待实现确认」残留）；代码仍为 v1，M1 起按 v2 实现。**原协议草案已删除（内容并入 `PROTOCOL.md`）。
+> **协议已冻结（`docs/specs/PROTOCOL.md`），全部细节已定（无「待实现确认」残留）；代码尚未按本契约重写，M1 起按本契约实现。**原协议草案已删除（内容并入 `PROTOCOL.md`）。
 
-1. ~~两种模式契约~~ **已定稿**：`docs/design/MODES.md`（v1），已并入 `PROTOCOL.md` §7。
-2. ~~会话树/嵌套方案~~ **已定稿**：`docs/design/SESSION_TREE.md`（v1），已并入 `PROTOCOL.md` §10。
-3. **M1 按 v2 实现**：`session` 对象（含 `tty`）与 `session.*` RPC、`tty`/`runtime_id` 决定的 I/O 形态与注入边界、`session.run` 一次性 native 执行、`session.read` 语义、错误码（含 `unsupported_in_native` / `depth_blocked` / `resource_blocked` / `runtime_unavailable` / `injection_denied` / `injection_failed`）。
+1. ~~两种模式契约~~ **已定稿**：`docs/design/MODES.md`，已并入 `PROTOCOL.md` §7。
+2. ~~会话树/嵌套方案~~ **已定稿**：`docs/design/SESSION_TREE.md`，已并入 `PROTOCOL.md` §10。
+3. **M1 按本契约实现**：`session` 对象（含 `tty`）与 `session.*` RPC、`tty`/`runtime_id` 决定的 I/O 形态与注入边界、`session.run` 一次性 native 执行、`session.read` 语义、错误码（含 `unsupported_in_native` / `depth_blocked` / `resource_blocked` / `runtime_unavailable` / `injection_denied` / `injection_failed`）。
 4. 受管 Linux shell 底座：fork bash（GPLv3）/ fork zsh-dash（许可友好）/ 自研执行循环。
 5. 容器：helper（容器内 PTY 重定向）+ 受管 shell 注入；注入默认策略 A（拒绝）/ B（允许）。
-6. 旧 docker 纯 PTY 原型已丢弃（备份 `.tmp/patches/`）；按 v2 重做，不保留旧实现。
+6. 旧 docker 纯 PTY 原型已丢弃（备份 `.tmp/patches/`）；按本契约重做，不保留旧实现。

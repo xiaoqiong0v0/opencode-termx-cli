@@ -15,6 +15,8 @@ termx-ssh = { path = "../termx-ssh" }
 termx-terminal = { path = "../termx-terminal" }
 base64 = { workspace = true }
 serde_json = { workspace = true }
+# M1-S2a：`session.read --grep` 的正则检索。
+regex = "1"
 thiserror = { workspace = true }
 tracing = { workspace = true }
 time = { workspace = true }

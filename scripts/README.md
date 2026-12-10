@@ -1,6 +1,6 @@
 # scripts 工具索引
 
-> e2e 脚本当前按 v1 CLI 编写；v2 CLI 契约为 `-s/--session` 定位、`-n/--lines` 行数、`transcript --limit`，实现切换后需同步脚本（见 `docs/specs/PROTOCOL.md`）。
+> e2e 脚本当前按旧 CLI 编写；CLI 契约为 `-s/--session` 定位、`-n/--lines` 行数、`transcript --limit`，实现切换后需同步脚本（见 `docs/specs/PROTOCOL.md`）。
 
 | 工具 | 用途 | 用法 | 依赖 |
 | --- | --- | --- | --- |
