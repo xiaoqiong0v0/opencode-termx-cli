@@ -1,7 +1,7 @@
 # 并发交互点清单（ASYNC）
 
 > 术语按**本协议**同步（`docs/specs/PROTOCOL.md`）：RPC 一律 `session.*`、主键 `session_id`。
-> **当前代码尚未按本契约重写**（下表「位置」列为现有代码，方法名已按本契约统一，M1 起迁移代码）；已定：不提供独立 `list` / `output` / 迁移 / 独立等待方法，事件投递只依附 `session.attach`，访问控制 manager 全局 + 输入 lease（`PROTOCOL.md` §8.1）。表内 `output_dropped` 为背压显式事件（`PROTOCOL.md` §13）。
+> **生产路径已切到 `CurrentService`（`session.*` + `SessionTree` + `native_backend`）；旧 `Service` 仍在、S8 删除。**下表「位置」列含旧/新代码，方法名已按本契约统一；已定：不提供独立 `list` / `output` / 迁移 / 独立等待方法，事件投递只依附 `session.attach`，访问控制 manager 全局 + 输入 lease（`PROTOCOL.md` §8.1）。表内 `output_dropped` 为背压显式事件（`PROTOCOL.md` §13）。
 > §1.1 为本契约的会话树并发点（设计，代码尚未实现）。
 
 本文件登记 `termx-service` / `termx-core` / `termx-proc` 中所有**并发交互点**（共享状态、保护手段、顺序契约与位置）。新增或改动并发路径时同批更新本文件。
@@ -64,13 +64,13 @@
 | 36 | `termx-pwsh` 宿主事件通道的 `_commandLock` + `_currentCommandId` + `_outputDropped` | C# `lock (_commandLock)` | **C/O/D 顺序契约**：`C` 在同一把锁内生成 command-id、设置 active、清零 `_outputDropped` 并 `TryAdd` 入队 C；`O` 只在同一锁内校验 active id 后逐块入队（512 UTF-16、surrogate 安全、base64）；`D` 在同一锁内清 id、等 O 队列 drain（2s 上限）并读取/重置 `_outputDropped` 后入队。因此其他线程的 O 不可能先于 C 入队，也不可能在 D 之后入队。锁内只做字符串构造、`TryAdd` 与 drain 等待，不做 I/O；drain 只依赖 `_outputDrainLock`，写线程不取 `_commandLock`，无锁序反转 | `terminals/termx-pwsh/src/Microsoft.PowerShell.ConsoleHost/host/msh/ConsoleHostShellEvents.cs`（`Write` / `WriteOutput` / `TryEnqueue` / `WaitForOutputDrain`） |
 | 37 | `termx-pwsh` 宿主输出 drain 与有界队列：`_outputDrainLock` + `_pendingOutput` + `BlockingCollection`（`MaxQueuedEvents=1024`） | `Monitor`/`PulseAll`；`BlockingCollection.TryAdd`（非阻塞） | O 入队前在 `_outputDrainLock` 内 `_pendingOutput++`；写线程每写出一个 O 帧递减并 `PulseAll`。`D` 在持有 `_commandLock` 时调用 `WaitForOutputDrain(2000)`，pending 归零后入队 D（无 sleep，超时只影响顺序保证且 D 仍入队）；外部不再重复等待。队列满/关闭时 `TryAdd=false`：丢弃该 O 帧（及本条剩余分块）、回滚计数并置 `_outputDropped=true`，提示符永不阻塞、队列不会无限增长；下一条 D 带 `dropped:true`，service 据此标记 `incomplete`。写线程因连接失败/关闭退出时在 `finally` 内置 `_enabled=false`、清零 `_pendingOutput` 并 `PulseAll` | 同上（`WriteOutput` / `WaitForOutputDrain` / `Run` / `TryEnqueue`） |
 
-## 1.1 本契约的会话树并发交互点（设计，代码尚未实现）
+## 1.1 本契约的会话树并发交互点（M1 部分实现）
 
-> 以下为本协议（`docs/specs/PROTOCOL.md`）新增的并发交互点，M1 起实现；「位置」列在实现前保持待定，实现时必须补真实位置与测试。
+> 以下为本协议（`docs/specs/PROTOCOL.md`）新增的并发交互点；M1 已实现会话树/限额/事件环（`crates/termx-core/src/session_tree.rs`、`crates/termx-service/src/server_current.rs`），事件端点 token 属 M3。实现位置与测试必须同批更新。
 
 | # | 共享状态 | 保护手段 | 顺序契约 | 位置 |
 | --- | --- | --- | --- | --- |
-| 38 | 会话树结构（`session_id` / `parent` / `depth` / `path` / `state`）与限额计数（`max_sessions` / `max_processes` / `max_subtree_rss` / `max_fds`） | 与 registry 同一把锁或独立树锁；**锁序固定、锁内不跨 `await`** | 创建/终止在锁内改树与计数并生成 `warnings[]`；超限判定**先于** spawn，超硬上限先阻断再响应；后端 PTY 操作一律锁外 `spawn_blocking` | 待实现（契约见 `docs/specs/PROTOCOL.md` §10） |
+| 38 | 会话树结构（`session_id` / `parent` / `depth` / `path` / `state`）与限额计数（`max_sessions` / `max_processes` / `max_subtree_rss` / `max_fds`） | 与 registry 同一把锁或独立树锁；**锁序固定、锁内不跨 `await`** | 创建/终止在锁内改树与计数并生成 `warnings[]`；超限判定**先于** spawn，超硬上限先阻断再响应；后端 PTY 操作一律锁外 `spawn_blocking` | `crates/termx-core/src/session_tree.rs`（树/限额/事件环）、`crates/termx-service/src/server_current.rs`（spawn/事件泵）；测试 `session_tree.rs` / `tests/current_service.rs` |
 | 39 | 每 session 事件端点与端点 token | 校验在锁内完成（常量时间比较）；token 不落日志 | 每 session 独立事件端点与端点 token（供 relay/helper 的事件通道）；客户端一律使用 manager token，**访问不分会话**，`hello` 不携带连接身份；端点 token 不参与客户端鉴权 | 待实现（`docs/specs/PROTOCOL.md` §3.1） |
 | 40 | relay（独立 PTY + 双向字节转发 + 信号转发 + exit code 回传） | 每 relay 独立任务；转发不持会话树锁 | 字节只在本 session 内转发，不解析文本、不做完成推断；`SIGWINCH` 沿会话链同步；`SIGINT`/`SIGTERM` 只送当前 session 的前台进程组；relay 退出 → 终止子树、发终态、清理 token/端点 | 待实现（`docs/design/SESSION_TREE.md` §4） |
 | 41 | 资源采样（`processes` / `rss_bytes` / `fds` 子树聚合） | 锁内取快照、锁外 `spawn_blocking` 采集；每 session 独立采样任务 | 采样**不得阻塞终端 I/O**；按需查询 + UI 附着周期采样；阈值跨越在锁内判定并投递 `resource_warning`，采样任务内不直接发事件 | 待实现（`docs/design/SESSION_TREE.md` §5.2） |

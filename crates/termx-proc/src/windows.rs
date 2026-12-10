@@ -43,12 +43,14 @@ use windows::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenThread,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, THREAD_TERMINATE, TerminateProcess,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId, GetExitCodeProcess, GetProcessHandleCount,
+    INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+    OpenThread, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
+    PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, PROCESS_VM_READ, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, THREAD_TERMINATE, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{Error as WinError, PCWSTR, PWSTR};
@@ -543,6 +545,74 @@ pub(crate) fn tree_for(root_pid: u32) -> Result<Vec<ProcNode>, ProcError> {
         }
     }
     Ok(nodes)
+}
+
+/// 采集以 `root_pid` 为根的子树的资源快照（ToolHelp + 进程计数器）。
+///
+/// 进程集合复用 [`tree_for`]（ToolHelp 快照 + `th32ParentProcessID` 链）；逐进程
+/// 用 `OpenProcess` + `GetProcessMemoryInfo` 取工作集大小、`GetProcessHandleCount`
+/// 取句柄数充当 `fds`。无权限打开（系统进程 / 保护进程）或已退出的进程跳过，
+/// 只少算不伪造；`children` 为 `ppid == root_pid` 的直接子进程数。
+pub fn resource_snapshot(root_pid: u32) -> Result<crate::ResourceSnapshot, ProcError> {
+    let nodes = tree_for(root_pid)?;
+    let mut processes = 0u32;
+    let mut rss_bytes = 0u64;
+    let mut fds = 0u32;
+    let mut children = 0u32;
+    for node in &nodes {
+        processes = processes.saturating_add(1);
+        if node.ppid == root_pid {
+            children = children.saturating_add(1);
+        }
+        if let Some((rss, handles)) = sample_process(node.pid) {
+            rss_bytes = rss_bytes.saturating_add(rss);
+            fds = fds.saturating_add(handles);
+        }
+    }
+    Ok(crate::ResourceSnapshot {
+        processes,
+        rss_bytes,
+        fds,
+        children,
+    })
+}
+
+/// 采样单进程的 `(工作集字节, 句柄数)`；无权限或查询失败返回 `None`（跳过）。
+fn sample_process(pid: u32) -> Option<(u64, u32)> {
+    // PROCESS_QUERY_INFORMATION 用于内存 / 句柄查询，PROCESS_VM_READ 用于工作集。
+    let handle =
+        unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }.ok()?;
+    let handle = OwnedHandle::from_raw(handle);
+
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    let mut rss = 0u64;
+    if unsafe {
+        GetProcessMemoryInfo(
+            handle.get(),
+            &mut counters,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+    }
+    .is_ok()
+    {
+        rss = counters.WorkingSetSize as u64;
+    }
+
+    let mut handle_count = 0u32;
+    let fds = if unsafe { GetProcessHandleCount(handle.get(), &mut handle_count) }.is_ok() {
+        handle_count
+    } else {
+        0
+    };
+
+    if rss == 0 && fds == 0 {
+        None
+    } else {
+        Some((rss, fds))
+    }
 }
 
 /// 按 pid 终止单个进程（stdio 后端的**回退**路径）。

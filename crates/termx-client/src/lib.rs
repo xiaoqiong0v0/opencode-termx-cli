@@ -30,6 +30,7 @@
 
 mod client;
 mod config;
+pub mod current;
 mod error;
 
 pub use client::Client;

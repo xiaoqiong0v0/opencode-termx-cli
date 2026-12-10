@@ -922,6 +922,24 @@ impl SessionTree {
             .ok_or(SessionTreeError::NotFound)
     }
 
+    /// 覆盖会话资源计数（采样结果写回），不产生事件。
+    ///
+    /// `resources.children` 由调用方按 [`Self::resources`] 的直接子会话口径填入；
+    /// 本方法只做存储覆盖，替代早期创建时的 0 值。会话不存在返回
+    /// [`SessionTreeError::NotFound`]。
+    pub fn update_resources(
+        &mut self,
+        id: &str,
+        resources: Resources,
+    ) -> Result<(), SessionTreeError> {
+        let entry = self
+            .sessions
+            .get_mut(id)
+            .ok_or(SessionTreeError::NotFound)?;
+        entry.session.resources = resources;
+        Ok(())
+    }
+
     /// 返回资源计数与限额；`subtree=true` 时递归聚合整棵子树。
     ///
     /// 口径（`SESSION_TREE.md` §5.2）：`processes` / `rss_bytes` / `fds` 为
@@ -999,6 +1017,58 @@ impl SessionTree {
         count
     }
 }
+/// 资源阈值判定：返回应发出的 `resource_warning{severity}` 列表。
+///
+/// 阈值口径（`PROTOCOL.md` §10.3）：`processes` / `rss_bytes` / `fds` 任一达到
+/// 硬限额的 80% 发 `warn`（code `resource_warning`），达到或超过硬限额发 `block`
+/// （code `resource_blocked`）；同一指标在 100% 时只发 `block`，不重复发 `warn`。
+/// 限额为 0 视为该项不设限，跳过。
+///
+/// 纯函数：`session_id` / `depth` 留空（`""` / 0），由 S8 广播时按目标会话补齐；
+/// 事件广播与创建阻断本身不在本函数内实现。
+pub fn resource_warnings(resources: &Resources, limits: &Limits) -> Vec<Warning> {
+    let mut warnings = Vec::new();
+    let metrics = [
+        (
+            "processes",
+            u128::from(resources.processes),
+            u128::from(limits.max_processes),
+        ),
+        (
+            "rss_bytes",
+            u128::from(resources.rss_bytes),
+            u128::from(limits.max_subtree_rss_bytes),
+        ),
+        ("fds", u128::from(resources.fds), u128::from(limits.max_fds)),
+    ];
+    for (name, value, limit) in metrics {
+        if limit == 0 {
+            continue;
+        }
+        let blocked = value >= limit;
+        let warn = !blocked && value.saturating_mul(100) >= limit.saturating_mul(80);
+        if !blocked && !warn {
+            continue;
+        }
+        let (code, severity) = if blocked {
+            ("resource_blocked", Severity::Block)
+        } else {
+            ("resource_warning", Severity::Warn)
+        };
+        warnings.push(Warning {
+            code: code.to_string(),
+            severity,
+            session_id: String::new(),
+            depth: 0,
+            metrics: serde_json::json!({ "metric": name, "value": value as u64, "limit": limit as u64 }),
+            message: format!(
+                "资源指标 {name}={value} 达到限额 {limit} 的阈值 / resource metric {name}={value} crossed the limit {limit} threshold"
+            ),
+        });
+    }
+    warnings
+}
+
 /// 会话是否处于终态。
 fn is_terminal(state: SessionState) -> bool {
     matches!(
@@ -2050,6 +2120,120 @@ mod tests {
                 c1.resources.children
             ),
             (6, 600, 60, 1)
+        );
+    }
+
+    #[test]
+    fn update_resources_overwrites_and_aggregates_subtree() {
+        let (mut tree, root) = tree_with_root();
+        tree.create_with_id("c1".to_string(), child_params(&root, None), NOW)
+            .expect("c1");
+        tree.create_with_id("c2".to_string(), child_params(&root, None), NOW)
+            .expect("c2");
+
+        // 通过公开接口写入采样值（覆盖创建时的 0），children 由调用方给直接子会话数。
+        tree.update_resources(
+            &root,
+            Resources {
+                pty: true,
+                processes: 5,
+                rss_bytes: 500,
+                fds: 50,
+                // 故意给错，验证 resources() 以会话树直接子会话数覆盖。
+                children: 99,
+            },
+        )
+        .expect("更新根");
+        tree.update_resources(
+            "c1",
+            Resources {
+                pty: false,
+                processes: 2,
+                rss_bytes: 200,
+                fds: 20,
+                children: 0,
+            },
+        )
+        .expect("更新 c1");
+
+        let own = tree.resources(&root, false).expect("own");
+        assert_eq!(
+            (
+                own.resources.pty,
+                own.resources.processes,
+                own.resources.rss_bytes,
+                own.resources.fds,
+            ),
+            (true, 5, 500, 50)
+        );
+        // children 以会话树直接子会话为准，不取自传入值。
+        assert_eq!(own.resources.children, 2);
+
+        let subtree = tree.resources(&root, true).expect("subtree");
+        assert_eq!(
+            (
+                subtree.resources.processes,
+                subtree.resources.rss_bytes,
+                subtree.resources.fds,
+            ),
+            (7, 700, 70)
+        );
+
+        assert_eq!(
+            tree.update_resources(
+                "missing",
+                Resources {
+                    pty: false,
+                    processes: 0,
+                    rss_bytes: 0,
+                    fds: 0,
+                    children: 0,
+                }
+            )
+            .unwrap_err(),
+            SessionTreeError::NotFound
+        );
+    }
+
+    #[test]
+    fn resource_warnings_threshold_boundaries() {
+        let limits = Limits {
+            max_processes: 100,
+            max_subtree_rss_bytes: 1000,
+            max_fds: 100,
+            ..Limits::default()
+        };
+
+        let at = |processes: u32, rss: u64, fds: u32| Resources {
+            pty: false,
+            processes,
+            rss_bytes: rss,
+            fds,
+            children: 0,
+        };
+
+        // 79%：未达软阈值，无警告。
+        assert!(resource_warnings(&at(79, 790, 79), &limits).is_empty());
+
+        // 80%：三个指标都达软阈值，发 warn。
+        let warnings = resource_warnings(&at(80, 800, 80), &limits);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings.iter().all(|w| w.severity == Severity::Warn));
+        assert!(warnings.iter().all(|w| w.code == "resource_warning"));
+
+        // 100%：达到硬限额，发 block 且不再叠加 warn。
+        let warnings = resource_warnings(&at(100, 1000, 100), &limits);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings.iter().all(|w| w.severity == Severity::Block));
+        assert!(warnings.iter().all(|w| w.code == "resource_blocked"));
+
+        // 只有单个指标越线时只发该指标。
+        let warnings = resource_warnings(&at(100, 0, 0), &limits);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].severity, Severity::Block);
+        assert_eq!(
+            warnings[0].metrics["metric"],
+            serde_json::json!("processes")
         );
     }
 

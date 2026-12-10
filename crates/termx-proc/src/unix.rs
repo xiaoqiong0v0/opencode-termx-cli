@@ -489,6 +489,67 @@ pub(crate) fn tree_for(root_pid: u32, root_session: u32) -> Result<Vec<ProcNode>
     Ok(nodes)
 }
 
+/// 采集以 `root_pid` 为根的子树的资源快照（Linux `/proc`）。
+///
+/// 进程集合复用 [`tree_for`]（根 + 后代），逐进程读取：
+/// - `/proc/<pid>/statm` 第 2 字段 `resident`（页数）× `sysconf(_SC_PAGESIZE)`；
+/// - `/proc/<pid>/fd` 目录条目数作为 fd 数。
+///
+/// 无 `/proc` 的 Unix（如 macOS）或单个进程读取失败（权限 / 已退出）时跳过该项，
+/// 不伪造数值；`children` 为 `ppid == root_pid` 的直接子进程数，不是会话子数。
+pub fn resource_snapshot(root_pid: u32) -> Result<crate::ResourceSnapshot, ProcError> {
+    let nodes = tree_for(root_pid, 0)?;
+    let page_size = page_size();
+    let mut processes = 0u32;
+    let mut rss_bytes = 0u64;
+    let mut fds = 0u32;
+    let mut children = 0u32;
+    for node in &nodes {
+        processes = processes.saturating_add(1);
+        if node.ppid == root_pid {
+            children = children.saturating_add(1);
+        }
+        rss_bytes = rss_bytes.saturating_add(read_rss_bytes(node.pid, page_size));
+        fds = fds.saturating_add(count_fds(node.pid));
+    }
+    Ok(crate::ResourceSnapshot {
+        processes,
+        rss_bytes,
+        fds,
+        children,
+    })
+}
+
+/// 系统页大小；`sysconf` 异常时按常见 4 KiB 兜底（只影响 RSS 换算精度）。
+fn page_size() -> u64 {
+    // SAFETY: sysconf 无参数副作用，`_SC_PAGESIZE` 返回正数或 -1。
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if size > 0 { size as u64 } else { 4096 }
+}
+
+/// 读取单进程常驻内存字节数；读取或解析失败返回 0（跳过）。
+fn read_rss_bytes(pid: u32, page_size: u64) -> u64 {
+    let Ok(raw) = std::fs::read(format!("/proc/{pid}/statm")) else {
+        return 0;
+    };
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return 0;
+    };
+    // statm 字段：size resident shared text lib data dt（单位：页）。
+    text.split_whitespace()
+        .nth(1)
+        .and_then(|resident| resident.parse::<u64>().ok())
+        .map_or(0, |resident| resident.saturating_mul(page_size))
+}
+
+/// 统计单进程打开的 fd 数；目录不可读时返回 0（跳过）。
+fn count_fds(pid: u32) -> u32 {
+    match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(entries) => entries.flatten().count() as u32,
+        Err(_) => 0,
+    }
+}
+
 /// 向单个进程发送信号；进程已不存在或无权时忽略。
 fn signal_one(pid: u32, signal: Signal) {
     if pid <= 1 || pid == std::process::id() {

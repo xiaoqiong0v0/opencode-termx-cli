@@ -9,6 +9,10 @@ rust-version.workspace = true
 name = "termx-cli"
 path = "src/main.rs"
 
+[[bin]]
+name = "termx"
+path = "src/current_main.rs"
+
 [dependencies]
 termx-client = { path = "../termx-client" }
 termx-protocol = { path = "../termx-protocol" }

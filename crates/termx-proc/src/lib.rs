@@ -13,15 +13,15 @@ use thiserror::Error;
 #[cfg(not(any(windows, unix)))]
 mod unsupported;
 #[cfg(not(any(windows, unix)))]
-pub use unsupported::{BarrierHandle, PtySession, StdioSession};
+pub use unsupported::{BarrierHandle, PtySession, StdioSession, resource_snapshot};
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use unix::{BarrierHandle, PtySession};
+pub use unix::{BarrierHandle, PtySession, resource_snapshot};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{BarrierHandle, PtySession};
+pub use windows::{BarrierHandle, PtySession, resource_snapshot};
 
 /// 跨平台管道 stdio 后端；非 Windows/Unix 平台由 `unsupported` 提供同名占位。
 #[cfg(any(windows, unix))]
@@ -148,6 +148,24 @@ pub enum OutputStream {
     Stderr,
 }
 
+/// 以某进程为根的子树资源快照。
+///
+/// 口径（`PROTOCOL.md` §5.1 / §10.2）：`processes` 含根进程；`rss_bytes` 为子树
+/// 常驻内存求和；`fds` 为子树文件描述符（Windows 为句柄数）求和；`children` 为
+/// **直接子进程数**（不是后代总数）。平台对 `fds` / 内存的实现口径不同，见各平台
+/// 模块注释；无法读取的进程跳过而非伪造值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResourceSnapshot {
+    /// 子树进程数（含根）。
+    pub processes: u32,
+    /// 子树常驻内存字节数。
+    pub rss_bytes: u64,
+    /// 子树文件描述符数（Windows 为句柄数）。
+    pub fds: u32,
+    /// 根进程的直接子进程数。
+    pub children: u32,
+}
+
 /// 本地进程会话（PTY / stdio）产生的事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcEvent {
@@ -175,7 +193,20 @@ pub enum ProcEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_signal;
+    use super::{normalize_signal, resource_snapshot};
+
+    /// 对当前进程采样：进程集合至少含自身，且内存 / fd 有真实值。
+    ///
+    /// Windows 的 `fds` 为句柄数、Linux 为 `/proc/<pid>/fd` 条目数；两者对当前
+    /// 进程都应 > 0。其它平台（含无 `/proc` 的 Unix）没有真实采样，测试不覆盖。
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn resource_snapshot_of_current_process() {
+        let snapshot = resource_snapshot(std::process::id()).expect("采样当前进程应成功");
+        assert!(snapshot.processes >= 1, "processes 应含自身: {snapshot:?}");
+        assert!(snapshot.rss_bytes > 0, "rss_bytes 应大于 0: {snapshot:?}");
+        assert!(snapshot.fds > 0, "fds 应大于 0: {snapshot:?}");
+    }
 
     #[test]
     fn signal_names_accept_prefix_and_aliases() {

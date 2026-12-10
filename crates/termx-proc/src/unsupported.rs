@@ -97,6 +97,11 @@ impl PtySession {
     }
 }
 
+/// 非 Windows/Unix 平台没有真实进程资源采样。
+pub fn resource_snapshot(_root_pid: u32) -> Result<crate::ResourceSnapshot, ProcError> {
+    Err(ProcError::Unsupported)
+}
+
 impl PtySession {
     /// 非 Windows 平台尚无 PTY 后端。
     pub fn spawn(_cfg: PtyConfig) -> Result<(Self, Receiver<ProcEvent>), ProcError> {

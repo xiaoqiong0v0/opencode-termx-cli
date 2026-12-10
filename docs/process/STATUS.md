@@ -52,7 +52,7 @@
 | 容器内 helper 注入 | 未实现（helper 的容器内 PTY 重定向内核已具备） |
 | 无超时路径 | raw 路径仍用 1s/5s；只有切到受管 shell/自有循环才能移除 |
 | 受管 shell 的许可/构建/分发方案 | 未决策（bash=GPLv3，需评估 zsh/dash 或自研） |
-| `session.run`（新增一次性 native 执行） | 未实现；随 M1 落地（等待 `exited`、stdout/stderr 各 64 KiB `truncated`、结束默认自动删除、`run.timeout`=120000 / `limits.maxOneshotChildren`=3） |
+| `session.run`（新增一次性 native 执行） | **已实现（CurrentService）**：等待 `exited`、stdout/stderr 各 64 KiB `truncated`、结束默认自动删除、`--keep` 保留、超时杀树、并发 3；旧 `Service` 路径不再生产使用 |
 
 ## 3. `termx-pwsh` 专项分析（逐项）
 
@@ -84,7 +84,7 @@
 
 ## 4. 下一步（M1）
 
-> **协议已冻结（`docs/specs/PROTOCOL.md`），全部细节已定（无「待实现确认」残留）；代码尚未按本契约重写，M1 起按本契约实现。**原协议草案已删除（内容并入 `PROTOCOL.md`）。
+> **协议已冻结（`docs/specs/PROTOCOL.md`），全部细节已定（无「待实现确认」残留）；M1 已实现 native manager 主体：`contract` / `session_tree` / `native_backend` / `CurrentService` / `session.run` / 当前契约 client 与 `termx` CLI。旧 `Service`/`terminal.*`/旧 CLI 仍待 S8 删除。**原协议草案已删除（内容并入 `PROTOCOL.md`）。
 
 1. ~~两种模式契约~~ **已定稿**：`docs/design/MODES.md`，已并入 `PROTOCOL.md` §7。
 2. ~~会话树/嵌套方案~~ **已定稿**：`docs/design/SESSION_TREE.md`，已并入 `PROTOCOL.md` §10。

@@ -195,7 +195,7 @@ where
 }
 
 /// 读取端口文件并校验为有效非零端口。
-fn read_port(config_dir: &Path) -> Result<u16, ClientError> {
+pub(crate) fn read_port(config_dir: &Path) -> Result<u16, ClientError> {
     let path = config_dir.join(PORT_FILE_NAME);
     let text = read_trimmed(&path, "端口")?;
     let port: u16 = text
@@ -211,7 +211,7 @@ fn read_port(config_dir: &Path) -> Result<u16, ClientError> {
 }
 
 /// 读取 token：非空 `TERMX_TOKEN` 覆盖 token 文件。
-fn read_token<F>(config_dir: &Path, env: &F) -> Result<String, ClientError>
+pub(crate) fn read_token<F>(config_dir: &Path, env: &F) -> Result<String, ClientError>
 where
     F: Fn(&str) -> Option<OsString>,
 {

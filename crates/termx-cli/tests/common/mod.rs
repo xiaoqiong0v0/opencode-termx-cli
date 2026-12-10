@@ -191,15 +191,12 @@ async fn run_cli_with_config(config_dir: Option<&Path>, args: &[&str]) -> CliOut
     }
 }
 
-/// 找到 service 二进制：优先编译期 env，其次与 CLI 可执行文件同目录。
+/// 旧 CLI 测试固定使用进程内旧 `Service`。
+///
+/// 当前 `termx-service` 二进制已是 `CurrentService`（只认 `session.*`），
+/// 旧 `terminal.*` 测试连它会失败；这些测试在 S8 删除前只覆盖旧进程内路径。
 fn service_bin() -> Option<PathBuf> {
-    if let Some(path) = option_env!("CARGO_BIN_EXE_termx-service") {
-        return Some(PathBuf::from(path));
-    }
-    let current = std::env::current_exe().ok()?;
-    let target_dir = current.parent()?.parent()?;
-    let candidate = target_dir.join(SERVICE_BIN_NAME);
-    candidate.is_file().then_some(candidate)
+    None
 }
 
 /// 启动外部 service 二进制。

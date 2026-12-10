@@ -14,7 +14,9 @@ use std::{
 };
 
 use termx_protocol::{
-    InjectionConsentMode, InjectionPathError, InjectionPlan, SshConfig, validate_path_spec,
+    InjectionConsentMode, InjectionPathError, InjectionPlan, SshConfig,
+    contract::{Limits, READ_BUFFER_BYTES, READ_MAX_WAIT_MS, RUN_TIMEOUT_DEFAULT_MS},
+    validate_path_spec,
 };
 
 /// 直接提供 token 的环境变量；优先于默认 token 文件。
@@ -443,6 +445,14 @@ pub struct ServiceConfig {
     pub token_file: Option<PathBuf>,
     /// 入站单帧字节上限；缺省 [`DEFAULT_MAX_FRAME_BYTES`]。
     pub max_frame_bytes: usize,
+    /// 会话树限额（深度/会话/进程/RSS/fd/一次性并发）。
+    pub limits: Limits,
+    /// `session.run` 默认超时（ms）。
+    pub run_timeout: u64,
+    /// `session.read` 条件等待上限（ms）。
+    pub read_max_wait: u64,
+    /// 每 session 输出环形缓冲上限（字节）。
+    pub read_buffer_bytes: u64,
     /// 空闲检查 ticker 周期；缺省 [`DEFAULT_IDLE_TICK_INTERVAL`]。
     pub idle_tick_interval: Duration,
     /// 无存活会话的超时；`0` 表示关闭。
@@ -496,6 +506,10 @@ impl fmt::Debug for ServiceConfig {
             .field("subscriber_queue_capacity", &self.subscriber_queue_capacity)
             .field("token_file", &self.token_file)
             .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("limits", &self.limits)
+            .field("run_timeout", &self.run_timeout)
+            .field("read_max_wait", &self.read_max_wait)
+            .field("read_buffer_bytes", &self.read_buffer_bytes)
             .field("idle_tick_interval", &self.idle_tick_interval)
             .field("client_idle_timeout", &self.client_idle_timeout)
             .field("client_idle_policy", &self.client_idle_policy)
@@ -542,6 +556,10 @@ impl ServiceConfig {
             subscriber_queue_capacity: DEFAULT_SUBSCRIBER_QUEUE_CAPACITY,
             token_file: None,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            limits: Limits::default(),
+            run_timeout: RUN_TIMEOUT_DEFAULT_MS,
+            read_max_wait: READ_MAX_WAIT_MS,
+            read_buffer_bytes: READ_BUFFER_BYTES,
             idle_tick_interval: DEFAULT_IDLE_TICK_INTERVAL,
             client_idle_timeout: DEFAULT_CLIENT_IDLE_TIMEOUT,
             client_idle_policy: ClientIdlePolicy::NoChildren,

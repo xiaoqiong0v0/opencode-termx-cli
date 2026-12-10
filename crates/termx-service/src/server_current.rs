@@ -30,13 +30,14 @@ use termx_core::{
     now_rfc3339,
     session_tree::{SessionTree, SessionTreeError},
 };
-use termx_proc::{OutputStream, ProcError, ProcEvent, PtyConfig};
+use termx_proc::{OutputStream, ProcError, ProcEvent, PtyConfig, resource_snapshot};
 use termx_protocol::{
     PROTOCOL_VERSION,
     contract::{
         AttachParams, AttachResult, AttachView, ClaimParams, CreateParams, CreateResult,
         DetachParams, ErrorCode, Event, HelloParams, HelloResult, Limits, PruneParams, PruneResult,
-        RUN_OUTPUT_LIMIT_BYTES, ReadParams, ReleaseParams, Request, ResizeParams, Resources,
+        RUN_OUTPUT_LIMIT_BYTES, RUN_TIMEOUT_MAX_MS, ReadParams, ReleaseParams, Request,
+        ResizeParams, Resources,
         ResourcesParams, ResourcesResult, Response, RunParams, RunResult, RuntimeListResult,
         SendParams, SignalParams, SimpleResult, StatusParams, TerminateParams, TreeParams,
         TreeResult,
@@ -90,16 +91,19 @@ struct Shared {
     subscribers: HashMap<String, HashMap<String, Subscriber>>,
     /// 每个父会话当前在途的并发 `session.run` 数量（`None` 为根）。
     oneshot: HashMap<OneshotKey, u32>,
+    /// `session.run` 默认超时（ms）。
+    run_timeout: u64,
 }
 
 impl Shared {
     /// 新建空共享状态。
-    fn new() -> Self {
+    fn new(limits: Limits, read_buffer_bytes: u64, run_timeout: u64) -> Self {
         Self {
-            tree: SessionTree::new(Limits::default()),
+            tree: SessionTree::with_read_buffer(limits, read_buffer_bytes),
             handles: HashMap::new(),
             subscribers: HashMap::new(),
             oneshot: HashMap::new(),
+            run_timeout,
         }
     }
 }
@@ -167,9 +171,16 @@ impl CurrentService {
         write_port_file(&config, local_addr.port())?;
         let max_frame_bytes = config.max_frame_bytes;
         let outbound_capacity = config.subscriber_queue_capacity.max(MIN_OUTBOUND_CAPACITY);
+        let limits = config.limits.clone();
+        let read_buffer_bytes = config.read_buffer_bytes;
+        let run_timeout = config.run_timeout;
         Ok(Self {
             listener,
-            shared: Arc::new(Mutex::new(Shared::new())),
+            shared: Arc::new(Mutex::new(Shared::new(
+                limits,
+                read_buffer_bytes,
+                run_timeout,
+            ))),
             token,
             local_addr,
             max_frame_bytes,
@@ -683,7 +694,16 @@ impl Conn {
         let _guard = begin_oneshot(&self.shared, parent_key)?;
 
         let tty = params.tty.unwrap_or(false);
-        let timeout_ms = params.effective_timeout();
+        let timeout_ms = params.timeout.unwrap_or_else(|| {
+            let state = lock_shared(&self.shared);
+            state.run_timeout
+        });
+        if timeout_ms == 0 || timeout_ms > RUN_TIMEOUT_MAX_MS {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "timeout 必须在 1..=900000 ms / timeout must be in 1..=900000 ms",
+            ));
+        }
         let keep = params.keep.unwrap_or(false);
         let create_params = CreateParams {
             parent: params.parent.clone(),
@@ -752,7 +772,9 @@ impl Conn {
     }
 
     /// `session.tree`。
-    fn tree(&self, params: TreeParams) -> Result<Dispatch, RpcError> {
+    fn tree(&mut self, params: TreeParams) -> Result<Dispatch, RpcError> {
+        // 尽量用最新采样值返回；采样失败保留旧值、不影响查询。
+        sample_running(&self.shared);
         let (sessions, limits) = {
             let state = lock_shared(&self.shared);
             (
@@ -764,7 +786,8 @@ impl Conn {
     }
 
     /// `session.status`。
-    fn status(&self, params: StatusParams) -> Result<Dispatch, RpcError> {
+    fn status(&mut self, params: StatusParams) -> Result<Dispatch, RpcError> {
+        sample_running(&self.shared);
         let session = {
             let state = lock_shared(&self.shared);
             let id = state.tree.resolve(&params.target)?;
@@ -774,7 +797,11 @@ impl Conn {
     }
 
     /// `session.resources`；空定位返回 manager 级汇总。
-    fn resources(&self, params: ResourcesParams) -> Result<Dispatch, RpcError> {
+    ///
+    /// 先对有进程句柄的运行中会话按需采样并写回 [`SessionTree`]（失败保留旧值），
+    /// 再返回自身或子树聚合（`subtree=true` 聚合各会话的采样值）。
+    fn resources(&mut self, params: ResourcesParams) -> Result<Dispatch, RpcError> {
+        sample_running(&self.shared);
         let result = {
             let state = lock_shared(&self.shared);
             if params.target.is_empty() {
@@ -1076,6 +1103,61 @@ fn parse_params<T: DeserializeOwned>(request: &Request) -> Result<T, RpcError> {
 /// serde_json 序列化失败统一为 `internal`。
 fn internal_error(error: serde_json::Error) -> RpcError {
     RpcError::new(ErrorCode::Internal, error.to_string())
+}
+
+/// 对所有持有进程句柄（运行中）的会话采样资源并写回会话树。
+///
+/// 采样分三步，避免持锁做系统调用（`PROTOCOL.md` §10.2：采样不得阻塞终端 I/O）：
+/// 1. 持共享锁快速取出各会话根 pid（只读）；
+/// 2. 锁外调用 `termx_proc::resource_snapshot`；
+/// 3. 重新持锁写回。采样期间会话可能结束：`status` 失败就跳过、保留旧值。
+///
+/// 无进程句柄（已终态 / 未启动）的会话不采样；单会话采样失败不向上报错，
+/// 资源查询只是可见性增强。
+fn sample_running(shared: &SharedState) {
+    let targets: Vec<(String, u32)> = {
+        let state = lock_shared(shared);
+        state
+            .handles
+            .iter()
+            .map(|(id, handle)| {
+                let pid = handle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pid();
+                (id.clone(), pid)
+            })
+            .collect()
+    };
+
+    let samples: Vec<(String, u32, u64, u32)> = targets
+        .into_iter()
+        .filter_map(|(id, pid)| {
+            resource_snapshot(pid)
+                .ok()
+                .map(|snapshot| (id, snapshot.processes, snapshot.rss_bytes, snapshot.fds))
+        })
+        .collect();
+
+    let mut state = lock_shared(shared);
+    for (id, processes, rss_bytes, fds) in samples {
+        let Ok(session) = state.tree.status(&id) else {
+            continue;
+        };
+        let children = state
+            .tree
+            .resources(&id, false)
+            .map(|result| result.resources.children)
+            .unwrap_or(0);
+        let resources = Resources {
+            pty: session.tty,
+            processes,
+            rss_bytes,
+            fds,
+            children,
+        };
+        let _ = state.tree.update_resources(&id, resources);
+    }
 }
 
 /// manager 级资源汇总（空定位时使用）。
