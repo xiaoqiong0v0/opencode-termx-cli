@@ -319,6 +319,33 @@ impl CurrentClient {
         }
     }
 
+    /// 取一个事件，区分「等待超时」与真实错误。
+    ///
+    /// `Ok(None)` = 在 `wait` 内没有新事件；连接关闭 / 传输错误 / 解码失败
+    /// 返回 `Err`。`next_event` 保留原「统一返回 `None`」语义，本方法供需要
+    /// 在空闲期识别断线的调用方使用。
+    pub async fn next_event_checked(
+        &mut self,
+        wait: Duration,
+    ) -> Result<Option<Event>, CurrentClientError> {
+        if let Some(event) = self.events.pop_front() {
+            return Ok(Some(event));
+        }
+        let deadline = Instant::now() + wait;
+        loop {
+            let value = match self.read_value_until(deadline).await {
+                Ok(value) => value,
+                Err(CurrentClientError::Timeout) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            match Frame::decode(value)? {
+                Frame::Event(event) => return Ok(Some(event)),
+                // 无在途请求时收到响应：忽略并继续等待事件。
+                Frame::Response(_) => continue,
+            }
+        }
+    }
+
     /// `session.create`。
     pub async fn create(
         &mut self,

@@ -1,0 +1,23 @@
+[package]
+name = "termx-relay"
+description = "termx 嵌套中继：把一个已决定的子程序桥接到独立 child session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "termx-relay"
+path = "src/main.rs"
+
+[dependencies]
+termx-client = { path = "../termx-client" }
+termx-protocol = { path = "../termx-protocol" }
+base64 = { workspace = true }
+clap = { workspace = true }
+crossterm = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+termx-service = { path = "../termx-service" }

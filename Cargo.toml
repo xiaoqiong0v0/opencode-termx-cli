@@ -11,6 +11,7 @@ members = [
     "crates/termx-service",
     "crates/termx-client",
     "crates/termx-cli",
+    "crates/termx-relay",
     "crates/termx-helper",
 ]
 
@@ -47,6 +48,9 @@ sha2 = "0.11"
 
 # M5b：CLI 子命令解析。
 clap = { version = "4", features = ["derive"] }
+
+# relay：交互 stdin 的 raw mode 与终端尺寸（不用事件流，去掉 events/derive 依赖）。
+crossterm = { version = "0.29", default-features = false, features = ["windows"] }
 
 # SSH known_hosts 并发写锁（跨进程）。
 fs2 = "0.4.3"
