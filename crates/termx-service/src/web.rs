@@ -1,0 +1,276 @@
+//! 本机最小 Web 面板：静态页 + 只读/输入/终止 JSON API。
+//!
+//! 只在 `127.0.0.1` 上由 [`crate::CurrentService`] 绑定；浏览器不接触 token，
+//! 所有 RPC 都由本模块直接访问共享状态完成。无 WebSocket/SSE、无外部 CDN。
+
+use axum::{
+    Json, Router,
+    extract::{
+        Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use termx_protocol::contract::{
+    ErrorCode, ReadParams, ReadResult, Session, SimpleResult, TreeResult,
+};
+
+use crate::server_current::{
+    RpcError, SharedState, web_claim, web_read, web_send, web_status, web_terminate, web_tree,
+};
+
+/// 页面使用的固定输入 lease owner。
+const WEB_OWNER: &str = "web";
+
+const INDEX_HTML: &str = include_str!("../web_assets/index.html");
+const APP_JS: &str = include_str!("../web_assets/app.js");
+const STYLE_CSS: &str = include_str!("../web_assets/style.css");
+
+/// Web 面板路由与共享状态。
+pub(crate) fn router(shared: SharedState) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/app.js", get(app_js))
+        .route("/style.css", get(style_css))
+        .route("/api/tree", get(api_tree))
+        .route("/api/status", get(api_status))
+        .route("/api/read", get(api_read))
+        .route("/api/claim", post(api_claim))
+        .route("/api/send", post(api_send))
+        .route("/api/terminate", post(api_terminate))
+        .fallback(api_not_found)
+        .with_state(WebState { shared })
+}
+
+/// 路由状态。
+#[derive(Clone)]
+struct WebState {
+    /// service 共享状态。
+    shared: SharedState,
+}
+
+/// `GET /api/status` 与 `/api/read` 的定位参数。
+#[derive(Debug, Deserialize)]
+struct SessionQuery {
+    /// `session_id` 或 `path`。
+    session: String,
+}
+
+/// `GET /api/read` 参数。
+#[derive(Debug, Deserialize)]
+struct ReadQuery {
+    /// `session_id` 或 `path`。
+    session: String,
+    /// 最后 N 行；缺省 100。
+    lines: Option<u32>,
+    /// `1` = 返回文本（默认），`0` = 原始 base64。
+    text: Option<u8>,
+}
+
+/// `POST /api/claim` 请求体。
+#[derive(Debug, Deserialize)]
+struct ClaimBody {
+    /// `session_id` 或 `path`。
+    session: String,
+}
+
+/// `POST /api/send` 请求体。
+#[derive(Debug, Deserialize)]
+struct SendBody {
+    /// `session_id` 或 `path`。
+    session: String,
+    /// UTF-8 文本。
+    text: String,
+    /// 追加换行；缺省 `false`。
+    #[serde(default)]
+    enter: bool,
+}
+
+/// `POST /api/terminate` 请求体。
+#[derive(Debug, Deserialize)]
+struct TerminateBody {
+    /// `session_id` 或 `path`。
+    session: String,
+    /// 同时终止子树；缺省 `false`。
+    #[serde(default)]
+    subtree: bool,
+}
+
+/// 统一 JSON 错误：`{error:{code,message}}`。
+struct ApiError {
+    /// HTTP 状态。
+    status: StatusCode,
+    /// snake_case 协议错误码。
+    code: String,
+    /// 可读说明（中英成对）。
+    message: String,
+}
+
+impl From<RpcError> for ApiError {
+    fn from(error: RpcError) -> Self {
+        let status = match error.code {
+            ErrorCode::BadRequest | ErrorCode::UnsupportedInNative => StatusCode::BAD_REQUEST,
+            ErrorCode::NotFound => StatusCode::NOT_FOUND,
+            ErrorCode::AlreadyTerminal | ErrorCode::SessionExists => StatusCode::CONFLICT,
+            ErrorCode::PermissionDenied => StatusCode::FORBIDDEN,
+            ErrorCode::LimitExceeded => StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::DepthBlocked | ErrorCode::ResourceBlocked => StatusCode::CONFLICT,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self {
+            status,
+            code: code_name(error.code),
+            message: error.message,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = Json(json!({
+            "error": { "code": self.code, "message": self.message }
+        }));
+        (self.status, body).into_response()
+    }
+}
+
+/// 把查询串解析失败转换成统一 JSON 错误。
+fn query_value<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, ApiError> {
+    query.map(|Query(value)| value).map_err(|rejection| {
+        let status = rejection.status();
+        let message = rejection.body_text();
+        ApiError {
+            status,
+            code: "bad_request".to_string(),
+            message,
+        }
+    })
+}
+
+/// 把 JSON 请求体解析失败转换成统一 JSON 错误。
+fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    body.map(|Json(value)| value).map_err(|rejection| {
+        let status = rejection.status();
+        let message = rejection.body_text();
+        ApiError {
+            status,
+            code: "bad_request".to_string(),
+            message,
+        }
+    })
+}
+
+/// 协议错误码的 snake_case 名称。
+fn code_name(code: ErrorCode) -> String {
+    serde_json::to_value(code)
+        .ok()
+        .and_then(|value| value.as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "internal".to_string())
+}
+
+/// `GET /`：内嵌单页。
+async fn index() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        INDEX_HTML,
+    )
+}
+
+/// `GET /app.js`。
+async fn app_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        APP_JS,
+    )
+}
+
+/// `GET /style.css`。
+async fn style_css() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STYLE_CSS,
+    )
+}
+
+/// `GET /api/tree`。
+async fn api_tree(State(state): State<WebState>) -> Json<TreeResult> {
+    Json(web_tree(&state.shared))
+}
+
+/// `GET /api/status?session=<id|path>`。
+async fn api_status(
+    State(state): State<WebState>,
+    query: Result<Query<SessionQuery>, QueryRejection>,
+) -> Result<Json<Session>, ApiError> {
+    let query = query_value(query)?;
+    web_status(&state.shared, &query.session)
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `GET /api/read?session=<id|path>&lines=100&text=1`。
+async fn api_read(
+    State(state): State<WebState>,
+    query: Result<Query<ReadQuery>, QueryRejection>,
+) -> Result<Json<ReadResult>, ApiError> {
+    let query = query_value(query)?;
+    let params = ReadParams {
+        lines: Some(query.lines.unwrap_or(100)),
+        text: Some(query.text.is_none_or(|text| text != 0)),
+        ..ReadParams::default()
+    };
+    web_read(&state.shared, &query.session, &params)
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `POST /api/claim`：固定 owner `web`，不 force 抢占。
+async fn api_claim(
+    State(state): State<WebState>,
+    body: Result<Json<ClaimBody>, JsonRejection>,
+) -> Result<Json<SimpleResult>, ApiError> {
+    let body = json_body(body)?;
+    web_claim(&state.shared, &body.session, WEB_OWNER)
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `POST /api/send`。
+async fn api_send(
+    State(state): State<WebState>,
+    body: Result<Json<SendBody>, JsonRejection>,
+) -> Result<Json<SimpleResult>, ApiError> {
+    let body = json_body(body)?;
+    web_send(
+        &state.shared,
+        &body.session,
+        WEB_OWNER,
+        &body.text,
+        body.enter,
+    )
+    .map(Json)
+    .map_err(ApiError::from)
+}
+
+/// `POST /api/terminate`。
+async fn api_terminate(
+    State(state): State<WebState>,
+    body: Result<Json<TerminateBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let body = json_body(body)?;
+    let result = web_terminate(&state.shared, &body.session, body.subtree).map_err(ApiError::from)?;
+    Ok(Json(json!({ "ok": result.ok })))
+}
+
+/// 未知路径：统一 JSON 错误。
+async fn api_not_found() -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        code: "not_found".to_string(),
+        message: "路径不存在 / route not found".to_string(),
+    }
+}

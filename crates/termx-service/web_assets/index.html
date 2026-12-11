@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>termx · 本机面板 / Local Panel</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>termx <span class="muted">本机面板 / Local Panel</span></h1>
+      <button id="refresh" type="button">刷新 / Refresh</button>
+    </header>
+
+    <main class="layout">
+      <aside class="sessions">
+        <h2>会话 / Sessions</h2>
+        <ul id="session-list" class="session-list"></ul>
+        <p id="tree-empty" class="muted hidden">暂无会话 / No sessions</p>
+      </aside>
+
+      <section class="detail">
+        <h2 id="detail-title">选择会话 / Select a session</h2>
+        <pre id="status" class="status">-</pre>
+        <pre id="output" class="output" aria-live="polite"></pre>
+
+        <form id="send-form" class="send-form">
+          <input
+            id="send-input"
+            type="text"
+            autocomplete="off"
+            placeholder="输入并回车发送 / Type and press Enter"
+            disabled
+          />
+          <button id="send-button" type="submit" disabled>发送 / Send</button>
+        </form>
+
+        <div class="actions">
+          <button id="terminate" type="button" class="danger" disabled>
+            终止 / Terminate
+          </button>
+        </div>
+
+        <p id="message" class="message" role="status"></p>
+      </section>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

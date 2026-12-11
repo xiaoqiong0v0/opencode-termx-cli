@@ -13,7 +13,7 @@ use std::{
     collections::HashMap,
     future::Future,
     io,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex, MutexGuard,
         mpsc::{Receiver, RecvTimeoutError},
@@ -42,10 +42,10 @@ use termx_protocol::{
         AttachParams, AttachResult, AttachView, ClaimParams, CreateParams, CreateResult,
         DetachParams, ErrorCode, Event, ExecParams, ExecResult, HelloParams, HelloResult, Limits,
         PruneParams, PruneResult, RUN_OUTPUT_LIMIT_BYTES, RUN_TIMEOUT_MAX_MS, ReadParams,
-        ReleaseParams, Request, ResizeParams, Resources, ResourcesParams, ResourcesResult,
-        Response, RunParams, RunResult, RuntimeInfo, RuntimeListResult, RuntimeSource, SendParams,
-        SessionRuntime, SignalParams, SimpleResult, StatusParams, TerminateParams, TranscriptParams,
-        TreeParams, TreeResult,
+        ReadResult, ReleaseParams, Request, ResizeParams, Resources, ResourcesParams,
+        ResourcesResult, Response, RunParams, RunResult, RuntimeInfo, RuntimeListResult,
+        RuntimeSource, SendParams, Session, SessionRef, SessionRuntime, SignalParams, SimpleResult,
+        StatusParams, TerminateParams, TranscriptParams, TreeParams, TreeResult,
     },
     from_json, to_json,
 };
@@ -87,7 +87,7 @@ const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const STATUS_RUNNING: &str = "running";
 
 /// 每会话进程句柄（PTY 或 stdio）。
-type Handle = Arc<Mutex<ProcHandle>>;
+pub(crate) type Handle = Arc<Mutex<ProcHandle>>;
 
 /// `session.run` 并发计数键：`None` 表示根（无父会话）。
 type OneshotKey = Option<String>;
@@ -122,7 +122,7 @@ impl ManagedResources {
 }
 
 /// 全部连接共享的状态：会话树、进程句柄与 attach 订阅。
-struct Shared {
+pub(crate) struct Shared {
     /// 纯内存会话树。
     tree: SessionTree,
     /// `session_id` -> 进程句柄。
@@ -167,7 +167,7 @@ struct Subscriber {
 }
 
 /// 共享状态句柄。
-type SharedState = Arc<Mutex<Shared>>;
+pub(crate) type SharedState = Arc<Mutex<Shared>>;
 
 /// 新 service 的启动错误。
 #[derive(Debug, thiserror::Error)]
@@ -181,6 +181,19 @@ pub enum CurrentServiceError {
     /// 获取单实例锁时的其它 I/O 失败。
     #[error("获取单实例锁失败 / failed to acquire service lock: {0}")]
     Lock(io::Error),
+    /// 请求了远程 Web，但本轮只实现本机回环面板。
+    #[error(
+        "远程 Web 未实现 / remote web is not implemented; set web_allow_remote=false"
+    )]
+    WebRemoteUnsupported,
+}
+
+/// 已绑定的 Web 面板监听器；仅在 `web_port > 0` 时存在。
+struct WebHandle {
+    /// HTTP 监听器。
+    listener: TcpListener,
+    /// 实际监听地址。
+    addr: SocketAddr,
 }
 
 /// 从配置目录加载 runtime catalog。
@@ -206,6 +219,24 @@ fn load_runtime_catalog(config: &ServiceConfig) -> Arc<RuntimeCatalog> {
     Arc::new(catalog)
 }
 
+/// 按配置绑定本机 Web 面板监听器。
+///
+/// `web_port=0` 返回 `None`；`web_allow_remote=true` 明确失败（远程 Web 未实现），
+/// 不静默降级为仅本机。成功时只在 `127.0.0.1` 上监听。
+async fn bind_web(config: &ServiceConfig) -> Result<Option<WebHandle>, CurrentServiceError> {
+    if config.web_port == 0 {
+        return Ok(None);
+    }
+    if config.web_allow_remote {
+        tracing::warn!("web_allow_remote=true 但远程 Web 未实现，拒绝启动 / remote web not implemented");
+        return Err(CurrentServiceError::WebRemoteUnsupported);
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.web_port)).await?;
+    let addr = listener.local_addr()?;
+    tracing::info!(%addr, "Web 面板已绑定 / web panel bound");
+    Ok(Some(WebHandle { listener, addr }))
+}
+
 /// 新 service：绑定环回 TCP，按行 JSON 处理 `termx/1` 请求。
 pub struct CurrentService {
     /// 监听器。
@@ -222,6 +253,8 @@ pub struct CurrentService {
     max_frame_bytes: usize,
     /// 每连接待发队列容量。
     outbound_capacity: usize,
+    /// Web 面板监听器；`web_port=0` 时为 `None`。
+    web: Option<WebHandle>,
     /// 单实例锁；持有到 run 结束。
     _lock: ServiceLock,
 }
@@ -243,6 +276,7 @@ impl CurrentService {
         let listener = TcpListener::bind(config.bind_addr).await?;
         let local_addr = listener.local_addr()?;
         write_port_file(&config, local_addr.port())?;
+        let web = bind_web(&config).await?;
         let runtimes = load_runtime_catalog(&config);
         let max_frame_bytes = config.max_frame_bytes;
         let outbound_capacity = config.subscriber_queue_capacity.max(MIN_OUTBOUND_CAPACITY);
@@ -263,6 +297,7 @@ impl CurrentService {
             runtimes,
             max_frame_bytes,
             outbound_capacity,
+            web,
             _lock: lock,
         })
     }
@@ -270,6 +305,11 @@ impl CurrentService {
     /// 实际监听地址。
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Web 面板实际监听地址；未启用（`web_port=0`）时为 `None`。
+    pub fn web_addr(&self) -> Option<SocketAddr> {
+        self.web.as_ref().map(|web| web.addr)
     }
 
     /// 运行 accept 循环直到 `shutdown` 完成，退出前终止全部后端。
@@ -284,10 +324,24 @@ impl CurrentService {
             runtimes,
             max_frame_bytes,
             outbound_capacity,
+            web,
+            // `local_addr` 只供外部查询，不再参与运行循环。
+            local_addr: _,
             // 持有单实例锁直到本函数结束，避免提前释放。
             _lock: _service_lock,
-            ..
         } = self;
+        let (web_stop_tx, web_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut web_task = web.map(|web| {
+            let router = crate::web::router(Arc::clone(&shared));
+            tokio::spawn(async move {
+                let served = axum::serve(web.listener, router).with_graceful_shutdown(async {
+                    let _ = web_stop_rx.await;
+                });
+                if let Err(error) = served.await {
+                    tracing::warn!(%error, "Web 面板结束 / web panel stopped");
+                }
+            })
+        });
         tokio::pin!(shutdown);
         loop {
             tokio::select! {
@@ -308,6 +362,14 @@ impl CurrentService {
                         Err(error) => tracing::warn!(%error, "accept 失败"),
                     }
                 }
+            }
+        }
+        if let Some(task) = web_task.as_mut() {
+            let _ = web_stop_tx.send(());
+            // 优雅停等保持有界：长连接不阻止 service 退出。
+            if timeout(Duration::from_secs(2), &mut *task).await.is_err() {
+                task.abort();
+                let _ = task.await;
             }
         }
         terminate_all(&shared);
@@ -364,6 +426,149 @@ fn lock_shared(shared: &SharedState) -> MutexGuard<'_, Shared> {
     shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 解析 Web API 传入的 `<id|path>`：先按 `session_id`，再按 `path`。
+pub(crate) fn resolve_target(
+    tree: &SessionTree,
+    target: &str,
+) -> Result<String, SessionTreeError> {
+    let by_id = SessionRef {
+        session_id: Some(target.to_string()),
+        path: None,
+    };
+    match tree.resolve(&by_id) {
+        Ok(id) => Ok(id),
+        Err(SessionTreeError::NotFound) => tree.resolve(&SessionRef {
+            session_id: None,
+            path: Some(target.to_string()),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// Web `GET /api/tree`：采样运行中会话后返回完整树与限额。
+pub(crate) fn web_tree(shared: &SharedState) -> TreeResult {
+    sample_running(shared);
+    let state = lock_shared(shared);
+    TreeResult {
+        sessions: state.tree.tree(None),
+        limits: state.tree.limits().clone(),
+    }
+}
+
+/// Web `GET /api/status`。
+pub(crate) fn web_status(shared: &SharedState, target: &str) -> Result<Session, RpcError> {
+    sample_running(shared);
+    let state = lock_shared(shared);
+    let id = resolve_target(&state.tree, target)?;
+    Ok(state.tree.status(&id)?)
+}
+
+/// Web `GET /api/read`；`lines`/`text` 由调用方构造。
+pub(crate) fn web_read(
+    shared: &SharedState,
+    target: &str,
+    params: &ReadParams,
+) -> Result<ReadResult, RpcError> {
+    let state = lock_shared(shared);
+    let id = resolve_target(&state.tree, target)?;
+    Ok(state.tree.read(&id, 0, params)?)
+}
+
+/// Web `POST /api/claim`：固定 owner，不 force 抢占。
+pub(crate) fn web_claim(
+    shared: &SharedState,
+    target: &str,
+    owner: &str,
+) -> Result<SimpleResult, RpcError> {
+    let mut state = lock_shared(shared);
+    let id = resolve_target(&state.tree, target)?;
+    let result = state.tree.claim(&id, owner, false)?;
+    broadcast_pending(&mut state, &id);
+    Ok(result)
+}
+
+/// Web `POST /api/send`：先校验 lease，再写进程；`enter` 按 tty 追加换行。
+pub(crate) fn web_send(
+    shared: &SharedState,
+    target: &str,
+    owner: &str,
+    text: &str,
+    enter: bool,
+) -> Result<SimpleResult, RpcError> {
+    let (id, tty) = {
+        let mut state = lock_shared(shared);
+        let id = resolve_target(&state.tree, target)?;
+        state.tree.send(&id, owner, None, Some(text), enter)?;
+        let tty = state.tree.status(&id)?.tty;
+        (id, tty)
+    };
+    let mut bytes = text.as_bytes().to_vec();
+    if enter {
+        bytes.push(if tty { b'\r' } else { b'\n' });
+    }
+    let handle = {
+        let state = lock_shared(shared);
+        state.handles.get(&id).cloned()
+    };
+    let Some(handle) = handle else {
+        return Err(RpcError::new(
+            ErrorCode::Internal,
+            "会话缺少进程句柄 / session has no process handle",
+        ));
+    };
+    let mut handle = handle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    handle.write(&bytes).map_err(RpcError::proc)?;
+    Ok(SimpleResult { ok: true })
+}
+
+/// Web `POST /api/terminate`：先杀后端，再置会话终态。
+pub(crate) fn web_terminate(
+    shared: &SharedState,
+    target: &str,
+    subtree: bool,
+) -> Result<SimpleResult, RpcError> {
+    let (id, ids, handles) = {
+        let state = lock_shared(shared);
+        let id = resolve_target(&state.tree, target)?;
+        let session = state.tree.status(&id)?;
+        let mut ids = vec![id.clone()];
+        if subtree {
+            let prefix = format!("{}/", session.path);
+            for entry in state.tree.tree(None) {
+                if entry.path.starts_with(&prefix) {
+                    ids.push(entry.session_id);
+                }
+            }
+        }
+        let handles: Vec<Handle> = ids
+            .iter()
+            .filter_map(|id| state.handles.get(id).cloned())
+            .collect();
+        (id, ids, handles)
+    };
+    for handle in &handles {
+        if let Ok(mut handle) = handle.lock() {
+            let _ = handle.terminate();
+        }
+    }
+    {
+        let mut state = lock_shared(shared);
+        state.tree.terminate(&id, subtree)?;
+        for terminated in &ids {
+            state.handles.remove(terminated);
+            if let Some(resources) = state.managed.remove(terminated) {
+                resources.shutdown();
+            }
+        }
+        for terminated in &ids {
+            broadcast_pending(&mut state, terminated);
+        }
+    }
+    Ok(SimpleResult { ok: true })
 }
 
 /// 一行 JSON 帧的写任务；`recv` 关闭后结束。
@@ -2107,16 +2312,16 @@ fn unix_ms() -> u64 {
 }
 
 /// 内部 RPC 错误；映射为协议错误码与说明。
-struct RpcError {
+pub(crate) struct RpcError {
     /// 协议错误码。
-    code: ErrorCode,
+    pub(crate) code: ErrorCode,
     /// 可读说明（中英成对）。
-    message: String,
+    pub(crate) message: String,
 }
 
 impl RpcError {
     /// 构造错误。
-    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),

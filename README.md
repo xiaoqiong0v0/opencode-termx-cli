@@ -40,7 +40,7 @@
 - **自动启动**：service 不可连时插件按配置拉起 `termx-service`，显式传 configDir/port/token/日志目录与开关；日志落 `~/.opencode/plugins-cache/@xiaoqiong0v0/opencode-termx/termx-service/`。
 - **类型检查/构建**：`cd opencode-plugin/termx && npm run typecheck`、`npm run build`（产出 `dist/`，`npm pack --dry-run` 校验发布内容）。
 - **日志**：使用 `@xiaoqiong0v0/opencode-plugin-logger`；开关见 `~/.config/opencode/plugin-logger.jsonc` 的 `enabled`（默认关）。
-- **Web**：默认仅本机 `http://127.0.0.1:<web.port>`（回环免登录）；远程需 `web.allowRemote=true` + `web.password` 并在 `/login` 登录；`web.port=0` 不启动。
+- **Web**：`web.port>0` 时本机 `http://127.0.0.1:<web.port>` 提供最小面板（session 树/状态/文本输出/发送/终止，2s 轮询）；远程与 xterm 全屏后置；`web.port=0` 不启动。
 - `.opencode/` 由 opencode 管理并已 gitignore（插件产物与 `node_modules` 不入库）；源码改动后需重新生成。
 - 加载：opencode 自动发现 `.opencode/plugins/`；本项目**不需要根 `opencode.json`**（`plugin` 数组仅用于 npm/远程 spec，勿登记本地文件）。
 - 前置：先显式启动 `termx-service --config-dir <DIR> [--log-dir <DIR> --log-enabled true]`（配置目录不再推导平台默认；`TERMX_CONFIG_DIR` 仅作为显式来源）。

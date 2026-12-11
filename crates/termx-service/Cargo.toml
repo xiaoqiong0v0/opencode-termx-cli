@@ -23,6 +23,8 @@ termx-runtime = { path = "../termx-runtime" }
 termx-shell-events = { path = "../termx-shell-events" }
 base64 = { workspace = true }
 rand = { workspace = true }
+# 本机最小 Web 面板（静态页 + JSON API）。
+axum = { workspace = true }
 serde = { workspace = true }
 subtle = { workspace = true }
 serde_json = { workspace = true }

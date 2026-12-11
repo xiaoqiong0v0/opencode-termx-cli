@@ -9,6 +9,7 @@ mod config;
 mod lock;
 pub mod logging;
 mod server_current;
+mod web;
 
 pub use cli::{CliError, Command, ServiceArgs, USAGE};
 pub use config::{
