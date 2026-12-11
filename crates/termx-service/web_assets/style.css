@@ -113,6 +113,7 @@ h2 {
   width: 100%;
   text-align: left;
   padding: 8px 10px;
+  padding-left: calc(10px + var(--session-depth, 0) * 14px);
   border: 1px solid transparent;
   border-left-width: 3px;
   border-radius: 6px;

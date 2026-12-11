@@ -299,8 +299,16 @@
       const exit = command.exit_code === null || command.exit_code === undefined
         ? ""
         : ` · exit=${command.exit_code}`;
-      meta.textContent = `${command.status}${exit} · ${command.started_at || ""}`;
+      const incomplete = command.incomplete ? " · incomplete" : "";
+      meta.textContent =
+        `${command.status}${exit}${incomplete} · ${command.started_at || ""}`;
       item.append(name, meta);
+      if (command.output) {
+        const output = document.createElement("pre");
+        output.className = "transcript-output";
+        output.textContent = command.output;
+        item.append(output);
+      }
       els.infoTranscript.append(item);
     }
   }
@@ -397,8 +405,12 @@
       const isSelected = entry.session_id === selected;
       button.className = isSelected ? "selected" : "";
       const state = stateKey(entry.state);
+      const depth = Math.max(0, Number(entry.depth) || 0);
       button.dataset.state = state;
+      button.dataset.depth = String(depth);
+      button.style.setProperty("--session-depth", String(depth));
       button.title = `${entry.path} · ${state}`;
+      button.setAttribute("aria-level", String(depth + 1));
       if (isSelected) {
         button.setAttribute("aria-current", "true");
       }
@@ -408,7 +420,9 @@
       head.className = "session-head";
       const path = document.createElement("span");
       path.className = "session-path";
-      path.textContent = entry.path;
+      const segment = entry.path.split("/").filter(Boolean).pop() || entry.path;
+      path.textContent = depth > 0 ? `↳ ${segment}` : entry.path;
+      path.title = entry.path;
       const badge = document.createElement("span");
       badge.className = "state-badge";
       badge.dataset.state = state;
