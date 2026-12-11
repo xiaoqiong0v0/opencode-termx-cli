@@ -15,6 +15,7 @@
 
   let sessions = [];
   let selected = null;
+  let terminateArmedFor = null;
   let busy = false;
 
   function clearMessage() {
@@ -166,9 +167,20 @@
     if (!selected) {
       return;
     }
-    if (!window.confirm("终止会话？ / Terminate session?")) {
+    if (terminateArmedFor !== selected) {
+      terminateArmedFor = selected;
+      terminateButton.textContent = "再次点击终止 / Click again";
+      messageEl.textContent = "再次点击终止 / Click again to terminate";
+      setTimeout(() => {
+        if (terminateArmedFor === selected) {
+          terminateArmedFor = null;
+          terminateButton.textContent = "终止 / Terminate";
+        }
+      }, 3000);
       return;
     }
+    terminateArmedFor = null;
+    terminateButton.textContent = "终止 / Terminate";
     clearMessage();
     try {
       await request("/api/terminate", {

@@ -36,6 +36,7 @@ pub(crate) fn router(shared: SharedState) -> Router {
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/style.css", get(style_css))
+        .route("/favicon.ico", get(favicon))
         .route("/api/tree", get(api_tree))
         .route("/api/status", get(api_status))
         .route("/api/read", get(api_read))
@@ -194,6 +195,11 @@ async fn style_css() -> impl IntoResponse {
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
         STYLE_CSS,
     )
+}
+
+/// `GET /favicon.ico`：避免浏览器 404。
+async fn favicon() -> StatusCode {
+    StatusCode::NO_CONTENT
 }
 
 /// `GET /api/tree`。
