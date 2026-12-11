@@ -14,6 +14,9 @@
   const MAX_ROWS = 500;
   const TERMINATE_LABEL = "终止 / Terminate";
   const TERMINATE_ARMED_LABEL = "再次点击终止 / Click again";
+  const DEFAULT_SSH_PORT = 22;
+  const DEFAULT_SSH_HELPER = "/usr/local/bin/termx-helper";
+  const DEFAULT_SSH_CMD = "/usr/local/bin/termx-pwsh";
 
   const els = {
     list: document.getElementById("session-list"),
@@ -32,6 +35,36 @@
     infoResources: document.getElementById("info-resources"),
     infoTranscript: document.getElementById("info-transcript"),
     infoTranscriptHint: document.getElementById("info-transcript-hint"),
+    createOpen: document.getElementById("create-open"),
+    createModal: document.getElementById("create-modal"),
+    createForm: document.getElementById("create-form"),
+    createMode: document.getElementById("create-mode"),
+    createName: document.getElementById("create-name"),
+    createTty: document.getElementById("create-tty"),
+    createCmd: document.getElementById("create-cmd"),
+    createArgs: document.getElementById("create-args"),
+    createCwd: document.getElementById("create-cwd"),
+    createCols: document.getElementById("create-cols"),
+    createRows: document.getElementById("create-rows"),
+    createRuntimeFields: document.getElementById("create-runtime-fields"),
+    createRuntimeId: document.getElementById("create-runtime-id"),
+    createRuntimeInjection: document.getElementById("create-runtime-injection"),
+    createSshFields: document.getElementById("create-ssh-fields"),
+    createSshUser: document.getElementById("create-ssh-user"),
+    createSshHost: document.getElementById("create-ssh-host"),
+    createSshPort: document.getElementById("create-ssh-port"),
+    createSshAuth: document.getElementById("create-ssh-auth"),
+    createSshPasswordRow: document.getElementById("create-ssh-password-row"),
+    createSshKeyRow: document.getElementById("create-ssh-key-row"),
+    createSshPassword: document.getElementById("create-ssh-password"),
+    createSshKey: document.getElementById("create-ssh-key"),
+    createSshHelper: document.getElementById("create-ssh-helper"),
+    createSshCmd: document.getElementById("create-ssh-cmd"),
+    createSshAnyHostKey: document.getElementById("create-ssh-any-host-key"),
+    createSshInjection: document.getElementById("create-ssh-injection"),
+    createError: document.getElementById("create-error"),
+    createSubmit: document.getElementById("create-submit"),
+    createCancel: document.getElementById("create-cancel"),
   };
 
   const term = new Terminal({
@@ -542,6 +575,154 @@
     }
   }
 
+  /** 按当前模式显示/隐藏 runtime 与 SSH 字段。 */
+  function updateCreateMode() {
+    const mode = els.createMode.value;
+    els.createRuntimeFields.classList.toggle("hidden", mode !== "runtime");
+    els.createSshFields.classList.toggle("hidden", mode !== "ssh");
+    updateSshAuthRows();
+  }
+
+  /** SSH 认证方式切换：密码与私钥路径互斥。 */
+  function updateSshAuthRows() {
+    const useKey = els.createSshAuth.value === "key";
+    els.createSshPasswordRow.classList.toggle("hidden", useKey);
+    els.createSshKeyRow.classList.toggle("hidden", !useKey);
+  }
+
+  /** 打开新建面板；默认值只在字段为空时补齐。 */
+  function openCreate() {
+    els.createError.textContent = "";
+    if (!els.createSshPort.value) {
+      els.createSshPort.value = String(DEFAULT_SSH_PORT);
+    }
+    if (!els.createSshHelper.value) {
+      els.createSshHelper.value = DEFAULT_SSH_HELPER;
+    }
+    if (!els.createSshCmd.value) {
+      els.createSshCmd.value = DEFAULT_SSH_CMD;
+    }
+    updateCreateMode();
+    els.createModal.classList.remove("hidden");
+    els.createName.focus();
+  }
+
+  /** 关闭之前清空密码，避免留在 DOM 里。 */
+  function closeCreate() {
+    els.createModal.classList.add("hidden");
+    els.createSshPassword.value = "";
+    els.createError.textContent = "";
+  }
+
+  /** 参数框按行拆分，忽略空行。 */
+  function parseArgs(raw) {
+    return raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+  }
+
+  /** 读取可选数值字段；空或非法时不传。 */
+  function optionalU16(input) {
+    const value = Number.parseInt(input.value, 10);
+    return Number.isFinite(value) && value > 0 ? value : undefined;
+  }
+
+  /** 把表单转换成 `CreateParams`；缺省字段不写进 JSON。 */
+  function buildCreateParams() {
+    const mode = els.createMode.value;
+    const params = { tty: els.createTty.checked };
+    const name = els.createName.value.trim();
+    if (name) {
+      params.name = name;
+    }
+    const cmd = (mode === "ssh" ? els.createSshCmd.value : els.createCmd.value).trim();
+    if (cmd) {
+      params.cmd = cmd;
+    }
+    const args = parseArgs(els.createArgs.value);
+    if (args.length) {
+      params.args = args;
+    }
+    const cwd = els.createCwd.value.trim();
+    if (cwd) {
+      params.cwd = cwd;
+    }
+    const cols = optionalU16(els.createCols);
+    if (cols !== undefined) {
+      params.cols = cols;
+    }
+    const rows = optionalU16(els.createRows);
+    if (rows !== undefined) {
+      params.rows = rows;
+    }
+    if (mode === "runtime") {
+      const runtimeId = els.createRuntimeId.value.trim();
+      if (!runtimeId) {
+        throw new Error("runtime 模式需要 runtime_id / runtime_id is required");
+      }
+      params.runtime_id = runtimeId;
+      params.allow_injection = els.createRuntimeInjection.checked;
+    } else if (mode === "ssh") {
+      const user = els.createSshUser.value.trim();
+      const host = els.createSshHost.value.trim();
+      if (!user || !host) {
+        throw new Error("SSH 需要 user 和 host / SSH requires user and host");
+      }
+      let auth;
+      if (els.createSshAuth.value === "key") {
+        const path = els.createSshKey.value.trim();
+        if (!path) {
+          throw new Error("key 认证需要私钥路径 / key auth requires a key path");
+        }
+        auth = { type: "key", path };
+      } else {
+        const password = els.createSshPassword.value;
+        if (!password) {
+          throw new Error("password 认证需要密码 / password auth requires a password");
+        }
+        auth = { type: "password", password };
+      }
+      const ssh = { host, user, port: optionalU16(els.createSshPort) || DEFAULT_SSH_PORT, auth };
+      const helper = els.createSshHelper.value.trim();
+      if (helper) {
+        ssh.helper_path = helper;
+      }
+      ssh.accept_any_host_key = els.createSshAnyHostKey.checked;
+      params.ssh = ssh;
+      params.allow_injection = els.createSshInjection.checked;
+    }
+    return params;
+  }
+
+  /** 提交创建请求；成功后刷新树并选中新会话。 */
+  async function submitCreate(event) {
+    event.preventDefault();
+    els.createError.textContent = "";
+    let params;
+    try {
+      params = buildCreateParams();
+    } catch (error) {
+      els.createError.textContent = String((error && error.message) || error);
+      return;
+    }
+    els.createSubmit.disabled = true;
+    try {
+      const result = await postJson("/api/create", params);
+      closeCreate();
+      await loadTree();
+      const created = result && result.session && result.session.session_id;
+      if (created) {
+        selectSession(created);
+      }
+      showNotice("已创建 / Created");
+    } catch (error) {
+      els.createError.textContent = String((error && error.message) || error);
+    } finally {
+      els.createSubmit.disabled = false;
+    }
+  }
+
   els.terminate.addEventListener("click", terminateSelected);
   els.tabTerminal.addEventListener("click", () => setActiveTab("terminal"));
   els.tabInfo.addEventListener("click", () => setActiveTab("info"));
@@ -550,6 +731,21 @@
     loadTree();
   });
   els.terminal.addEventListener("click", () => term.focus());
+  els.createOpen.addEventListener("click", openCreate);
+  els.createCancel.addEventListener("click", closeCreate);
+  els.createMode.addEventListener("change", updateCreateMode);
+  els.createSshAuth.addEventListener("change", updateSshAuthRows);
+  els.createForm.addEventListener("submit", submitCreate);
+  els.createModal.addEventListener("click", (event) => {
+    if (event.target === els.createModal) {
+      closeCreate();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !els.createModal.classList.contains("hidden")) {
+      closeCreate();
+    }
+  });
 
   const observer = new ResizeObserver(scheduleFit);
   observer.observe(els.terminal);

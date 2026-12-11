@@ -230,7 +230,8 @@ fn interactive_params(name: &str) -> Value {
         json!({
             "tty": false,
             "cmd": "cmd.exe",
-            "args": ["/V:ON", "/C", "echo hi& set /p X=& echo got:!X!"],
+            // 末尾再等一行输入，避免在 resize 前就退出进入终态。
+            "args": ["/V:ON", "/C", "echo hi& set /p X=& echo got:!X!& set /p Y="],
             "name": name,
         })
     }
@@ -239,7 +240,8 @@ fn interactive_params(name: &str) -> Value {
         json!({
             "tty": false,
             "cmd": "/bin/sh",
-            "args": ["-c", "echo hi; read line; echo got:$line"],
+            // 末尾再等一行输入，避免在 resize 前就退出进入终态。
+            "args": ["-c", "echo hi; read line; echo got:$line; read line"],
             "name": name,
         })
     }
@@ -438,6 +440,47 @@ async fn web_panel_serves_tree_read_send_and_terminate() {
     assert!(
         matches!(state, "exited" | "interrupted" | "error"),
         "终止后应为终态，实际 {state}"
+    );
+
+    service.stop().await;
+}
+
+/// `POST /api/create` 建本地会话后出现在 tree，并可被 terminate 清理。
+#[tokio::test]
+async fn web_create_local_session_appears_in_tree() {
+    let mut service = TestService::start_web().await;
+    let addr = service.web_addr;
+
+    let body = interactive_params("web-create").to_string();
+    let created = http_request(addr, "POST", "/api/create", Some(&body)).await;
+    assert_eq!(created.status, 200, "create 应成功: {}", created.body);
+    let created_json: Value = serde_json::from_str(&created.body).expect("create JSON 非法");
+    let session_id = created_json["session"]["session_id"]
+        .as_str()
+        .expect("create 应返回 session_id")
+        .to_string();
+
+    let tree = http_request(addr, "GET", "/api/tree", None).await;
+    assert_eq!(tree.status, 200, "tree 应成功: {}", tree.body);
+    let tree_json: Value = serde_json::from_str(&tree.body).expect("tree JSON 非法");
+    let listed = tree_json["sessions"]
+        .as_array()
+        .expect("tree.sessions 应为数组")
+        .iter()
+        .any(|entry| entry["session_id"].as_str() == Some(session_id.as_str()));
+    assert!(listed, "tree 应包含新建会话 {session_id}: {tree_json}");
+
+    let terminate = http_request(
+        addr,
+        "POST",
+        "/api/terminate",
+        Some(&json!({ "session": session_id }).to_string()),
+    )
+    .await;
+    assert_eq!(
+        terminate.status, 200,
+        "create 后 terminate 应成功: {}",
+        terminate.body
     );
 
     service.stop().await;

@@ -1,7 +1,9 @@
-//! 本机最小 Web 面板：静态页 + 只读/输入/终止 JSON API。
+//! 本机最小 Web 面板：静态页 + 创建/只读/输入/终止 JSON API。
 //!
 //! 只在 `127.0.0.1` 上由 [`crate::CurrentService`] 绑定；浏览器不接触 token，
 //! 所有 RPC 都由本模块直接访问共享状态完成。无 WebSocket/SSE、无外部 CDN。
+
+use std::{path::PathBuf, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -16,13 +18,17 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use termx_protocol::contract::{
-    ErrorCode, ReadParams, ReadResult, ResourcesResult, Session, SimpleResult, TranscriptResult,
-    TreeResult,
+    CreateParams, CreateResult, ErrorCode, ReadParams, ReadResult, ResourcesResult, Session,
+    SimpleResult, TranscriptResult, TreeResult,
 };
+use termx_runtime::RuntimeCatalog;
 
-use crate::server_current::{
-    RpcError, SharedState, web_claim, web_read, web_resize, web_resources, web_send, web_status,
-    web_terminate, web_transcript, web_tree,
+use crate::{
+    config::RemoteInjectionConfig,
+    server_current::{
+        RpcError, SharedState, web_claim, web_create, web_read, web_resize, web_resources, web_send,
+        web_status, web_terminate, web_transcript, web_tree,
+    },
 };
 
 /// 页面使用的固定输入 lease owner。
@@ -35,7 +41,12 @@ const XTERM_JS: &str = include_str!("../web_assets/xterm.js");
 const XTERM_CSS: &str = include_str!("../web_assets/xterm.css");
 
 /// Web 面板路由与共享状态。
-pub(crate) fn router(shared: SharedState) -> Router {
+pub(crate) fn router(
+    shared: SharedState,
+    runtimes: Arc<RuntimeCatalog>,
+    known_hosts_path: PathBuf,
+    remote_injection: RemoteInjectionConfig,
+) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
@@ -49,11 +60,17 @@ pub(crate) fn router(shared: SharedState) -> Router {
         .route("/api/resources", get(api_resources))
         .route("/api/transcript", get(api_transcript))
         .route("/api/claim", post(api_claim))
+        .route("/api/create", post(api_create))
         .route("/api/send", post(api_send))
         .route("/api/resize", post(api_resize))
         .route("/api/terminate", post(api_terminate))
         .fallback(api_not_found)
-        .with_state(WebState { shared })
+        .with_state(WebState {
+            shared,
+            runtimes,
+            known_hosts_path,
+            remote_injection,
+        })
 }
 
 /// 路由状态。
@@ -61,6 +78,12 @@ pub(crate) fn router(shared: SharedState) -> Router {
 struct WebState {
     /// service 共享状态。
     shared: SharedState,
+    /// 只读 runtime catalog。
+    runtimes: Arc<RuntimeCatalog>,
+    /// SSH known_hosts 文件路径。
+    known_hosts_path: PathBuf,
+    /// 远端注入授权与路径配置。
+    remote_injection: RemoteInjectionConfig,
 }
 
 /// `GET /api/status` 与 `/api/read` 的定位参数。
@@ -325,6 +348,25 @@ async fn api_transcript(
     web_transcript(&state.shared, &query.session, query.limit)
         .map(Json)
         .map_err(ApiError::from)
+}
+
+/// `POST /api/create`：body 直接为 `CreateParams`，复用 `session.create` 路径。
+///
+/// 同时支持 local / runtime / SSH；容器直连仍由 `session.create` 明确拒绝。
+async fn api_create(
+    State(state): State<WebState>,
+    body: Result<Json<CreateParams>, JsonRejection>,
+) -> Result<Json<CreateResult>, ApiError> {
+    let params = json_body(body)?;
+    web_create(
+        &state.shared,
+        Arc::clone(&state.runtimes),
+        state.known_hosts_path.clone(),
+        state.remote_injection.clone(),
+        params,
+    )
+    .map(Json)
+    .map_err(ApiError::from)
 }
 
 /// `POST /api/claim`：固定 owner `web`，不 force 抢占。

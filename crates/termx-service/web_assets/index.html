@@ -20,7 +20,10 @@
 
     <main class="layout">
       <aside class="sessions">
-        <h2>会话 / Sessions</h2>
+        <div class="sessions-head">
+          <h2>会话 / Sessions</h2>
+          <button id="create-open" type="button">新建 / New</button>
+        </div>
         <ul id="session-list" class="session-list"></ul>
         <p id="tree-empty" class="muted hidden">暂无会话 / No sessions</p>
       </aside>
@@ -71,6 +74,125 @@
         <p id="message" class="message" role="status"></p>
       </section>
     </main>
+
+    <div
+      id="create-modal"
+      class="modal hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="create-title"
+    >
+      <form id="create-form" class="create-form">
+        <h2 id="create-title">新建会话 / New Session</h2>
+        <label>
+          模式 / Mode
+          <select id="create-mode">
+            <option value="local">local</option>
+            <option value="runtime">runtime</option>
+            <option value="ssh">ssh</option>
+          </select>
+        </label>
+        <label>
+          名称 / Name
+          <input id="create-name" type="text" autocomplete="off" placeholder="留空由服务端取默认 / blank = server default" />
+        </label>
+        <label class="checkbox">
+          <input id="create-tty" type="checkbox" checked />
+          TTY
+        </label>
+        <label>
+          命令 / Command
+          <input id="create-cmd" type="text" autocomplete="off" placeholder="留空使用平台默认 shell / blank = default shell" />
+        </label>
+        <label>
+          参数 / Args（每行一个 / one per line）
+          <textarea id="create-args" rows="3" spellcheck="false"></textarea>
+        </label>
+        <label>
+          工作目录 / CWD
+          <input id="create-cwd" type="text" autocomplete="off" />
+        </label>
+        <div class="create-row">
+          <label>
+            列 / Cols
+            <input id="create-cols" type="number" min="2" max="500" placeholder="80" />
+          </label>
+          <label>
+            行 / Rows
+            <input id="create-rows" type="number" min="2" max="500" placeholder="24" />
+          </label>
+        </div>
+
+        <fieldset id="create-runtime-fields" class="hidden">
+          <legend>Runtime</legend>
+          <label>
+            runtime_id
+            <input id="create-runtime-id" type="text" autocomplete="off" placeholder="termx-pwsh" />
+          </label>
+          <label class="checkbox">
+            <input id="create-runtime-injection" type="checkbox" />
+            allow_injection
+          </label>
+        </fieldset>
+
+        <fieldset id="create-ssh-fields" class="hidden">
+          <legend>SSH</legend>
+          <div class="create-row">
+            <label>
+              用户 / User
+              <input id="create-ssh-user" type="text" autocomplete="off" />
+            </label>
+            <label>
+              主机 / Host
+              <input id="create-ssh-host" type="text" autocomplete="off" />
+            </label>
+          </div>
+          <div class="create-row">
+            <label>
+              端口 / Port
+              <input id="create-ssh-port" type="number" min="1" max="65535" value="22" />
+            </label>
+            <label>
+              认证 / Auth
+              <select id="create-ssh-auth">
+                <option value="password">password</option>
+                <option value="key">key</option>
+              </select>
+            </label>
+          </div>
+          <label id="create-ssh-password-row">
+            密码 / Password
+            <input id="create-ssh-password" type="password" autocomplete="off" />
+          </label>
+          <label id="create-ssh-key-row" class="hidden">
+            私钥路径 / Key path
+            <input id="create-ssh-key" type="text" autocomplete="off" />
+          </label>
+          <label>
+            helper 路径 / Helper path
+            <input id="create-ssh-helper" type="text" autocomplete="off" value="/usr/local/bin/termx-helper" />
+          </label>
+          <label>
+            远端命令 / Remote command
+            <input id="create-ssh-cmd" type="text" autocomplete="off" value="/usr/local/bin/termx-pwsh" />
+          </label>
+          <label class="checkbox">
+            <input id="create-ssh-any-host-key" type="checkbox" />
+            any_host_key（接受任意主机密钥 / accept any host key）
+          </label>
+          <label class="checkbox">
+            <input id="create-ssh-injection" type="checkbox" />
+            allow_injection
+          </label>
+        </fieldset>
+
+        <p id="create-error" class="message" role="alert"></p>
+        <div class="create-actions">
+          <button id="create-submit" type="submit">创建 / Create</button>
+          <button id="create-cancel" type="button">取消 / Cancel</button>
+        </div>
+      </form>
+    </div>
 
     <script src="/xterm.js"></script>
     <script src="/app.js"></script>

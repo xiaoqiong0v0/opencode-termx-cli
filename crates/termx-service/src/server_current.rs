@@ -349,7 +349,12 @@ impl CurrentService {
         } = self;
         let (web_stop_tx, web_stop_rx) = tokio::sync::oneshot::channel::<()>();
         let mut web_task = web.map(|web| {
-            let router = crate::web::router(Arc::clone(&shared));
+            let router = crate::web::router(
+                Arc::clone(&shared),
+                Arc::clone(&runtimes),
+                known_hosts_path.clone(),
+                remote_injection.clone(),
+            );
             tokio::spawn(async move {
                 let served = axum::serve(web.listener, router).with_graceful_shutdown(async {
                     let _ = web_stop_rx.await;
@@ -606,6 +611,43 @@ pub(crate) fn web_resize(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     handle.resize(cols, rows).map_err(RpcError::proc)?;
     Ok(SimpleResult { ok: true })
+}
+
+/// Web `POST /api/create`：构造临时 [`Conn`] 复用 `session.create` 路径。
+///
+/// 临时连接不发送响应帧，创建完成后随函数作用域释放；`pump` 由
+/// [`Conn::create`] 照常启动。SSH 建连与 CLI 一样是同步阻塞调用，Web 请求
+/// 会等到连接建立或失败才返回。
+pub(crate) fn web_create(
+    shared: &SharedState,
+    runtimes: Arc<RuntimeCatalog>,
+    known_hosts_path: std::path::PathBuf,
+    remote_injection: RemoteInjectionConfig,
+    params: CreateParams,
+) -> Result<CreateResult, RpcError> {
+    params
+        .validate()
+        .map_err(|message| RpcError::new(ErrorCode::BadRequest, message))?;
+    // 队列与断连信号的接收端立即丢弃：临时连接不发送帧、不订阅事件。
+    let (out_tx, _out_rx) = mpsc::channel(1);
+    let (disconnect, _disconnect_rx) = watch::channel(false);
+    let mut conn = Conn {
+        conn_id: "web".to_string(),
+        out_tx,
+        disconnect,
+        shared: Arc::clone(shared),
+        runtimes,
+        known_hosts_path,
+        remote_injection,
+        cursors: HashMap::new(),
+    };
+    let dispatch = conn.create(params)?;
+    serde_json::from_value(dispatch.result).map_err(|error| {
+        RpcError::new(
+            ErrorCode::Internal,
+            format!("创建结果解析失败 / failed to decode create result: {error}"),
+        )
+    })
 }
 
 /// Web `POST /api/terminate`：先杀后端，再置会话终态。
