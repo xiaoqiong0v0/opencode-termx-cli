@@ -5,6 +5,9 @@
 //! - 事件连接：`session.attach(since_seq = 0)` + 持续读事件
 //! - 输入连接：`session.claim` + `session.send` + 初始 `session.resize`
 //!
+//! detach 模式只保留控制连接与事件连接：不启用 raw mode、不建输入连接、
+//! 不 claim、不读 stdin、不把 `Output` 写 stdout；仍等终态事件返回真实退出码。
+//!
 //! relay 不解析命令文本、不判断命令边界；生命周期只由 child 的终态事件决定。
 
 use std::{
@@ -113,8 +116,14 @@ enum InputMessage {
 
 /// 解析后的参数进入 relay 主流程，返回进程退出码。
 pub async fn run(args: RelayArgs) -> Result<i32, RelayError> {
-    // 尽早进入 raw mode：避免连接/建会话期间的输入被终端行缓冲与回显。
-    let raw = RawModeGuard::enable()?;
+    let detach = args.detach;
+    // 非 detach 尽早进入 raw mode：避免连接/建会话期间的输入被终端行缓冲与回显；
+    // detach 不接管终端，即使 stdin 是 TTY 也不启用 raw mode、不读 stdin。
+    let raw = if detach {
+        RawModeGuard::disabled()
+    } else {
+        RawModeGuard::enable()?
+    };
 
     let config =
         CurrentClientConfig::discover_from_dir(&args.config_dir, |key| std::env::var_os(key))
@@ -126,10 +135,14 @@ pub async fn run(args: RelayArgs) -> Result<i32, RelayError> {
 
     let config_dir = utf8_path("配置目录", "config dir", &args.config_dir)?;
     let cwd = utf8_path("工作目录", "cwd", &args.cwd)?;
+    let runtime = args.runtime.filter(|value| !value.trim().is_empty());
+    let allow_injection = runtime.is_some().then_some(true);
 
     let create = CreateParams {
         parent: Some(session_ref(&parent_id)),
         tty: Some(true),
+        runtime_id: runtime,
+        allow_injection,
         cmd: Some(args.program),
         args: Some(args.args),
         cwd: Some(cwd),
@@ -166,58 +179,65 @@ pub async fn run(args: RelayArgs) -> Result<i32, RelayError> {
         return Err(error.into());
     }
 
-    let mut input_client = match CurrentClient::connect(config).await {
-        Ok(client) => client,
-        Err(error) => {
-            abort_child(&mut control, &target).await;
-            return Err(error.into());
-        }
-    };
     let (event_tx, mut event_rx) = mpsc::channel(16);
     let (input_tx, mut input_rx) = mpsc::channel(16);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let claim = ClaimParams {
-        target: target.clone(),
-        force: None,
-    };
-    // child 可能在 create 与 claim 之间快速结束：claim 报 `AlreadyTerminal`
-    // 说明它已是终态，跳过输入任务、继续读事件终态即可，不是 relay 失败。
-    let input_task = match input_client.claim(claim).await {
-        Ok(_) => {
-            let resize = ResizeParams {
-                target: target.clone(),
-                cols,
-                rows,
-            };
-            if let Err(error) = input_client.resize(resize).await {
-                eprintln!("{RESIZE_WARNING}: {error}");
+    // detach 不建输入连接、不 claim、不读 stdin：`input_tx` 立即关闭且
+    // `input_slot` 为 `None`，supervise 不会把通道关闭当成 stdin EOF。
+    let input_task = if detach {
+        drop(input_tx);
+        None
+    } else {
+        let mut input_client = match CurrentClient::connect(config).await {
+            Ok(client) => client,
+            Err(error) => {
+                abort_child(&mut control, &target).await;
+                return Err(error.into());
             }
-            Some(tokio::spawn(pump_input(
-                input_client,
-                target.clone(),
-                input_tx,
-                shutdown_rx,
-            )))
-        }
-        Err(CurrentClientError::Rpc {
-            code: ErrorCode::AlreadyTerminal,
-            message,
-            ..
-        }) => {
-            eprintln!(
-                "termx-relay: 子会话已结束，跳过输入任务 / child already terminal, skipping input: {message}"
-            );
-            drop(input_tx);
-            None
-        }
-        Err(error) => {
-            abort_child(&mut control, &target).await;
-            return Err(error.into());
+        };
+        let claim = ClaimParams {
+            target: target.clone(),
+            force: None,
+        };
+        // child 可能在 create 与 claim 之间快速结束：claim 报 `AlreadyTerminal`
+        // 说明它已是终态，跳过输入任务、继续读事件终态即可，不是 relay 失败。
+        match input_client.claim(claim).await {
+            Ok(_) => {
+                let resize = ResizeParams {
+                    target: target.clone(),
+                    cols,
+                    rows,
+                };
+                if let Err(error) = input_client.resize(resize).await {
+                    eprintln!("{RESIZE_WARNING}: {error}");
+                }
+                Some(tokio::spawn(pump_input(
+                    input_client,
+                    target.clone(),
+                    input_tx,
+                    shutdown_rx,
+                )))
+            }
+            Err(CurrentClientError::Rpc {
+                code: ErrorCode::AlreadyTerminal,
+                message,
+                ..
+            }) => {
+                eprintln!(
+                    "termx-relay: 子会话已结束，跳过输入任务 / child already terminal, skipping input: {message}"
+                );
+                drop(input_tx);
+                None
+            }
+            Err(error) => {
+                abort_child(&mut control, &target).await;
+                return Err(error.into());
+            }
         }
     };
 
-    let event_task = tokio::spawn(pump_events(event_client, target.clone(), event_tx));
+    let event_task = tokio::spawn(pump_events(event_client, target.clone(), !detach, event_tx));
     // 没有输入任务时不给 supervise 输入通道：否则通道立刻关闭会被当成 stdin EOF。
     let input_slot = input_task.as_ref().map(|_| &mut input_rx);
     let result = supervise(&mut control, &target, &mut event_rx, input_slot).await;
@@ -332,18 +352,24 @@ async fn recv_input(input_rx: Option<&mut mpsc::Receiver<InputMessage>>) -> Opti
     }
 }
 
-/// 事件连接任务：把 Output 写 stdout，警告写 stderr，终态 / 错误上报给监督循环。
+/// 事件连接任务：按需把 `Output` 写 stdout，警告写 stderr，终态 / 错误上报给监督循环。
+///
+/// `forward_output` 为 `false`（detach）时忽略 `Output`：child 输出只留在
+/// child session 的 transcript，不写 relay 的 stdout，也不当作错误。
 async fn pump_events(
     mut client: CurrentClient,
     target: SessionRef,
+    forward_output: bool,
     tx: mpsc::Sender<EventOutcome>,
 ) {
     let outcome = loop {
         match client.next_event_checked(EVENT_WAIT).await {
             Ok(Some(event)) => match event.kind {
                 EventKind::Output { data } => {
-                    if let Err(message) = write_output(&data).await {
-                        break EventOutcome::Link(message);
+                    if forward_output {
+                        if let Err(message) = write_output(&data).await {
+                            break EventOutcome::Link(message);
+                        }
                     }
                 }
                 EventKind::Exited { exit_code } => break EventOutcome::Exit(exit_code),
@@ -593,6 +619,11 @@ struct RawModeGuard {
 }
 
 impl RawModeGuard {
+    /// 不启用 raw mode 的守卫（detach 模式下使用）。
+    fn disabled() -> Self {
+        Self { enabled: false }
+    }
+
     /// TTY 时启用 raw mode；非 TTY 直接返回未启用守卫。
     fn enable() -> Result<Self, RelayError> {
         if !std::io::stdin().is_terminal() {

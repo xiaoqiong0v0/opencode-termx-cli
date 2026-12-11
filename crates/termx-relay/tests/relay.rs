@@ -1,7 +1,8 @@
 //! `termx-relay` 集成测试：真实 service + 真实二进制 + 真实 ConPTY/PTY。
 //!
 //! 覆盖：`echo hi` 输出与退出码、`exit 7` 透传、父会话看不到 child 输出、
-//! 无 service 时非 0 且不挂死。所有等待都有 10s 上限。
+//! `--detach` 不写 relay stdout、无 service 时非 0 且不挂死。
+//! 所有等待都有 10s 上限。
 
 use std::{fs, net::SocketAddr, path::Path, process::Stdio, time::Duration};
 
@@ -162,6 +163,28 @@ async fn run_relay(command: Command) -> std::process::Output {
         .expect("等待 relay 失败")
 }
 
+/// 读取 parent 下第一个 child 会话的 transcript 文本。
+async fn read_child_transcript(client: &mut CurrentClient, parent: &str) -> String {
+    let tree = client.tree(TreeParams::default()).await.expect("tree 失败");
+    let child = tree
+        .sessions
+        .iter()
+        .find(|session| session.parent.as_deref() == Some(parent))
+        .expect("未找到 child 会话");
+    let child_read = client
+        .read(ReadParams {
+            target: target(&child.session_id),
+            lines: Some(200),
+            ..Default::default()
+        })
+        .await
+        .expect("读取 child 失败");
+    let child_bytes = BASE64
+        .decode(child_read.data)
+        .expect("child base64 解码失败");
+    String::from_utf8_lossy(&child_bytes).to_string()
+}
+
 /// `echo hi`：stdout 含 hi，退出 0；验证环境变量缺省与 child 独立 transcript。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn echo_hi_exits_zero_with_child_transcript() {
@@ -189,26 +212,55 @@ async fn echo_hi_exits_zero_with_child_transcript() {
     assert!(stdout.contains(marker), "stdout 缺少标记: {stdout:?}");
 
     // child 自身有输出（独立 transcript）。
-    let tree = client.tree(TreeParams::default()).await.expect("tree 失败");
-    let child = tree
-        .sessions
-        .iter()
-        .find(|session| session.parent.as_deref() == Some(parent.as_str()))
-        .expect("未找到 child 会话");
-    let child_read = client
-        .read(ReadParams {
-            target: target(&child.session_id),
-            lines: Some(200),
-            ..Default::default()
-        })
-        .await
-        .expect("读取 child 失败");
-    let child_bytes = BASE64
-        .decode(child_read.data)
-        .expect("child base64 解码失败");
+    let transcript = read_child_transcript(&mut client, &parent).await;
     assert!(
-        String::from_utf8_lossy(&child_bytes).contains(marker),
-        "child transcript 缺少输出"
+        transcript.contains(marker),
+        "child transcript 缺少输出: {transcript:?}"
+    );
+
+    terminate(&mut client, &parent).await;
+    service.stop().await;
+}
+
+/// `--detach`：relay stdout 为空，child transcript 仍含 marker，退出码 0。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_keeps_output_in_child_session_only() {
+    let mut service = TestService::start().await;
+    let mut client = service.client().await;
+    let parent = create_parent(&mut client).await;
+    let marker = "relay_detach_5b8";
+    let script = format!("echo {marker}");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_termx-relay"));
+    command
+        .arg("--config-dir")
+        .arg(service.config_dir())
+        .arg("--parent")
+        .arg(&parent)
+        .arg("--detach")
+        .arg("--")
+        .args(one_shot(&script))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = run_relay(command).await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "detach 时 relay stdout 应为空: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let transcript = read_child_transcript(&mut client, &parent).await;
+    assert!(
+        transcript.contains(marker),
+        "child transcript 缺少输出: {transcript:?}"
     );
 
     terminate(&mut client, &parent).await;

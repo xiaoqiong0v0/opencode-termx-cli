@@ -84,7 +84,7 @@
 
 - **Python REPL / 嵌套 shell 整段一个窗口**：外层 `C`/`D` 之间所有内部命令与回显算同一条记录的输出；不按内部 `print`/`ls` 切分，也不尝试识别内层提示符。
 - `session.exec` 在 5s 内未结束返回 `status=running`（`timed_out=true`），并带回已产生输出；模型用 `read`/`transcript` 继续查询，不伪造完成、不杀进程。
-- **受管子 shell 是独立 `session`**：由 relay 起新 PTY + 事件端点 + token，`parent` 指向父会话；子 shell 有独立 transcript。交互式 relay 必须把子 shell 的显示字节转发到父终端（否则用户看不见），因此父 PTY 的 raw/屏幕会看到这些字节；隔离的是会话、事件与 transcript 归属，不是屏幕显示。交互式 `python` 若由 relay/受管子会话承载，则其内部仍按整段窗口处理。
+- **受管子 shell 是独立 `session`**：由 relay 起新 PTY + 事件端点 + token，`parent` 指向父会话；子 shell 有独立 transcript。交互式 relay 必须把子 shell 的显示字节转发到父终端（否则用户看不见），因此父 PTY 的 raw/屏幕会看到这些字节；隔离的是会话、事件与 transcript 归属，不是屏幕显示。交互式 `python` 若由 relay/受管子会话承载，则其内部仍按整段窗口处理。当前 P0 host 接入下父命令 transcript 的 `output` 为空（显示字节在父 PTY，child transcript 有），由 P3 `pty_window` 补齐。
 
 ## 8. 后台隔离
 
@@ -92,7 +92,7 @@
 - **不以命令文本识别作为主判据**：正则/字符串匹配 `&`、`Start-Job`、`Start-Process` 会漏掉别名、函数、脚本、`Invoke-Expression`、native 程序自行 fork/daemon 的情况。命令文本最多作 UI 提示，不能决定隔离结果。
 - 主 PTY **只允许前台写者**：后台任务必须在**启动时**落到独立 PTY/pipe + child session（独立事件端点、token、`parent`、`path`）；启动后无法把已继承主 PTY 的字节流重新分流。
 - 判据来自 OS/shell 事实：shell 的 job 生命周期事件、前台进程组（Unix）或 Job Object（Windows）、进程树/句柄事实；命令结束后前台组/Job 仍非空，即存在后台残留写者，必须隔离、终止或显式降级。
-- 父 PTY 不接收**后台任务**的字节；模型经 `session.tree` 查看，用 `read`/`status`/`resources`/`terminate` 管理；受管 child 拥有自己的 transcript。交互式子 shell 是例外：relay 会把显示字节转发到父 PTY，但 child 会话/事件/transcript 仍独立。
+- 父 PTY 不接收**后台任务**的字节；后台 relay 用 `--detach`：不接管 stdin、不转发 `Output`，只等终态退出码；模型经 `session.tree` 查看，用 `read`/`status`/`resources`/`terminate` 管理。受管 child 拥有自己的 transcript。交互式子 shell 是例外：relay 会把显示字节转发到父 PTY，但 child 会话/事件/transcript 仍独立。
 - 无法在启动时隔离的路径（例如前台命令 fork 出继承 PTY 的 daemon）：**必须显式降级或拒绝**，标记为不精确/可能混写，**不做事后过滤**——共享 PTY 下无法按写者拆分字节。
 - 不为隔离引入「每进程一个 PTY」；只按会话边界隔离。
 

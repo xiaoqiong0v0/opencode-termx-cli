@@ -10,6 +10,8 @@ use clap::Parser;
 pub(crate) const CONFIG_DIR_ENV: &str = "TERMX_CONFIG_DIR";
 /// 父会话环境变量；由受管 host 注入。
 pub(crate) const SESSION_ID_ENV: &str = "TERMX_SESSION_ID";
+/// 父会话 runtime id；命中时 child 也走受管 runtime，而非 native。
+pub(crate) const RUNTIME_ID_ENV: &str = "TERMX_RUNTIME_ID";
 
 /// `termx-relay` 原始命令行。
 #[derive(Debug, Parser)]
@@ -26,12 +28,18 @@ pub struct Cli {
     /// 父会话 id 或 path；缺省读 `TERMX_SESSION_ID`。
     #[arg(long, value_name = "ID")]
     parent: Option<String>,
+    /// child 继承的受管 runtime；缺省读 `TERMX_RUNTIME_ID`。
+    #[arg(long, value_name = "ID")]
+    runtime: Option<String>,
     /// 新会话 path 段（缺省由 service 决定）。
     #[arg(long, value_name = "NAME")]
     name: Option<String>,
     /// 子程序工作目录；缺省为 relay 当前目录。
     #[arg(long, value_name = "DIR")]
     cwd: Option<PathBuf>,
+    /// 后台 detach 模式：不接管终端、不转发输出，只等终态退出码。
+    #[arg(long)]
+    detach: bool,
     /// 要执行的程序及其参数（`--` 之后原样传递，不追加换行）。
     #[arg(
         value_name = "PROGRAM",
@@ -50,10 +58,14 @@ pub struct RelayArgs {
     pub config_dir: PathBuf,
     /// 父会话 id 或 path。
     pub parent: String,
+    /// child 继承的受管 runtime id；`None` 为 native child。
+    pub runtime: Option<String>,
     /// 新会话 path 段。
     pub name: Option<String>,
     /// 子程序工作目录。
     pub cwd: PathBuf,
+    /// 后台 detach 模式：不启用 raw mode、不建输入连接、不转发 `Output`。
+    pub detach: bool,
     /// 可执行程序。
     pub program: String,
     /// 程序参数。
@@ -96,6 +108,10 @@ impl Cli {
             .parent
             .or_else(|| non_empty_env(SESSION_ID_ENV))
             .ok_or(CliError::MissingParent(SESSION_ID_ENV))?;
+        let runtime = self
+            .runtime
+            .or_else(|| non_empty_env(RUNTIME_ID_ENV))
+            .filter(|value| !value.trim().is_empty());
         let cwd = match self.cwd {
             Some(cwd) => cwd,
             None => env::current_dir().map_err(|error| CliError::CurrentDir(error.to_string()))?,
@@ -104,8 +120,10 @@ impl Cli {
         Ok(RelayArgs {
             config_dir,
             parent,
+            runtime,
             name: self.name,
             cwd,
+            detach: self.detach,
             program,
             args,
         })
@@ -145,8 +163,10 @@ mod tests {
         let cli = Cli {
             config_dir: Some(PathBuf::from("cfg")),
             parent: Some("parent-id".to_string()),
+            runtime: None,
             name: Some("child".to_string()),
             cwd: Some(PathBuf::from("work")),
+            detach: false,
             program: vec![OsString::from("sh"), OsString::from("-c")],
         };
         let args = cli.resolve().expect("应解析成功");

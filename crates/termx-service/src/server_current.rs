@@ -11,10 +11,11 @@
 //! `unsupported_in_native`。
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
         mpsc::{Receiver, RecvTimeoutError},
@@ -89,6 +90,14 @@ const RUN_OUTPUT_LIMIT: usize = RUN_OUTPUT_LIMIT_BYTES as usize;
 const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// 命令记录运行中状态字符串（与 §8.3 的 `TranscriptStatus` 一致）。
 const STATUS_RUNNING: &str = "running";
+/// 受管 spawn 注入的配置目录变量（host 接入 relay 用，service 权威）。
+const RELAY_CONFIG_DIR_ENV: &str = "TERMX_CONFIG_DIR";
+/// 受管 spawn 注入的会话 id 变量（host 接入 relay 用，service 权威）。
+const RELAY_SESSION_ID_ENV: &str = "TERMX_SESSION_ID";
+/// 受管 spawn 注入的 relay 可执行文件绝对路径变量（可选）。
+const RELAY_PATH_ENV: &str = "TERMX_RELAY_PATH";
+/// 受管 spawn 注入的 runtime id；relay 据此让 child 继续走受管 runtime。
+const RELAY_RUNTIME_ID_ENV: &str = "TERMX_RUNTIME_ID";
 
 /// 每会话进程句柄（PTY 或 stdio）。
 pub(crate) type Handle = Arc<Mutex<ProcHandle>>;
@@ -145,11 +154,19 @@ pub(crate) struct Shared {
     last_seq: HashMap<String, u64>,
     /// 每会话 DSR 扫描尾缓冲（SSH 输出可能跨 chunk 拆分 `ESC[6n`）。
     dsr_tail: HashMap<String, Vec<u8>>,
+    /// service 配置目录；受管 spawn 据此注入 `TERMX_CONFIG_DIR`。
+    config_dir: PathBuf,
 }
 
 impl Shared {
     /// 新建空共享状态。
-    fn new(limits: Limits, read_buffer_bytes: u64, run_timeout: u64, exec_timeout: u64) -> Self {
+    fn new(
+        limits: Limits,
+        read_buffer_bytes: u64,
+        run_timeout: u64,
+        exec_timeout: u64,
+        config_dir: PathBuf,
+    ) -> Self {
         Self {
             tree: SessionTree::with_read_buffer(limits, read_buffer_bytes),
             handles: HashMap::new(),
@@ -160,6 +177,7 @@ impl Shared {
             exec_timeout,
             last_seq: HashMap::new(),
             dsr_tail: HashMap::new(),
+            config_dir,
         }
     }
 }
@@ -304,6 +322,8 @@ impl CurrentService {
     /// token/port 文件读写失败返回 [`CurrentServiceError::Io`]。
     pub async fn bind(config: ServiceConfig) -> Result<Self, CurrentServiceError> {
         std::fs::create_dir_all(&config.config_dir)?;
+        // relay 从 child cwd 启动；配置目录必须是绝对路径，否则端口/token 会找错。
+        let config_dir = std::fs::canonicalize(&config.config_dir).unwrap_or_else(|_| config.config_dir.clone());
         let lock =
             ServiceLock::acquire(&config.service_lock_path()).map_err(|error| match error {
                 LockError::Contended => CurrentServiceError::LockContended,
@@ -330,6 +350,7 @@ impl CurrentService {
                 read_buffer_bytes,
                 run_timeout,
                 exec_timeout,
+                config_dir,
             ))),
             token,
             local_addr,
@@ -1354,7 +1375,18 @@ impl Conn {
             resolved,
             version,
         } = plan;
-        let spawn = match spawn_managed(&resolved, pty_config(&params)) {
+        // host 接入 relay 的环境变量由 service 权威注入（覆盖同名值）。
+        let config_dir = { lock_shared(&self.shared).config_dir.clone() };
+        let mut config = pty_config(&params);
+        if let Err(error) = relay_env(&mut config.env, &config_dir, &id, relay_binary_path()) {
+            let mut state = lock_shared(&self.shared);
+            let _ = state.tree.mark_error(&id, ErrorCode::Internal, &error, &now);
+            return Err(RpcError::new(ErrorCode::Internal, error));
+        }
+        if let Some(env) = config.env.as_mut() {
+            env.insert(RELAY_RUNTIME_ID_ENV.to_string(), runtime_id.clone());
+        }
+        let spawn = match spawn_managed(&resolved, config) {
             Ok(spawn) => spawn,
             Err(error) => {
                 let code = managed_spawn_error_code(&error);
@@ -2243,6 +2275,63 @@ fn pty_config(params: &CreateParams) -> PtyConfig {
     }
 }
 
+/// 把 host 接入 relay 所需变量写入受管 spawn 的 env 覆盖表。
+///
+/// 写入的键（service 权威，一律覆盖调用方 `params.env` 中的同名值，其它键
+/// 原样保留）：
+/// - `TERMX_CONFIG_DIR`：service 配置目录；
+/// - `TERMX_SESSION_ID`：本次新建的会话 id；
+/// - `TERMX_RELAY_PATH`：`relay` 为 `Some` 时写该绝对路径，否则不写。
+///
+/// `env` 为 `None` 时先建表（底层以父环境为基线再覆盖）。
+///
+/// # 错误
+/// `config_dir` 非法 UTF-8 时返回中英成对的原因说明；调用方必须把它当作
+/// 创建失败上报，不得静默丢弃该变量。
+fn relay_env(
+    env: &mut Option<BTreeMap<String, String>>,
+    config_dir: &Path,
+    session_id: &str,
+    relay: Option<PathBuf>,
+) -> Result<(), String> {
+    let config_dir = config_dir.to_str().ok_or_else(|| {
+        format!(
+            "配置目录不是合法 UTF-8，无法注入 {RELAY_CONFIG_DIR_ENV} / \
+             config dir is not valid UTF-8, cannot inject {RELAY_CONFIG_DIR_ENV}: {}",
+            config_dir.display()
+        )
+    })?;
+    let map = env.get_or_insert_with(BTreeMap::new);
+    map.insert(RELAY_CONFIG_DIR_ENV.to_string(), config_dir.to_string());
+    map.insert(RELAY_SESSION_ID_ENV.to_string(), session_id.to_string());
+    if let Some(path) = relay {
+        match path.to_str() {
+            Some(utf8) => {
+                map.insert(RELAY_PATH_ENV.to_string(), utf8.to_string());
+            }
+            None => tracing::warn!(
+                path = %path.display(),
+                "relay 路径非 UTF-8，跳过 {RELAY_PATH_ENV} / relay path is not UTF-8, skipping {RELAY_PATH_ENV}"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// `current_exe()` 同目录下的 `termx-relay`（Windows 为 `termx-relay.exe`）
+/// 绝对路径；当前 exe 路径取不到或文件不存在时返回 `None`（不写该变量）。
+fn relay_binary_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let file_name = if cfg!(windows) {
+        "termx-relay.exe"
+    } else {
+        "termx-relay"
+    };
+    let candidate = dir.join(file_name);
+    candidate.is_file().then_some(candidate)
+}
+
 /// 平台缺省 shell：Windows `COMSPEC`（缺省 `cmd.exe`），其它 `SHELL`（缺省 `/bin/sh`）。
 fn default_program() -> String {
     #[cfg(windows)]
@@ -2742,7 +2831,7 @@ impl RpcError {
 
 impl From<SessionTreeError> for RpcError {
     fn from(error: SessionTreeError) -> Self {
-        let code = match &error {
+        let code = match error {
             SessionTreeError::BadRequest(_) => ErrorCode::BadRequest,
             SessionTreeError::NotFound => ErrorCode::NotFound,
             SessionTreeError::SessionExists => ErrorCode::SessionExists,
@@ -2753,5 +2842,96 @@ impl From<SessionTreeError> for RpcError {
             SessionTreeError::ResourceBlocked => ErrorCode::ResourceBlocked,
         };
         Self::new(code, error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod relay_env_tests {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    use super::{RELAY_CONFIG_DIR_ENV, RELAY_PATH_ENV, RELAY_SESSION_ID_ENV, relay_env};
+
+    /// 一个与 service 无关的普通 env 键，注入后必须原样保留。
+    const OTHER_KEY: &str = "OTHER_ENV";
+
+    /// 权威键覆盖同名旧值，其它键保留，relay 路径按传入值写入。
+    #[test]
+    fn relay_env_overwrites_authoritative_keys_and_keeps_others() {
+        let mut env = Some(BTreeMap::from([
+            (RELAY_CONFIG_DIR_ENV.to_string(), "user-value".to_string()),
+            (OTHER_KEY.to_string(), "keep".to_string()),
+        ]));
+        let relay = PathBuf::from("/opt/termx/termx-relay");
+        relay_env(&mut env, Path::new("/cfg/termx"), "01TEST", Some(relay.clone()))
+            .expect("合法 UTF-8 目录应注入成功");
+
+        let env = env.expect("注入后 env 表应存在");
+        assert_eq!(
+            env.get(RELAY_CONFIG_DIR_ENV).map(String::as_str),
+            Some("/cfg/termx"),
+            "配置目录应被 service 覆盖"
+        );
+        assert_eq!(
+            env.get(RELAY_SESSION_ID_ENV).map(String::as_str),
+            Some("01TEST"),
+            "会话 id 应为本次新建 id"
+        );
+        assert_eq!(
+            env.get(RELAY_PATH_ENV).map(String::as_str),
+            relay.to_str(),
+            "relay 路径应写入传入的绝对路径"
+        );
+        assert_eq!(
+            env.get(OTHER_KEY).map(String::as_str),
+            Some("keep"),
+            "非权威键必须保留"
+        );
+    }
+
+    /// 无 relay 二进制时不写 `TERMX_RELAY_PATH`，且从 `None` 建表。
+    #[test]
+    fn relay_env_omits_relay_path_when_binary_absent() {
+        let mut env = None;
+        relay_env(&mut env, Path::new("/cfg/termx"), "01TEST", None)
+            .expect("合法 UTF-8 目录应注入成功");
+
+        let env = env.expect("注入后 env 表应存在");
+        assert!(
+            !env.contains_key(RELAY_PATH_ENV),
+            "缺少 relay 二进制时不得写 {RELAY_PATH_ENV}: {env:?}"
+        );
+        assert_eq!(
+            env.get(RELAY_SESSION_ID_ENV).map(String::as_str),
+            Some("01TEST")
+        );
+    }
+
+    /// 配置目录非 UTF-8 时报错而非静默丢弃。
+    #[test]
+    fn relay_env_rejects_non_utf8_config_dir() {
+        let mut env = None;
+        let error = relay_env(&mut env, &non_utf8_path(), "01TEST", None)
+            .expect_err("非 UTF-8 配置目录必须报错");
+        assert!(
+            error.contains(RELAY_CONFIG_DIR_ENV) && error.contains("UTF-8"),
+            "错误说明应点名变量与原因: {error}"
+        );
+    }
+
+    /// 非法 UTF-8 路径：Windows 用未配对代理项，Unix 用非法字节。
+    fn non_utf8_path() -> PathBuf {
+        #[cfg(windows)]
+        let raw: OsString = {
+            use std::os::windows::ffi::OsStringExt as _;
+            OsString::from_wide(&[0xD800])
+        };
+        #[cfg(unix)]
+        let raw: OsString = {
+            use std::os::unix::ffi::OsStringExt as _;
+            OsString::from_vec(vec![0xFF])
+        };
+        PathBuf::from(raw)
     }
 }
