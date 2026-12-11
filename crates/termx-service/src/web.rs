@@ -16,12 +16,13 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use termx_protocol::contract::{
-    ErrorCode, ReadParams, ReadResult, Session, SimpleResult, TreeResult,
+    ErrorCode, ReadParams, ReadResult, ResourcesResult, Session, SimpleResult, TranscriptResult,
+    TreeResult,
 };
 
 use crate::server_current::{
-    RpcError, SharedState, web_claim, web_read, web_resize, web_send, web_status, web_terminate,
-    web_tree,
+    RpcError, SharedState, web_claim, web_read, web_resize, web_resources, web_send, web_status,
+    web_terminate, web_transcript, web_tree,
 };
 
 /// 页面使用的固定输入 lease owner。
@@ -45,6 +46,8 @@ pub(crate) fn router(shared: SharedState) -> Router {
         .route("/api/tree", get(api_tree))
         .route("/api/status", get(api_status))
         .route("/api/read", get(api_read))
+        .route("/api/resources", get(api_resources))
+        .route("/api/transcript", get(api_transcript))
         .route("/api/claim", post(api_claim))
         .route("/api/send", post(api_send))
         .route("/api/resize", post(api_resize))
@@ -80,6 +83,24 @@ struct ReadQuery {
     cursor: Option<u64>,
     /// `1` = 按游标增量读取原始 base64，`0` = 按行读取。
     diff: Option<u8>,
+}
+
+/// `GET /api/resources` 参数。
+#[derive(Debug, Deserialize)]
+struct ResourcesQuery {
+    /// `session_id` 或 `path`。
+    session: String,
+    /// `1` = 返回子树聚合。
+    subtree: Option<u8>,
+}
+
+/// `GET /api/transcript` 参数。
+#[derive(Debug, Deserialize)]
+struct TranscriptQuery {
+    /// `session_id` 或 `path`。
+    session: String,
+    /// 最多返回的命令记录数；缺省由记录层决定。
+    limit: Option<u32>,
 }
 
 /// `POST /api/claim` 请求体。
@@ -280,6 +301,28 @@ async fn api_read(
         }
     };
     web_read(&state.shared, &query.session, cursor, &params)
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `GET /api/resources?session=<id|path>&subtree=1`。
+async fn api_resources(
+    State(state): State<WebState>,
+    query: Result<Query<ResourcesQuery>, QueryRejection>,
+) -> Result<Json<ResourcesResult>, ApiError> {
+    let query = query_value(query)?;
+    web_resources(&state.shared, &query.session, query.subtree == Some(1))
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+/// `GET /api/transcript?session=<id|path>&limit=N`；native 明确返回 400。
+async fn api_transcript(
+    State(state): State<WebState>,
+    query: Result<Query<TranscriptQuery>, QueryRejection>,
+) -> Result<Json<TranscriptResult>, ApiError> {
+    let query = query_value(query)?;
+    web_transcript(&state.shared, &query.session, query.limit)
         .map(Json)
         .map_err(ApiError::from)
 }

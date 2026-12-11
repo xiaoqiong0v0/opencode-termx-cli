@@ -4,6 +4,7 @@
 
   const READ_INTERVAL_MS = 150;
   const TREE_INTERVAL_MS = 2000;
+  const INFO_INTERVAL_MS = 2000;
   const FONT_SIZE = 13;
   const FONT_FAMILY =
     '"Cascadia Mono", Consolas, "Courier New", monospace';
@@ -23,6 +24,14 @@
     message: document.getElementById("message"),
     refresh: document.getElementById("refresh"),
     terminate: document.getElementById("terminate"),
+    tabTerminal: document.getElementById("tab-terminal"),
+    tabInfo: document.getElementById("tab-info"),
+    terminalView: document.getElementById("terminal-view"),
+    infoView: document.getElementById("info-view"),
+    infoStatus: document.getElementById("info-status"),
+    infoResources: document.getElementById("info-resources"),
+    infoTranscript: document.getElementById("info-transcript"),
+    infoTranscriptHint: document.getElementById("info-transcript-hint"),
   };
 
   const term = new Terminal({
@@ -46,6 +55,8 @@
   let sendQueue = Promise.resolve();
   let treeBusy = false;
   let fitScheduled = false;
+  let activeTab = "terminal";
+  let infoBusy = false;
 
   /** 用 canvas 量一个等宽字符，供无 fit addon 时估算行列。 */
   function measureCell() {
@@ -126,6 +137,156 @@
     els.statusBar.textContent =
       `${entry.path} · state=${entry.state} · tty=${entry.tty} · ` +
       `runtime=${runtime} · depth=${entry.depth} · cursor=${cursor}`;
+  }
+
+  /** 字节数同时给出原始值与 MiB，避免大数字难读。 */
+  function formatBytes(bytes) {
+    const value = Number(bytes) || 0;
+    return `${value} (${(value / (1024 * 1024)).toFixed(1)} MiB)`;
+  }
+
+  /** 生成一对 `<dt>/<dd>` 节点。 */
+  function infoRow(term, value) {
+    const dt = document.createElement("dt");
+    dt.textContent = term;
+    const dd = document.createElement("dd");
+    dd.textContent = value === undefined || value === null || value === "" ? "-" : String(value);
+    return [dt, dd];
+  }
+
+  /** 渲染 Info 区的 status 字段（取自最新 tree 条目）。 */
+  function renderInfoStatus() {
+    const entry = selectedEntry();
+    els.infoStatus.replaceChildren();
+    if (!entry) {
+      els.infoStatus.append(...infoRow("会话 / Session", "未选择 / No session"));
+      return;
+    }
+    const runtime = (entry.runtime && entry.runtime.id) || "native";
+    const rows = [
+      ["路径 / Path", entry.path],
+      ["ID", entry.session_id],
+      ["状态 / State", entry.state],
+      ["阶段 / Phase", entry.phase || "-"],
+      ["TTY", entry.tty],
+      ["运行时 / Runtime", runtime],
+      ["深度 / Depth", entry.depth],
+      ["父级 / Parent", entry.parent || "-"],
+    ];
+    els.infoStatus.append(...rows.flatMap(([label, value]) => infoRow(label, value)));
+  }
+
+  /** 渲染 `/api/resources` 返回的资源计数。 */
+  function renderInfoResources(result) {
+    const resources = (result && result.resources) || {};
+    const rows = [
+      ["进程 / Processes", resources.processes],
+      ["内存 / RSS", formatBytes(resources.rss_bytes)],
+      ["文件描述符 / FDs", resources.fds],
+      ["子会话 / Children", resources.children],
+      ["PTY", resources.pty ? "true" : "false"],
+    ];
+    els.infoResources.replaceChildren(...rows.flatMap(([label, value]) => infoRow(label, value)));
+  }
+
+  /** 渲染 transcript 命令列表；空列表显示提示。 */
+  function renderTranscript(commands) {
+    els.infoTranscript.replaceChildren();
+    if (!commands.length) {
+      els.infoTranscriptHint.textContent = "暂无命令记录 / No command records";
+      els.infoTranscriptHint.classList.remove("hidden");
+      return;
+    }
+    els.infoTranscriptHint.textContent = "";
+    els.infoTranscriptHint.classList.add("hidden");
+    for (const command of commands) {
+      const item = document.createElement("li");
+      const name = document.createElement("div");
+      name.className = "transcript-command";
+      name.textContent = command.command || command.command_id;
+      const meta = document.createElement("div");
+      meta.className = "transcript-meta";
+      const exit = command.exit_code === null || command.exit_code === undefined
+        ? ""
+        : ` · exit=${command.exit_code}`;
+      meta.textContent = `${command.status}${exit} · ${command.started_at || ""}`;
+      item.append(name, meta);
+      els.infoTranscript.append(item);
+    }
+  }
+
+  /** Info 区清空（无选中会话时）。 */
+  function clearInfo() {
+    renderInfoStatus();
+    els.infoResources.replaceChildren();
+    els.infoTranscript.replaceChildren();
+    els.infoTranscriptHint.textContent = "";
+    els.infoTranscriptHint.classList.add("hidden");
+  }
+
+  /** 拉取 resources 与 transcript；错误只显示在 Info 区，不影响终端。 */
+  async function loadInfo() {
+    if (infoBusy || activeTab !== "info" || !selected) {
+      return;
+    }
+    infoBusy = true;
+    const session = selected;
+    const gen = generation;
+    renderInfoStatus();
+    const query = encodeURIComponent(session);
+    try {
+      const [resources, transcript] = await Promise.allSettled([
+        request(`/api/resources?session=${query}&subtree=1`),
+        request(`/api/transcript?session=${query}&limit=50`),
+      ]);
+      if (gen !== generation || session !== selected || activeTab !== "info") {
+        return;
+      }
+      if (resources.status === "fulfilled") {
+        renderInfoResources(resources.value);
+      } else {
+        els.infoResources.replaceChildren(
+          ...infoRow("资源 / Resources", "不可用 / Unavailable"),
+        );
+      }
+      if (transcript.status === "fulfilled") {
+        const commands = Array.isArray(transcript.value.commands)
+          ? transcript.value.commands
+          : [];
+        renderTranscript(commands);
+      } else {
+        const reason = transcript.reason;
+        const message = String((reason && reason.message) || reason);
+        els.infoTranscript.replaceChildren();
+        els.infoTranscriptHint.textContent = message.includes("unsupported_in_native")
+          ? "native 会话无命令记录 / Native session has no transcript"
+          : `命令记录不可用 / Transcript unavailable: ${message}`;
+        els.infoTranscriptHint.classList.remove("hidden");
+      }
+    } finally {
+      infoBusy = false;
+    }
+  }
+
+  /** 切换 Tab；不重置 xterm/cursor。 */
+  function setActiveTab(tab) {
+    if (tab !== "terminal" && tab !== "info") {
+      return;
+    }
+    activeTab = tab;
+    const info = tab === "info";
+    els.tabTerminal.classList.toggle("active", !info);
+    els.tabInfo.classList.toggle("active", info);
+    els.tabTerminal.setAttribute("aria-selected", String(!info));
+    els.tabInfo.setAttribute("aria-selected", String(info));
+    els.terminalView.classList.toggle("hidden", info);
+    els.infoView.classList.toggle("hidden", !info);
+    if (info) {
+      loadInfo();
+    } else {
+      scheduleFit();
+      term.focus();
+    }
   }
 
   function updateControls() {
@@ -250,6 +411,11 @@
       }
       renderSessions();
       renderStatus();
+      if (!selected) {
+        clearInfo();
+      } else if (activeTab === "info") {
+        renderInfoStatus();
+      }
       if (!selected && sessions.length > 0) {
         selectSession(sessions[0].session_id);
       }
@@ -333,6 +499,9 @@
     term.reset();
     renderSessions();
     renderStatus();
+    if (activeTab === "info") {
+      loadInfo();
+    }
     fitTerminal();
     applyResize(id, term.cols, term.rows);
     claimSession(id);
@@ -374,6 +543,8 @@
   }
 
   els.terminate.addEventListener("click", terminateSelected);
+  els.tabTerminal.addEventListener("click", () => setActiveTab("terminal"));
+  els.tabInfo.addEventListener("click", () => setActiveTab("info"));
   els.refresh.addEventListener("click", () => {
     clearMessage();
     loadTree();
@@ -385,4 +556,9 @@
 
   loadTree();
   window.setInterval(loadTree, TREE_INTERVAL_MS);
+  window.setInterval(() => {
+    if (activeTab === "info" && selected) {
+      loadInfo();
+    }
+  }, INFO_INTERVAL_MS);
 })();

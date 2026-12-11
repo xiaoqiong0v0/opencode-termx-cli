@@ -26,7 +26,44 @@
       </aside>
 
       <section class="terminal-pane">
-        <div id="terminal" class="terminal" aria-label="terminal"></div>
+        <div class="pane-tabs" role="tablist">
+          <button
+            id="tab-terminal"
+            class="pane-tab active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+          >
+            终端 / Terminal
+          </button>
+          <button
+            id="tab-info"
+            class="pane-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+          >
+            信息 / Info
+          </button>
+        </div>
+        <div id="terminal-view" class="pane-view terminal-view">
+          <div id="terminal" class="terminal" aria-label="terminal"></div>
+        </div>
+        <div id="info-view" class="pane-view info-view hidden" role="tabpanel">
+          <section class="info-section">
+            <h3>状态 / Status</h3>
+            <dl id="info-status" class="info-grid"></dl>
+          </section>
+          <section class="info-section">
+            <h3>资源 / Resources</h3>
+            <dl id="info-resources" class="info-grid"></dl>
+          </section>
+          <section class="info-section">
+            <h3>命令记录 / Transcript</h3>
+            <p id="info-transcript-hint" class="muted hidden"></p>
+            <ol id="info-transcript" class="transcript-list"></ol>
+          </section>
+        </div>
         <div class="statusbar">
           <span id="status-bar" class="status-bar">未选择会话 / No session selected</span>
           <span id="hint" class="hint">直接键入并回车 / Type directly; Enter sends</span>

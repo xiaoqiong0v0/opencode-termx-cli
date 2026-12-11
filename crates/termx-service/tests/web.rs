@@ -306,6 +306,48 @@ async fn web_panel_serves_tree_read_send_and_terminate() {
     let status_json: Value = serde_json::from_str(&status.body).expect("status JSON 非法");
     assert_eq!(status_json["session_id"], session_id);
 
+    let resources = http_request(
+        addr,
+        "GET",
+        &format!("/api/resources?session={session_id}&subtree=1"),
+        None,
+    )
+    .await;
+    assert_eq!(resources.status, 200, "resources 应成功: {}", resources.body);
+    let resources_json: Value = serde_json::from_str(&resources.body).expect("resources JSON 非法");
+    assert!(
+        resources_json["resources"].is_object(),
+        "resources 应包含资源计数: {resources_json}"
+    );
+    assert!(
+        resources_json["resources"]["pty"].is_boolean(),
+        "resources.pty 应为布尔: {resources_json}"
+    );
+    assert!(
+        resources_json["limits"].is_object(),
+        "resources 应包含 limits: {resources_json}"
+    );
+
+    // native 会话不支持 transcript：明确 400，不返回空成功。
+    let transcript = http_request(
+        addr,
+        "GET",
+        &format!("/api/transcript?session={session_id}&limit=20"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        transcript.status, 400,
+        "native transcript 应为 400: {}",
+        transcript.body
+    );
+    let transcript_json: Value =
+        serde_json::from_str(&transcript.body).expect("transcript JSON 非法");
+    assert_eq!(
+        transcript_json["error"]["code"], "unsupported_in_native",
+        "native transcript 错误码应为 unsupported_in_native: {transcript_json}"
+    );
+
     let read = http_request(
         addr,
         "GET",

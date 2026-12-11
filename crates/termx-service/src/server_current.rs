@@ -46,7 +46,7 @@ use termx_protocol::{
         ReadResult, ReleaseParams, Request, ResizeParams, Resources, ResourcesParams,
         ResourcesResult, Response, RunParams, RunResult, RuntimeInfo, RuntimeListResult,
         RuntimeSource, SendParams, Session, SessionRef, SessionRuntime, SignalParams, SimpleResult,
-        StatusParams, TerminateParams, TranscriptParams, TreeParams, TreeResult,
+        StatusParams, TerminateParams, TranscriptParams, TranscriptResult, TreeParams, TreeResult,
     },
     from_json, to_json,
 };
@@ -487,6 +487,32 @@ pub(crate) fn web_status(shared: &SharedState, target: &str) -> Result<Session, 
     let state = lock_shared(shared);
     let id = resolve_target(&state.tree, target)?;
     Ok(state.tree.status(&id)?)
+}
+
+/// Web `GET /api/resources`：采样运行中会话后返回自身或子树聚合。
+pub(crate) fn web_resources(
+    shared: &SharedState,
+    target: &str,
+    subtree: bool,
+) -> Result<ResourcesResult, RpcError> {
+    sample_running(shared);
+    let state = lock_shared(shared);
+    let id = resolve_target(&state.tree, target)?;
+    Ok(state.tree.resources(&id, subtree)?)
+}
+
+/// Web `GET /api/transcript`：仅 injected；native 明确返回 `unsupported_in_native`。
+pub(crate) fn web_transcript(
+    shared: &SharedState,
+    target: &str,
+    limit: Option<u32>,
+) -> Result<TranscriptResult, RpcError> {
+    let state = lock_shared(shared);
+    let id = resolve_target(&state.tree, target)?;
+    if state.tree.managed_revision(&id).is_none() {
+        return Err(unsupported_in_native("session.transcript"));
+    }
+    Ok(state.tree.managed_read(&id, limit, None)?)
 }
 
 /// Web `GET /api/read`；`cursor` 与 `lines`/`diff`/`text` 由调用方构造。
