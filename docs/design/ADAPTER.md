@@ -55,7 +55,7 @@ adapter 是**薄层**：只把模型工具调用映射为 `termx-service` 的 RP
 - `exited{exit_code}` / `interrupted{signal,source}` / `error{code}`：终态唯一。
 - `depth_warning` / `resource_warning` / `session.blocked`：层级与资源警告/阻断，模型工具输出与 UI 同源可见（见 `PROTOCOL.md` §9–§10）。
 - 断线重连带 `since_seq`；服务端可返回 `resync`（快照整体替换后继续）。
-- **当前 M2 实现的是最小面板**：session 树 + status + 文本 read + 输入/终止；xterm 全屏、信息 Tab、远程登录为后续。
+- **当前实现 xterm 全屏面板**：session 树 + xterm diff 轮询 + 输入/resize/终止；信息 Tab、远程登录为后续。
 - Web 默认「信息」Tab 展示 service 记录的命令（轮询 `session.transcript`）：每条命令与输出为一组，命令行左侧显示开始时间，输出末行左侧显示 `+耗时` 与退出状态；有 `exit_code` 显示 `✓ 0`/`✗ N`，无退出码的静默降级显示 `~`；无输出时补一行空白行承载状态。不显示提示符/回显。「原始控制台」Tab 保留 xterm/ANSI；两视图共用同一终端与输入 lease。
 - Web 所有状态/错误消息使用底部状态栏，跨「信息/原始控制台」常驻，四色区分，点击关闭；同一消息关闭后重复上报不再自动弹回，重连成功清除。**不使用 toast**；不再写入标题栏右侧状态位。
 - Web header 用 **`session.tree` 树视图**选择会话（按 `depth`/`path` 分层展示，无两级绑定选择）；信息页顶部展示 `state`/`pid`/`tty`/启动命令/`cwd`（来自 `session.status` 快照）。

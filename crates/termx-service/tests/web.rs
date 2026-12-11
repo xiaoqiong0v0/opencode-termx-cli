@@ -4,6 +4,7 @@
 
 use std::{fs, net::SocketAddr, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use termx_protocol::{PROTOCOL_VERSION, contract::Response, from_json, to_json};
@@ -272,6 +273,12 @@ async fn web_panel_serves_tree_read_send_and_terminate() {
     let index = http_request(addr, "GET", "/", None).await;
     assert_eq!(index.status, 200, "GET / 应成功: {}", index.body);
     assert!(index.body.contains("<title>"), "首页应包含标题");
+    assert!(index.body.contains("/xterm.js"), "首页应引用 /xterm.js");
+    assert!(index.body.contains("/xterm.css"), "首页应引用 /xterm.css");
+
+    let xterm = http_request(addr, "GET", "/xterm.js", None).await;
+    assert_eq!(xterm.status, 200, "GET /xterm.js 应成功: {}", xterm.body);
+    assert!(xterm.body.contains("Terminal"), "xterm.js 应导出 Terminal");
 
     let tree = http_request(addr, "GET", "/api/tree", None).await;
     assert_eq!(tree.status, 200, "GET /api/tree 应成功: {}", tree.body);
@@ -309,6 +316,28 @@ async fn web_panel_serves_tree_read_send_and_terminate() {
     assert_eq!(read.status, 200, "read 应成功: {}", read.body);
     wait_read_contains(addr, &session_id, "hi").await;
 
+    let diff = http_request(
+        addr,
+        "GET",
+        &format!("/api/read?session={session_id}&diff=1&cursor=0"),
+        None,
+    )
+    .await;
+    assert_eq!(diff.status, 200, "diff read 应成功: {}", diff.body);
+    let diff_json: Value = serde_json::from_str(&diff.body).expect("diff JSON 非法");
+    assert_eq!(diff_json["encoding"], "base64");
+    assert!(
+        diff_json["cursor"].as_u64().unwrap_or(0) > 0,
+        "diff read 应返回非零 cursor: {diff_json}"
+    );
+    let bytes = STANDARD
+        .decode(diff_json["data"].as_str().unwrap_or(""))
+        .expect("diff data 应为合法 base64");
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("hi"),
+        "diff data 应包含 hi: {diff_json}"
+    );
+
     let claim = http_request(
         addr,
         "POST",
@@ -327,6 +356,19 @@ async fn web_panel_serves_tree_read_send_and_terminate() {
     .await;
     assert_eq!(send.status, 200, "send 应成功: {}", send.body);
     wait_read_contains(addr, &session_id, "got:world").await;
+
+    let resize = http_request(
+        addr,
+        "POST",
+        "/api/resize",
+        Some(&json!({ "session": session_id, "cols": 100, "rows": 40 }).to_string()),
+    )
+    .await;
+    assert_eq!(resize.status, 200, "resize 应成功: {}", resize.body);
+    assert_eq!(
+        serde_json::from_str::<Value>(&resize.body).expect("resize JSON 非法")["ok"],
+        true
+    );
 
     let terminate = http_request(
         addr,

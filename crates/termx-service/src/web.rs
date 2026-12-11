@@ -20,7 +20,8 @@ use termx_protocol::contract::{
 };
 
 use crate::server_current::{
-    RpcError, SharedState, web_claim, web_read, web_send, web_status, web_terminate, web_tree,
+    RpcError, SharedState, web_claim, web_read, web_resize, web_send, web_status, web_terminate,
+    web_tree,
 };
 
 /// 页面使用的固定输入 lease owner。
@@ -29,6 +30,8 @@ const WEB_OWNER: &str = "web";
 const INDEX_HTML: &str = include_str!("../web_assets/index.html");
 const APP_JS: &str = include_str!("../web_assets/app.js");
 const STYLE_CSS: &str = include_str!("../web_assets/style.css");
+const XTERM_JS: &str = include_str!("../web_assets/xterm.js");
+const XTERM_CSS: &str = include_str!("../web_assets/xterm.css");
 
 /// Web 面板路由与共享状态。
 pub(crate) fn router(shared: SharedState) -> Router {
@@ -36,12 +39,15 @@ pub(crate) fn router(shared: SharedState) -> Router {
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/style.css", get(style_css))
+        .route("/xterm.js", get(xterm_js))
+        .route("/xterm.css", get(xterm_css))
         .route("/favicon.ico", get(favicon))
         .route("/api/tree", get(api_tree))
         .route("/api/status", get(api_status))
         .route("/api/read", get(api_read))
         .route("/api/claim", post(api_claim))
         .route("/api/send", post(api_send))
+        .route("/api/resize", post(api_resize))
         .route("/api/terminate", post(api_terminate))
         .fallback(api_not_found)
         .with_state(WebState { shared })
@@ -66,10 +72,14 @@ struct SessionQuery {
 struct ReadQuery {
     /// `session_id` 或 `path`。
     session: String,
-    /// 最后 N 行；缺省 100。
+    /// 最后 N 行；缺省 100（`diff=0` 时生效）。
     lines: Option<u32>,
     /// `1` = 返回文本（默认），`0` = 原始 base64。
     text: Option<u8>,
+    /// 输出字节游标；`diff=1` 时使用。
+    cursor: Option<u64>,
+    /// `1` = 按游标增量读取原始 base64，`0` = 按行读取。
+    diff: Option<u8>,
 }
 
 /// `POST /api/claim` 请求体。
@@ -89,6 +99,17 @@ struct SendBody {
     /// 追加换行；缺省 `false`。
     #[serde(default)]
     enter: bool,
+}
+
+/// `POST /api/resize` 请求体。
+#[derive(Debug, Deserialize)]
+struct ResizeBody {
+    /// `session_id` 或 `path`。
+    session: String,
+    /// 列数。
+    cols: u16,
+    /// 行数。
+    rows: u16,
 }
 
 /// `POST /api/terminate` 请求体。
@@ -197,6 +218,22 @@ async fn style_css() -> impl IntoResponse {
     )
 }
 
+/// `GET /xterm.js`。
+async fn xterm_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        XTERM_JS,
+    )
+}
+
+/// `GET /xterm.css`。
+async fn xterm_css() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], XTERM_CSS)
+}
+
 /// `GET /favicon.ico`：避免浏览器 404。
 async fn favicon() -> StatusCode {
     StatusCode::NO_CONTENT
@@ -218,18 +255,31 @@ async fn api_status(
         .map_err(ApiError::from)
 }
 
-/// `GET /api/read?session=<id|path>&lines=100&text=1`。
+/// `GET /api/read?session=<id|path>&diff=1&cursor=0`（或 `lines=100&text=1`）。
+///
+/// `diff=1` 时只按游标增量返回原始 base64，供 xterm 直接写字节；
+/// 否则保持按行读取的文本/原始模式。
 async fn api_read(
     State(state): State<WebState>,
     query: Result<Query<ReadQuery>, QueryRejection>,
 ) -> Result<Json<ReadResult>, ApiError> {
     let query = query_value(query)?;
-    let params = ReadParams {
-        lines: Some(query.lines.unwrap_or(100)),
-        text: Some(query.text.is_none_or(|text| text != 0)),
-        ..ReadParams::default()
+    let cursor = query.cursor.unwrap_or(0);
+    let diff = query.diff == Some(1);
+    let params = if diff {
+        ReadParams {
+            diff: Some(true),
+            text: Some(false),
+            ..ReadParams::default()
+        }
+    } else {
+        ReadParams {
+            lines: Some(query.lines.unwrap_or(100)),
+            text: Some(query.text.is_none_or(|text| text != 0)),
+            ..ReadParams::default()
+        }
     };
-    web_read(&state.shared, &query.session, &params)
+    web_read(&state.shared, &query.session, cursor, &params)
         .map(Json)
         .map_err(ApiError::from)
 }
@@ -260,6 +310,17 @@ async fn api_send(
     )
     .map(Json)
     .map_err(ApiError::from)
+}
+
+/// `POST /api/resize`：不要求 lease，与 `session.resize` 一致。
+async fn api_resize(
+    State(state): State<WebState>,
+    body: Result<Json<ResizeBody>, JsonRejection>,
+) -> Result<Json<SimpleResult>, ApiError> {
+    let body = json_body(body)?;
+    web_resize(&state.shared, &body.session, body.cols, body.rows)
+        .map(Json)
+        .map_err(ApiError::from)
 }
 
 /// `POST /api/terminate`。

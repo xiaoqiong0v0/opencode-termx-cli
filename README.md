@@ -2,7 +2,7 @@
 
 用 Rust 重写终端会话/进程监督层的独立项目，目标是为本地终端与 SSH 终端提供**真实进程状态**、**精确退出/中断**和**交互事件**，而不是依赖输出文本中的完成标记。
 
-> 当前状态：**M1 native manager 已实现**（`contract` / `session_tree` / `native_backend` / `CurrentService` / `session.run` / 当前契约 `termx` CLI / 资源采样）。SSH + helper + patched `termx-pwsh` 已接入（容器可 SSH 进入）；relay 嵌套、注入、Web xterm/远程登录属于后续里程碑；opencode 插件已适配当前 TCP/`session.*` 契约，旧 `terminal.*`/WebSocket 路径已删除。当前缺口与能力矩阵见 `docs/process/STATUS.md`。
+> 当前状态：**M1 native manager 已实现**（`contract` / `session_tree` / `native_backend` / `CurrentService` / `session.run` / 当前契约 `termx` CLI / 资源采样）。SSH + helper + patched `termx-pwsh` 已接入（容器可 SSH 进入）；relay 嵌套、注入、Web 远程登录属于后续里程碑；opencode 插件已适配当前 TCP/`session.*` 契约，旧 `terminal.*`/WebSocket 路径已删除。当前缺口与能力矩阵见 `docs/process/STATUS.md`。
 
 > 架构：**中心化 termx service**。终端归服务所有；opencode 模型/Web/CLI 都是客户端，经**本机 TCP 环回 + 按行 JSON + token** 访问。opencode 会话重启只 detach，不杀终端。
 
@@ -40,7 +40,7 @@
 - **自动启动**：service 不可连时插件按配置拉起 `termx-service`，显式传 configDir/port/token/日志目录与开关；日志落 `~/.opencode/plugins-cache/@xiaoqiong0v0/opencode-termx/termx-service/`。
 - **类型检查/构建**：`cd opencode-plugin/termx && npm run typecheck`、`npm run build`（产出 `dist/`，`npm pack --dry-run` 校验发布内容）。
 - **日志**：使用 `@xiaoqiong0v0/opencode-plugin-logger`；开关见 `~/.config/opencode/plugin-logger.jsonc` 的 `enabled`（默认关）。
-- **Web**：`web.port>0` 时本机 `http://127.0.0.1:<web.port>` 提供最小面板（session 树/状态/文本输出/发送/终止，2s 轮询）；远程与 xterm 全屏后置；`web.port=0` 不启动。
+- **Web**：`web.port>0` 时本机 `http://127.0.0.1:<web.port>` 提供 xterm 全屏面板（session 树、diff 轮询、输入/resize/终止）；远程登录后置；`web.port=0` 不启动。
 - `.opencode/` 由 opencode 管理并已 gitignore（插件产物与 `node_modules` 不入库）；源码改动后需重新生成。
 - 加载：opencode 自动发现 `.opencode/plugins/`；本项目**不需要根 `opencode.json`**（`plugin` 数组仅用于 npm/远程 spec，勿登记本地文件）。
 - 前置：先显式启动 `termx-service --config-dir <DIR> [--log-dir <DIR> --log-enabled true]`（配置目录不再推导平台默认；`TERMX_CONFIG_DIR` 仅作为显式来源）。

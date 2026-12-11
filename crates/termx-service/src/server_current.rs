@@ -489,15 +489,16 @@ pub(crate) fn web_status(shared: &SharedState, target: &str) -> Result<Session, 
     Ok(state.tree.status(&id)?)
 }
 
-/// Web `GET /api/read`；`lines`/`text` 由调用方构造。
+/// Web `GET /api/read`；`cursor` 与 `lines`/`diff`/`text` 由调用方构造。
 pub(crate) fn web_read(
     shared: &SharedState,
     target: &str,
+    cursor: u64,
     params: &ReadParams,
 ) -> Result<ReadResult, RpcError> {
     let state = lock_shared(shared);
     let id = resolve_target(&state.tree, target)?;
-    Ok(state.tree.read(&id, 0, params)?)
+    Ok(state.tree.read(&id, cursor, params)?)
 }
 
 /// Web `POST /api/claim`：固定 owner，不 force 抢占。
@@ -546,6 +547,38 @@ pub(crate) fn web_send(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     handle.write(&bytes).map_err(RpcError::proc)?;
+    Ok(SimpleResult { ok: true })
+}
+
+/// Web `POST /api/resize`：先校验并更新会话状态，再在锁外转发后端。
+///
+/// 与 `session.resize` 一致，不额外要求 lease；缩放只影响后续输出。
+pub(crate) fn web_resize(
+    shared: &SharedState,
+    target: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<SimpleResult, RpcError> {
+    let id = {
+        let mut state = lock_shared(shared);
+        let id = resolve_target(&state.tree, target)?;
+        state.tree.resize(&id, cols, rows)?;
+        id
+    };
+    let handle = {
+        let state = lock_shared(shared);
+        state.handles.get(&id).cloned()
+    };
+    let Some(handle) = handle else {
+        return Err(RpcError::new(
+            ErrorCode::Internal,
+            "会话缺少进程句柄 / session has no process handle",
+        ));
+    };
+    let mut handle = handle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    handle.resize(cols, rows).map_err(RpcError::proc)?;
     Ok(SimpleResult { ok: true })
 }
 

@@ -1,29 +1,87 @@
-/* termx 本机最小面板：2s 轮询 tree/status/read，无 WebSocket。 */
+/* termx 本机 Web 全屏终端：xterm.js + HTTP 轮询，无 WebSocket/SSE。 */
 (() => {
   "use strict";
 
-  const listEl = document.getElementById("session-list");
-  const treeEmpty = document.getElementById("tree-empty");
-  const detailTitle = document.getElementById("detail-title");
-  const statusEl = document.getElementById("status");
-  const outputEl = document.getElementById("output");
-  const inputEl = document.getElementById("send-input");
-  const sendButton = document.getElementById("send-button");
-  const terminateButton = document.getElementById("terminate");
-  const messageEl = document.getElementById("message");
-  const refreshButton = document.getElementById("refresh");
+  const READ_INTERVAL_MS = 150;
+  const TREE_INTERVAL_MS = 2000;
+  const FONT_SIZE = 13;
+  const FONT_FAMILY =
+    '"Cascadia Mono", Consolas, "Courier New", monospace';
+  const MIN_COLS = 2;
+  const MAX_COLS = 500;
+  const MIN_ROWS = 2;
+  const MAX_ROWS = 500;
+  const TERMINATE_LABEL = "终止 / Terminate";
+  const TERMINATE_ARMED_LABEL = "再次点击终止 / Click again";
 
+  const els = {
+    list: document.getElementById("session-list"),
+    treeEmpty: document.getElementById("tree-empty"),
+    terminal: document.getElementById("terminal"),
+    statusBar: document.getElementById("status-bar"),
+    hint: document.getElementById("hint"),
+    message: document.getElementById("message"),
+    refresh: document.getElementById("refresh"),
+    terminate: document.getElementById("terminate"),
+  };
+
+  const term = new Terminal({
+    cursorBlink: true,
+    convertEol: false,
+    fontSize: FONT_SIZE,
+    fontFamily: FONT_FAMILY,
+    scrollback: 5000,
+    theme: { background: "#0a0c10", foreground: "#e6e6e6" },
+  });
+  term.open(els.terminal);
+
+  const cell = measureCell();
   let sessions = [];
   let selected = null;
+  let cursor = 0;
+  let generation = 0;
   let terminateArmedFor = null;
-  let busy = false;
+  let terminateTimer = null;
+  let lastResizeKey = "";
+  let sendQueue = Promise.resolve();
+  let treeBusy = false;
+  let fitScheduled = false;
+
+  /** 用 canvas 量一个等宽字符，供无 fit addon 时估算行列。 */
+  function measureCell() {
+    const context = document.createElement("canvas").getContext("2d");
+    if (!context) {
+      return { width: FONT_SIZE * 0.6, height: Math.ceil(FONT_SIZE * 1.3) };
+    }
+    context.font = `${FONT_SIZE}px ${FONT_FAMILY}`;
+    const width = context.measureText("W").width;
+    return {
+      width: width > 0 ? width : FONT_SIZE * 0.6,
+      height: Math.ceil(FONT_SIZE * 1.3),
+    };
+  }
+
+  function clamp(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+  }
+
+  function delay(ms) {
+    return new Promise((resolve) => window.setTimeout(resolve, ms));
+  }
 
   function clearMessage() {
-    messageEl.textContent = "";
+    els.message.textContent = "";
+    els.message.classList.remove("notice");
   }
 
   function showError(error) {
-    messageEl.textContent = String((error && error.message) || error);
+    els.message.classList.remove("notice");
+    els.message.textContent = String((error && error.message) || error);
+  }
+
+  function showNotice(text) {
+    els.message.classList.add("notice");
+    els.message.textContent = text;
   }
 
   async function request(path, init) {
@@ -37,130 +95,249 @@
     return body;
   }
 
+  function postJson(path, payload) {
+    return request(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  function decodeBase64(text) {
+    const binary = window.atob(text);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+    return bytes;
+  }
+
+  function selectedEntry() {
+    return sessions.find((entry) => entry.session_id === selected) || null;
+  }
+
+  function renderStatus() {
+    const entry = selectedEntry();
+    if (!entry) {
+      els.statusBar.textContent = "未选择会话 / No session selected";
+      return;
+    }
+    const runtime = (entry.runtime && entry.runtime.id) || "native";
+    els.statusBar.textContent =
+      `${entry.path} · state=${entry.state} · tty=${entry.tty} · ` +
+      `runtime=${runtime} · depth=${entry.depth} · cursor=${cursor}`;
+  }
+
   function updateControls() {
-    const enabled = Boolean(selected);
-    inputEl.disabled = !enabled;
-    sendButton.disabled = !enabled;
-    terminateButton.disabled = !enabled;
+    els.terminate.disabled = !selected;
+    if (!selected) {
+      els.terminate.textContent = TERMINATE_LABEL;
+      terminateArmedFor = null;
+    }
   }
 
   function renderSessions() {
-    listEl.replaceChildren();
-    treeEmpty.classList.toggle("hidden", sessions.length > 0);
-    for (const session of sessions) {
+    els.list.replaceChildren();
+    els.treeEmpty.classList.toggle("hidden", sessions.length > 0);
+    for (const entry of sessions) {
       const item = document.createElement("li");
       const button = document.createElement("button");
       button.type = "button";
-      button.className = session.session_id === selected ? "selected" : "";
+      button.className = entry.session_id === selected ? "selected" : "";
 
       const path = document.createElement("span");
-      path.textContent = session.path;
+      path.textContent = entry.path;
 
       const meta = document.createElement("span");
       meta.className = "session-meta";
-      const runtime = (session.runtime && session.runtime.id) || "native";
+      const runtime = (entry.runtime && entry.runtime.id) || "native";
       meta.textContent =
-        `state=${session.state} · tty=${session.tty} · ` +
-        `runtime=${runtime} · depth=${session.depth}`;
+        `state=${entry.state} · tty=${entry.tty} · ` +
+        `runtime=${runtime} · depth=${entry.depth}`;
 
       button.append(path, meta);
-      button.addEventListener("click", () => selectSession(session.session_id));
+      button.addEventListener("click", () => selectSession(entry.session_id));
       item.append(button);
-      listEl.append(item);
+      els.list.append(item);
     }
     updateControls();
   }
 
-  function clearDetail() {
-    detailTitle.textContent = "选择会话 / Select a session";
-    statusEl.textContent = "-";
-    outputEl.textContent = "";
+  function estimateSize() {
+    const width = els.terminal.clientWidth;
+    const height = els.terminal.clientHeight;
+    if (width < 20 || height < 20) {
+      return null;
+    }
+    return {
+      cols: clamp(Math.floor(width / cell.width), MIN_COLS, MAX_COLS),
+      rows: clamp(Math.floor(height / cell.height), MIN_ROWS, MAX_ROWS),
+    };
   }
+
+  /** 容器尺寸变化时只调整本地 xterm，后端同步由 `onResize` 负责。 */
+  function fitTerminal() {
+    if (!selected) {
+      return;
+    }
+    const size = estimateSize();
+    if (!size || (size.cols === term.cols && size.rows === term.rows)) {
+      return;
+    }
+    term.resize(size.cols, size.rows);
+  }
+
+  function scheduleFit() {
+    if (fitScheduled) {
+      return;
+    }
+    fitScheduled = true;
+    window.requestAnimationFrame(() => {
+      fitScheduled = false;
+      fitTerminal();
+    });
+  }
+
+  function applyResize(session, cols, rows) {
+    const key = `${session}:${cols}x${rows}`;
+    if (key === lastResizeKey) {
+      return;
+    }
+    lastResizeKey = key;
+    postJson("/api/resize", { session, cols, rows }).catch((error) => {
+      if (lastResizeKey === key) {
+        lastResizeKey = "";
+      }
+      showError(error);
+    });
+  }
+
+  term.onResize(({ cols, rows }) => {
+    if (selected) {
+      applyResize(selected, cols, rows);
+    }
+  });
+
+  term.onData((data) => {
+    if (!selected || !data) {
+      return;
+    }
+    const session = selected;
+    sendQueue = sendQueue
+      .then(() =>
+        postJson("/api/send", { session, text: data, enter: false }),
+      )
+      .catch((error) => {
+        showError(error);
+      });
+  });
 
   async function loadTree() {
-    const tree = await request("/api/tree");
-    sessions = Array.isArray(tree.sessions) ? tree.sessions : [];
-    if (selected && !sessions.some((s) => s.session_id === selected)) {
-      selected = null;
-    }
-    if (!selected && sessions.length > 0) {
-      selected = sessions[0].session_id;
-    }
-    renderSessions();
-  }
-
-  async function refreshDetail() {
-    if (!selected) {
-      clearDetail();
+    if (treeBusy) {
       return;
     }
-    const query = encodeURIComponent(selected);
-    const [status, read] = await Promise.all([
-      request(`/api/status?session=${query}`),
-      request(`/api/read?session=${query}&lines=100&text=1`),
-    ]);
-
-    detailTitle.textContent = `${status.path} · ${status.session_id}`;
-    const runtime = (status.runtime && status.runtime.id) || "native";
-    statusEl.textContent = [
-      `state=${status.state}`,
-      `path=${status.path}`,
-      `tty=${status.tty}`,
-      `runtime=${runtime}`,
-      `depth=${status.depth}`,
-      `created=${status.created_at}`,
-      `last_activity=${status.last_activity_at}`,
-    ].join("\n");
-    outputEl.textContent = read.data || "";
-    outputEl.scrollTop = outputEl.scrollHeight;
-  }
-
-  async function refresh() {
-    if (busy) {
-      return;
-    }
-    busy = true;
+    treeBusy = true;
     try {
-      await loadTree();
-      await refreshDetail();
+      const tree = await request("/api/tree");
+      sessions = Array.isArray(tree.sessions) ? tree.sessions : [];
+      const stillExists =
+        selected && sessions.some((entry) => entry.session_id === selected);
+      if (selected && !stillExists) {
+        selected = null;
+        cursor = 0;
+        generation += 1;
+        term.reset();
+      }
+      renderSessions();
+      renderStatus();
+      if (!selected && sessions.length > 0) {
+        selectSession(sessions[0].session_id);
+      }
     } catch (error) {
       showError(error);
     } finally {
-      busy = false;
+      treeBusy = false;
+    }
+  }
+
+  async function claimSession(session) {
+    try {
+      await postJson("/api/claim", { session });
+    } catch (error) {
+      // claim 失败只提示，不阻断只读轮询 / claim failure is non-blocking.
+      showError(error);
+    }
+  }
+
+  async function readOnce(gen) {
+    const session = selected;
+    if (!session) {
+      return;
+    }
+    let result;
+    try {
+      const query = encodeURIComponent(session);
+      result = await request(
+        `/api/read?session=${query}&diff=1&cursor=${cursor}`,
+      );
+    } catch (error) {
+      if (gen === generation) {
+        showError(error);
+      }
+      return;
+    }
+    if (gen !== generation || session !== selected) {
+      return;
+    }
+    if (result.dropped) {
+      term.reset();
+      showNotice("输出已覆盖，已重置 / Output dropped; terminal reset");
+    }
+    if (result.data) {
+      try {
+        term.write(decodeBase64(result.data));
+      } catch (error) {
+        showError(error);
+      }
+    }
+    if (typeof result.cursor === "number") {
+      cursor = result.cursor;
+    }
+    renderStatus();
+  }
+
+  async function pollLoop(gen) {
+    while (gen === generation && selected) {
+      await readOnce(gen);
+      await delay(READ_INTERVAL_MS);
     }
   }
 
   function selectSession(id) {
-    selected = id;
-    clearMessage();
-    renderSessions();
-    refreshDetail().catch(showError);
-  }
-
-  async function sendInput(event) {
-    event.preventDefault();
-    if (!selected || !inputEl.value) {
+    if (selected === id) {
+      clearMessage();
+      term.focus();
       return;
     }
-    clearMessage();
-    const payload = { session: selected, text: inputEl.value, enter: true };
-    const init = {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    };
-    try {
-      await request("/api/claim", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session: selected }),
-      });
-      await request("/api/send", init);
-      inputEl.value = "";
-      await refreshDetail();
-    } catch (error) {
-      showError(error);
+    selected = id;
+    cursor = 0;
+    generation += 1;
+    lastResizeKey = "";
+    terminateArmedFor = null;
+    if (terminateTimer) {
+      window.clearTimeout(terminateTimer);
+      terminateTimer = null;
     }
+    els.terminate.textContent = TERMINATE_LABEL;
+    clearMessage();
+    term.reset();
+    renderSessions();
+    renderStatus();
+    fitTerminal();
+    applyResize(id, term.cols, term.rows);
+    claimSession(id);
+    term.focus();
+    pollLoop(generation);
   }
 
   async function terminateSelected() {
@@ -169,38 +346,43 @@
     }
     if (terminateArmedFor !== selected) {
       terminateArmedFor = selected;
-      terminateButton.textContent = "再次点击终止 / Click again";
-      messageEl.textContent = "再次点击终止 / Click again to terminate";
-      setTimeout(() => {
-        if (terminateArmedFor === selected) {
-          terminateArmedFor = null;
-          terminateButton.textContent = "终止 / Terminate";
-        }
+      els.terminate.textContent = TERMINATE_ARMED_LABEL;
+      showNotice("再次点击终止 / Click again to terminate");
+      if (terminateTimer) {
+        window.clearTimeout(terminateTimer);
+      }
+      terminateTimer = window.setTimeout(() => {
+        terminateArmedFor = null;
+        els.terminate.textContent = TERMINATE_LABEL;
+        clearMessage();
       }, 3000);
       return;
     }
     terminateArmedFor = null;
-    terminateButton.textContent = "终止 / Terminate";
+    if (terminateTimer) {
+      window.clearTimeout(terminateTimer);
+      terminateTimer = null;
+    }
+    els.terminate.textContent = TERMINATE_LABEL;
     clearMessage();
     try {
-      await request("/api/terminate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session: selected, subtree: false }),
-      });
-      await refresh();
+      await postJson("/api/terminate", { session: selected, subtree: false });
+      await loadTree();
     } catch (error) {
       showError(error);
     }
   }
 
-  document.getElementById("send-form").addEventListener("submit", sendInput);
-  terminateButton.addEventListener("click", terminateSelected);
-  refreshButton.addEventListener("click", () => {
+  els.terminate.addEventListener("click", terminateSelected);
+  els.refresh.addEventListener("click", () => {
     clearMessage();
-    refresh();
+    loadTree();
   });
+  els.terminal.addEventListener("click", () => term.focus());
 
-  refresh();
-  window.setInterval(refresh, 2000);
+  const observer = new ResizeObserver(scheduleFit);
+  observer.observe(els.terminal);
+
+  loadTree();
+  window.setInterval(loadTree, TREE_INTERVAL_MS);
 })();
