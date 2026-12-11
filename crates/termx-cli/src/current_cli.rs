@@ -101,9 +101,9 @@ enum Command {
     Exec(ExecArgs),
     /// 读取命令记录（仅 injected；native 返回 unsupported_in_native）。
     Transcript(TranscriptArgs),
-    /// SSH 会话（当前未实现）。
-    Ssh(TrailingArgs),
-    /// 容器会话（当前未实现）。
+    /// 建立 SSH 远端受管会话。
+    Ssh(SshArgs),
+    /// 容器会话（未实现；请用 `ssh` 连到容器）。
     Docker(TrailingArgs),
 }
 
@@ -411,6 +411,61 @@ struct TranscriptArgs {
     limit: Option<u32>,
 }
 
+/// `ssh` 参数。
+#[derive(Debug, Args)]
+struct SshArgs {
+    /// 目标：`user@host[:port]`。
+    #[arg(value_name = "USER@HOST[:PORT]")]
+    target: String,
+    /// 密码认证（与 `--key` 互斥）。
+    #[arg(long, value_name = "PASSWORD", conflicts_with = "key")]
+    password: Option<String>,
+    /// 私钥认证（与 `--password` 互斥）。
+    #[arg(long, value_name = "PATH")]
+    key: Option<PathBuf>,
+    /// 私钥口令（仅配合 `--key`）。
+    #[arg(long, value_name = "PASSPHRASE", requires = "key")]
+    passphrase: Option<String>,
+    /// 接受任意主机密钥（仅测试/显式信任时使用）。
+    #[arg(long)]
+    any_host_key: bool,
+    /// 远端 helper 路径。
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "/usr/local/bin/termx-helper"
+    )]
+    helper: String,
+    /// 远端受管 shell 路径。
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "/usr/local/bin/termx-pwsh"
+    )]
+    cmd: String,
+    /// 远端命令参数，可多次（如 `--arg -NoLogo`）。
+    #[arg(long = "arg", value_name = "ARG", allow_hyphen_values = true)]
+    cmd_args: Vec<String>,
+    /// 远端 runtime ID（作为会话元数据上报）。
+    #[arg(long, value_name = "ID")]
+    runtime: Option<String>,
+    /// 当次授权远端注入。
+    #[arg(long)]
+    allow_injection: bool,
+    /// 新会话路径段，缺省 `default`。
+    #[arg(long, default_value = DEFAULT_SESSION, value_name = "NAME")]
+    name: String,
+    /// 父会话 id 或 path。
+    #[arg(long, value_name = "ID|PATH")]
+    parent: Option<String>,
+    /// PTY 列数。
+    #[arg(long, value_name = "N")]
+    cols: Option<u16>,
+    /// PTY 行数。
+    #[arg(long, value_name = "N")]
+    rows: Option<u16>,
+}
+
 /// 未实现命令的占位参数。
 #[derive(Debug, Args)]
 struct TrailingArgs {
@@ -508,16 +563,12 @@ pub async fn run(cli: Cli) -> Result<i32, CliError> {
         Command::List(args) => run_list(&global, args, json).await,
         Command::Exec(args) => run_exec(&global, args, json).await,
         Command::Transcript(args) => run_transcript(&global, args, json).await,
-        Command::Ssh(args) => {
-            let _ = args.rest;
-            Err(CliError::Unsupported(
-                "当前未实现 ssh 会话 / ssh sessions are unavailable".to_string(),
-            ))
-        }
+        Command::Ssh(args) => run_ssh(&global, args, json).await,
         Command::Docker(args) => {
             let _ = args.rest;
             Err(CliError::Unsupported(
-                "当前未实现容器会话 / container sessions are unavailable".to_string(),
+                "docker 直连未实现，请用 ssh 连到容器 / direct docker sessions are not implemented; use ssh into the container"
+                    .to_string(),
             ))
         }
     }
@@ -611,6 +662,112 @@ async fn run_local(global: &GlobalArgs, args: LocalArgs, json: bool) -> Result<i
         }
     }
     Ok(0)
+}
+
+/// `ssh`：构造 `session.create` 的 SSH 参数并建立远端受管会话。
+async fn run_ssh(global: &GlobalArgs, args: SshArgs, json: bool) -> Result<i32, CliError> {
+    let (user, host, port) = parse_ssh_target(&args.target)?;
+    let auth = match (&args.password, &args.key) {
+        (Some(password), None) => json!({ "type": "password", "password": password }),
+        (None, Some(key)) => json!({
+            "type": "key",
+            "path": key.to_string_lossy(),
+            "passphrase": args.passphrase,
+        }),
+        _ => {
+            return Err(CliError::usage(
+                "ssh 需要且仅需要 --password 或 --key / ssh requires exactly one of --password or --key",
+            ));
+        }
+    };
+    let ssh = json!({
+        "host": host,
+        "port": port,
+        "user": user,
+        "auth": auth,
+        "helper_path": args.helper,
+        "accept_any_host_key": args.any_host_key,
+    });
+
+    let mut client = connect(global).await?;
+    let parent = match &args.parent {
+        Some(locator) => Some(resolve_locator(&mut client, locator).await?),
+        None => None,
+    };
+    let mut cmd_args = args.cmd_args.clone();
+    let cmd_name = args.cmd.rsplit(['/', '\\']).next().unwrap_or_default();
+    if cmd_args.is_empty() && cmd_name == "termx-pwsh" {
+        // 服务端 exec 没有终端客户端应答 DSR；默认非交互模式，避免 Linux pwsh 卡住。
+        cmd_args = vec![
+            "-NoLogo".to_string(),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+        ];
+    }
+    let params = CreateParams {
+        parent,
+        tty: Some(true),
+        runtime_id: args.runtime.clone(),
+        cmd: Some(args.cmd.clone()),
+        args: (!cmd_args.is_empty()).then_some(cmd_args),
+        cwd: None,
+        env: None,
+        ssh: Some(ssh),
+        docker: None,
+        name: Some(args.name.clone()),
+        force: None,
+        idle_timeout: None,
+        cols: args.cols,
+        rows: args.rows,
+        allow_depth: None,
+        allow_resource: None,
+        allow_injection: args.allow_injection.then_some(true),
+    };
+    params.validate().map_err(CliError::Usage)?;
+
+    let result = client.create(params).await?;
+    if json {
+        print_json(&result)?;
+    } else {
+        println!("session_id: {}", result.session.session_id);
+        println!("path: {}", result.session.path);
+        println!("state: {}", state_label(result.session.state));
+        println!("tty: {}", result.session.tty);
+        for warning in &result.warnings {
+            println!("warning: {}: {}", warning.code, warning.message);
+        }
+    }
+    Ok(0)
+}
+
+/// 解析 `user@host[:port]`；端口缺省 22。
+fn parse_ssh_target(raw: &str) -> Result<(String, String, u16), CliError> {
+    let (user, rest) = raw.rsplit_once('@').ok_or_else(|| {
+        CliError::usage("ssh 目标必须是 user@host[:port] / ssh target must be user@host[:port]")
+    })?;
+    let user = user.trim();
+    if user.is_empty() || rest.trim().is_empty() {
+        return Err(CliError::usage(
+            "ssh 目标必须是 user@host[:port] / ssh target must be user@host[:port]",
+        ));
+    }
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && !port.is_empty() => {
+            let port = port.parse::<u16>().map_err(|_| {
+                CliError::usage(format!(
+                    "ssh 端口非法 / invalid ssh port: {port}"
+                ))
+            })?;
+            if port == 0 {
+                return Err(CliError::usage(
+                    "ssh 端口不能为 0 / ssh port must not be 0",
+                ));
+            }
+            (host.to_string(), port)
+        }
+        _ => (rest.to_string(), 22),
+    };
+    Ok((user.to_string(), host, port))
 }
 
 /// 由 `local` 参数构造并校验 `session.create` 参数。
@@ -1251,7 +1408,8 @@ const USAGE: &str = "\
   status | attach | detach | claim | release | terminate | prune | resize | signal
   list               会话树 / session tree
   exec | transcript  仅 injected / injected only
-  ssh | docker       当前未实现 / unavailable
+  ssh <user@host[:port]>  SSH 远端受管会话 / remote managed session
+  docker             未实现，请用 ssh 连到容器 / unavailable; use ssh
 
 定位 / Addressing:
   -s, --session <id|path>   会话 id 或 path（a/b 嵌套），缺省 default

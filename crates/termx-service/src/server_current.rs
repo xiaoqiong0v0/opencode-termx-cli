@@ -5,9 +5,10 @@
 //! `Service` 的任何类型或状态。传输为 TCP，首帧必须是 `hello`，之后每条
 //! 请求 / 响应 / 事件都是一行 JSON。
 //!
-//! 目前接入原生（native）会话、受管（injected）会话与一次性 `session.run`
-//! （§8.6）；不实现 web / ssh / relay / helper / injection。`session.exec` /
-//! `session.transcript` 只在受管会话可用，原生会话返回 `unsupported_in_native`。
+//! 目前接入原生（native）会话、受管（injected）会话、SSH 受管会话与一次性
+//! `session.run`（§8.6）；不实现 web / relay / docker 直连。`session.exec` /
+//! `session.transcript` 只在受管（含 SSH helper）会话可用，原生会话返回
+//! `unsupported_in_native`。
 
 use std::{
     collections::HashMap,
@@ -27,7 +28,7 @@ use serde_json::Value;
 use subtle::ConstantTimeEq as _;
 use termx_core::{
     DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT, ManagedSpawn, ManagedSpawnError,
-    native_backend::{ProcHandle, spawn_native},
+    native_backend::{ProcHandle, relay_events, spawn_native},
     now_rfc3339,
     session_tree::{CreateOutcome, SessionTree, SessionTreeError, resource_warnings},
     spawn_managed,
@@ -37,7 +38,7 @@ use termx_proc::{
     resource_snapshot,
 };
 use termx_protocol::{
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION, SshConfig,
     contract::{
         AttachParams, AttachResult, AttachView, ClaimParams, CreateParams, CreateResult,
         DetachParams, ErrorCode, Event, ExecParams, ExecResult, HelloParams, HelloResult, Limits,
@@ -51,6 +52,7 @@ use termx_protocol::{
 };
 use termx_runtime::{ResolvedRuntime, RuntimeCatalog, RuntimeError, current_arch, current_platform};
 use termx_shell_events::{ShellEvent, ShellEventCancel, ShellEventKind};
+use termx_ssh::{SHELL_EVENT_PROGRAMS, SshConnectRequest, SshError, SshSession};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -63,7 +65,9 @@ use tokio::{
 use ulid::Ulid;
 
 use crate::{
-    config::{ServiceConfig, load_or_create_token, write_port_file},
+    config::{
+        RemoteInjectionConfig, ServiceConfig, load_or_create_token, write_port_file,
+    },
     lock::{LockError, ServiceLock},
 };
 
@@ -139,6 +143,8 @@ pub(crate) struct Shared {
     exec_timeout: u64,
     /// 每会话已广播到的事件高水位（`session_id -> seq`）；用于增量广播与 attach 去重。
     last_seq: HashMap<String, u64>,
+    /// 每会话 DSR 扫描尾缓冲（SSH 输出可能跨 chunk 拆分 `ESC[6n`）。
+    dsr_tail: HashMap<String, Vec<u8>>,
 }
 
 impl Shared {
@@ -153,6 +159,7 @@ impl Shared {
             run_timeout,
             exec_timeout,
             last_seq: HashMap::new(),
+            dsr_tail: HashMap::new(),
         }
     }
 }
@@ -249,6 +256,10 @@ pub struct CurrentService {
     local_addr: SocketAddr,
     /// 只读 runtime catalog；加载失败时保持空 catalog。
     runtimes: Arc<RuntimeCatalog>,
+    /// SSH known_hosts 文件路径（`ServiceConfig::known_hosts_path`）。
+    known_hosts_path: std::path::PathBuf,
+    /// 远端注入授权与路径配置；SSH 创建时组装 `SshConfig.injection`。
+    remote_injection: RemoteInjectionConfig,
     /// 单帧字节上限。
     max_frame_bytes: usize,
     /// 每连接待发队列容量。
@@ -278,6 +289,8 @@ impl CurrentService {
         write_port_file(&config, local_addr.port())?;
         let web = bind_web(&config).await?;
         let runtimes = load_runtime_catalog(&config);
+        let known_hosts_path = config.known_hosts_path();
+        let remote_injection = config.remote_injection.clone();
         let max_frame_bytes = config.max_frame_bytes;
         let outbound_capacity = config.subscriber_queue_capacity.max(MIN_OUTBOUND_CAPACITY);
         let limits = config.limits.clone();
@@ -295,6 +308,8 @@ impl CurrentService {
             token,
             local_addr,
             runtimes,
+            known_hosts_path,
+            remote_injection,
             max_frame_bytes,
             outbound_capacity,
             web,
@@ -322,6 +337,8 @@ impl CurrentService {
             shared,
             token,
             runtimes,
+            known_hosts_path,
+            remote_injection,
             max_frame_bytes,
             outbound_capacity,
             web,
@@ -354,6 +371,8 @@ impl CurrentService {
                                 Some(peer),
                                 Arc::clone(&shared),
                                 Arc::clone(&runtimes),
+                                known_hosts_path.clone(),
+                                remote_injection.clone(),
                                 token.clone(),
                                 max_frame_bytes,
                                 outbound_capacity,
@@ -378,11 +397,14 @@ impl CurrentService {
 }
 
 /// 为单条连接启动独立任务。
+#[allow(clippy::too_many_arguments)]
 fn spawn_connection(
     stream: TcpStream,
     peer: Option<SocketAddr>,
     shared: SharedState,
     runtimes: Arc<RuntimeCatalog>,
+    known_hosts_path: std::path::PathBuf,
+    remote_injection: RemoteInjectionConfig,
     token: String,
     max_frame_bytes: usize,
     outbound_capacity: usize,
@@ -393,6 +415,8 @@ fn spawn_connection(
             peer,
             shared,
             runtimes,
+            known_hosts_path,
+            remote_injection,
             token,
             max_frame_bytes,
             outbound_capacity,
@@ -588,11 +612,14 @@ async fn write_loop(mut writer: OwnedWriteHalf, mut rx: mpsc::Receiver<String>) 
 }
 
 /// 处理单条连接：握手、请求循环、退出清理。
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     stream: TcpStream,
     peer: Option<SocketAddr>,
     shared: SharedState,
     runtimes: Arc<RuntimeCatalog>,
+    known_hosts_path: std::path::PathBuf,
+    remote_injection: RemoteInjectionConfig,
     token: String,
     max_frame_bytes: usize,
     outbound_capacity: usize,
@@ -616,6 +643,8 @@ async fn serve(
         disconnect: disconnect_tx.clone(),
         shared,
         runtimes,
+        known_hosts_path,
+        remote_injection,
         cursors: HashMap::new(),
     };
     drop(out_tx);
@@ -848,6 +877,10 @@ struct Conn {
     shared: SharedState,
     /// 只读 runtime catalog。
     runtimes: Arc<RuntimeCatalog>,
+    /// SSH known_hosts 文件路径；连接前注入 `SshConfig`。
+    known_hosts_path: std::path::PathBuf,
+    /// 远端注入授权与路径配置。
+    remote_injection: RemoteInjectionConfig,
     /// 连接级 `read` 游标（`session_id -> cursor`）。
     cursors: HashMap<String, u64>,
 }
@@ -944,9 +977,16 @@ impl Conn {
     }
 
     /// `session.create`：建树 -> spawn -> mark_started -> 保存句柄 -> 起事件泵。
+    ///
+    /// `ssh` 非空时走远端 SSH 路径，此时 `runtime_id` 只作为远端 runtime
+    /// 元数据，不解析本地 catalog，也不要求本地 `allow_injection`。
     fn create(&mut self, params: CreateParams) -> Result<Dispatch, RpcError> {
         reject_unimplemented(&params)?;
-        let managed_runtime = managed_runtime_id(&params)?;
+        let ssh_config = self.plan_ssh(&params)?;
+        let managed_runtime = match ssh_config {
+            Some(_) => None,
+            None => managed_runtime_id(&params)?,
+        };
         // 先解析 runtime 再建会话：未知/不可用 ID 不得留下空的 Created 会话。
         let managed = match managed_runtime.as_deref() {
             Some(runtime_id) => Some(self.resolve_runtime(runtime_id)?),
@@ -977,8 +1017,9 @@ impl Conn {
                 .create_with_id(id.clone(), params.clone(), &now)?
         };
 
-        match (managed_runtime, managed) {
-            (Some(runtime_id), Some((resolved, version))) => self.create_managed(
+        match (ssh_config, managed_runtime, managed) {
+            (Some(ssh), _, _) => self.create_ssh(params, id, ssh, outcome),
+            (None, Some(runtime_id), Some((resolved, version))) => self.create_managed(
                 params,
                 id,
                 now,
@@ -991,6 +1032,137 @@ impl Conn {
             ),
             _ => self.create_native(params, id, outcome),
         }
+    }
+
+    /// 解析 `CreateParams.ssh` 并注入 known_hosts 路径与远端注入计划。
+    ///
+    /// 返回 `None` 表示该创建请求不是 SSH 会话。反序列化或注入路径非法时
+    /// 直接返回 `bad_request`，不留下空会话。
+    fn plan_ssh(&self, params: &CreateParams) -> Result<Option<SshConfig>, RpcError> {
+        let Some(value) = params.ssh.as_ref().filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let mut config: SshConfig = serde_json::from_value(value.clone()).map_err(|error| {
+            RpcError::new(
+                ErrorCode::BadRequest,
+                format!("ssh 参数非法 / invalid ssh params: {error}"),
+            )
+        })?;
+        // `known_hosts_path` 是 service 内部字段；`accept_any_host_key=true` 时
+        // `termx-ssh` 不读取它。
+        config.known_hosts_path = Some(self.known_hosts_path.clone());
+        let needs_helper = ssh_needs_helper(params, &config);
+        self.remote_injection
+            .plan_for_ssh(
+                &mut config,
+                params.allow_injection == Some(true),
+                needs_helper,
+            )
+            .map_err(|error| {
+                RpcError::new(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "ssh 注入路径非法 / invalid ssh injection path: {}",
+                        error.reason()
+                    ),
+                )
+            })?;
+        Ok(Some(config))
+    }
+
+    /// SSH 会话路径：阻塞建立远端会话 -> 登记句柄 -> 起统一事件泵。
+    ///
+    /// `SshSession::connect` 是阻塞调用，但已有 30 秒建连上限；本方法不在
+    /// 持有 `Shared` 锁期间调用它。helper 生效且带外事件可用时，按受管会话
+    /// 启用命令记录，`session.exec` / `session.transcript` 即可用。
+    fn create_ssh(
+        &self,
+        params: CreateParams,
+        id: String,
+        config: SshConfig,
+        outcome: CreateOutcome,
+    ) -> Result<Dispatch, RpcError> {
+        let cols = params.cols.unwrap_or(DEFAULT_COLS);
+        let rows = params.rows.unwrap_or(DEFAULT_ROWS);
+        let cmd = params.cmd.as_deref().unwrap_or("shell");
+        let args = params.args.clone().unwrap_or_default();
+        let request = SshConnectRequest::from_create(cmd, &args, cols, rows)
+            .with_working_dir(params.cwd.clone(), params.env.clone());
+        let (session, events) = SshSession::connect(&config, request).map_err(|error| {
+            let mut state = lock_shared(&self.shared);
+            let _ = state.tree.mark_error(
+                &id,
+                ssh_error_code(&error),
+                &error.to_string(),
+                &now_rfc3339(),
+            );
+            ssh_rpc_error(error)
+        })?;
+
+        let shell_events = session.shell_events();
+        let runtime_id = ssh_runtime_id(&params, shell_events);
+        let events = match relay_events(events) {
+            Ok(events) => events,
+            Err(error) => {
+                session.terminate();
+                let mut state = lock_shared(&self.shared);
+                let _ = state.tree.mark_error(
+                    &id,
+                    ErrorCode::Internal,
+                    &error.to_string(),
+                    &now_rfc3339(),
+                );
+                return Err(RpcError::new(ErrorCode::Internal, error.to_string()));
+            }
+        };
+        let handle: Handle = Arc::new(Mutex::new(ProcHandle::Ssh(session)));
+
+        let mut state = lock_shared(&self.shared);
+        let started = state
+            .tree
+            .mark_started(&id, &now_rfc3339())
+            .and_then(|()| {
+                if shell_events {
+                    state.tree.enable_managed(
+                        &id,
+                        DEFAULT_MANAGED_CAPACITY,
+                        DEFAULT_PER_COMMAND_LIMIT,
+                    )
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|()| {
+                state.tree.set_runtime(
+                    &id,
+                    SessionRuntime {
+                        id: runtime_id,
+                        version: None,
+                        sha256: None,
+                        source: RuntimeSource::Local,
+                    },
+                )
+            });
+        if let Err(error) = started {
+            drop(state);
+            if let Ok(mut handle) = handle.lock() {
+                let _ = handle.terminate();
+            }
+            return Err(error.into());
+        }
+        let session = state
+            .tree
+            .status(&id)
+            .unwrap_or_else(|_| outcome.session.clone());
+        state.handles.insert(id.clone(), handle);
+        broadcast_pending(&mut state, &id);
+        drop(state);
+
+        spawn_pump(Arc::clone(&self.shared), id, events);
+        ok(CreateResult {
+            session,
+            warnings: outcome.warnings,
+        })
     }
 
     /// 原生会话路径：按 `tty` 选择 PTY / 管道并启动事件泵。
@@ -1464,6 +1636,12 @@ impl Conn {
             let mut handle = handle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // SSH PTY 的 patched pwsh 在 Linux 上按 `\n` 提交；本地 PTY 用 `\r`。
+            if handle.is_ssh() {
+                if let Some(last) = bytes.last_mut() {
+                    *last = b'\n';
+                }
+            }
             handle.write(&bytes)
         };
         if let Err(error) = written {
@@ -1811,23 +1989,81 @@ fn limit_exceeded(resources: &Resources, limits: &Limits) -> Option<&'static str
     None
 }
 
-/// 拒绝尚未实现的 SSH / 容器创建参数（中英成对）。
+/// 拒绝尚未实现的容器直连创建参数（中英成对）。
 ///
-/// `runtime_id` 不再在此拒绝：injected 会话由 [`Conn::create_managed`] 处理。
+/// SSH 已由 [`Conn::create_ssh`] 处理；容器直连未实现，需用 `ssh` 连到容器。
 fn reject_unimplemented(params: &CreateParams) -> Result<(), RpcError> {
-    if params.ssh.as_ref().is_some_and(|value| !value.is_null()) {
-        return Err(RpcError::new(
-            ErrorCode::RuntimeUnavailable,
-            "M1 未实现 SSH 会话 / SSH sessions are unavailable in M1",
-        ));
-    }
     if params.docker.as_ref().is_some_and(|value| !value.is_null()) {
         return Err(RpcError::new(
             ErrorCode::RuntimeUnavailable,
-            "M1 未实现容器会话 / container sessions are unavailable in M1",
+            "docker 直连未实现，请用 SSH 连接到容器 / \
+             direct docker sessions are not implemented; use SSH into the container",
         ));
     }
     Ok(())
+}
+
+/// SSH 请求是否需要 helper：结构化 shell 或显式要求上传/已有本地 helper。
+fn ssh_needs_helper(params: &CreateParams, config: &SshConfig) -> bool {
+    config.upload_helper
+        || config.helper_local_path.is_some()
+        || params
+            .cmd
+            .as_deref()
+            .is_some_and(is_shell_event_program)
+}
+
+/// `cmd` 的 basename 是否属于需要带外 shell 事件的受管程序。
+fn is_shell_event_program(cmd: &str) -> bool {
+    cmd.trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|name| SHELL_EVENT_PROGRAMS.contains(&name))
+}
+
+/// 计算 SSH 会话对外报告的 runtime id。
+///
+/// 显式 `runtime_id` 优先；否则 helper 事件生效时取受管程序 basename
+/// （如 `termx-pwsh`），未生效的 fallback 为 `None`。
+fn ssh_runtime_id(params: &CreateParams, shell_events: bool) -> Option<String> {
+    if let Some(id) = params
+        .runtime_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(id.to_string());
+    }
+    if !shell_events {
+        return None;
+    }
+    let name = params
+        .cmd
+        .as_deref()
+        .map(str::trim)
+        .and_then(|cmd| cmd.rsplit(['/', '\\']).next())?;
+    SHELL_EVENT_PROGRAMS.contains(&name).then(|| name.to_string())
+}
+
+/// 把建立 SSH 会话的错误映射为协议错误码。
+fn ssh_error_code(error: &SshError) -> ErrorCode {
+    match error {
+        SshError::BadRequest(_) | SshError::UnsupportedSignal(_) => ErrorCode::BadRequest,
+        SshError::HostKeyUnknown { .. } => ErrorCode::HostKeyUnknown,
+        SshError::HostKeyChanged { .. } => ErrorCode::HostKeyChanged,
+        SshError::ConsentRequired(_) => ErrorCode::ConsentRequired,
+        SshError::InjectionFailed { .. } => ErrorCode::InjectionFailed,
+        SshError::Runtime(_)
+        | SshError::Connect { .. }
+        | SshError::AuthFailed
+        | SshError::HostKeyRejected { .. }
+        | SshError::Closed => ErrorCode::SshConnectFailed,
+    }
+}
+
+/// 建立 SSH 会话失败时返回的 RPC 错误（消息不含凭据）。
+fn ssh_rpc_error(error: SshError) -> RpcError {
+    RpcError::new(ssh_error_code(&error), error.to_string())
 }
 
 /// 校验 injected 创建参数并返回规范化 runtime ID。
@@ -2226,24 +2462,55 @@ fn apply_event(shared: &SharedState, id: &str, event: ProcEvent) -> bool {
     let now = now_rfc3339();
     let terminal = matches!(event, ProcEvent::Exited(_) | ProcEvent::Signaled(_));
     let mut state = lock_shared(shared);
+    let mut needs_dsr_reply = false;
     let applied = match event {
-        ProcEvent::Output { data, .. } => state.tree.append_output(id, &data, &now),
+        ProcEvent::Output { data, .. } => {
+            // Linux patched pwsh 启动时会发 DSR（ESC[6n）并等终端应答；
+            // 无 attach 的 SSH 会话必须由 service 代答，否则提示符/命令卡住。
+            // 序列可能跨 Output chunk，保留最近 3 字节再拼接判断。
+            let mut scan = state.dsr_tail.remove(id).unwrap_or_default();
+            let keep = scan.len().saturating_sub(3);
+            if keep > 0 {
+                scan.drain(..keep);
+            }
+            scan.extend_from_slice(&data);
+            needs_dsr_reply = scan.windows(4).any(|window| window == b"\x1b[6n");
+            let tail_start = scan.len().saturating_sub(3);
+            state.dsr_tail.insert(id.to_string(), scan[tail_start..].to_vec());
+            state.tree.append_output(id, &data, &now)
+        }
         ProcEvent::Exited(code) => state.tree.mark_exited(id, code, &now),
         ProcEvent::Signaled(signal) => {
             state
                 .tree
                 .mark_interrupted(id, signal_name(signal), "signal", &now)
         }
-        // 原生本地后端不产生 shell 带外事件；受管会话走独立 shell 泵。
-        ProcEvent::ShellEvent(_) => Ok(()),
+        // 本地受管会话走独立 shell 泵；SSH helper 的 `ProcEvent::ShellEvent`
+        // 与输出共用同一事件流，在这里按受管事件应用。
+        ProcEvent::ShellEvent(event) => state
+            .tree
+            .managed_apply(id, &event, &now)
+            .map(|_| ()),
     };
     if applied.is_ok() {
         broadcast_pending(&mut state, id);
     }
+    let dsr_handle = needs_dsr_reply
+        .then(|| state.handles.get(id).map(Arc::clone))
+        .flatten();
     if terminal {
         state.handles.remove(id);
         if let Some(resources) = state.managed.remove(id) {
             resources.shutdown();
+        }
+    }
+    drop(state);
+    if let Some(handle) = dsr_handle {
+        let mut handle = handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if handle.is_ssh() {
+            let _ = handle.write(b"\x1b[1;1R");
         }
     }
     terminal

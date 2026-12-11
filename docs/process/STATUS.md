@@ -31,7 +31,8 @@
 | 迟到输出归因 | `last_ended` + 5s 本地时钟宽限窗 + pre-command 暂存（`cb5bc11`） |
 | 进程监督（组/前台 pgrp/树/信号/中断/终态） | `termx-proc`，OS 级 |
 | 生命周期/attach/detach、事件唯一终态 | `session_tree.rs` / `CurrentService` / `PROTOCOL.md` |
-| SSH + helper + `termx-pwsh` 的远端 `O` 事件 | `1509daa` |
+| SSH + helper + `termx-pwsh`（M3） | `SshSession` + `/usr/local/bin/termx-helper` + patched pwsh；`exec/transcript` 通过 `ProcEvent::ShellEvent`；DSR 由 `-NonInteractive` 规避 |
+| SSH + helper 旧 `O` 事件参考 | `1509daa`（旧实现） |
 | exec/read 契约、payload、`transcript --limit` 总预算 | 已提交（`407f56f` 等） |
 
 ### 2.2 部分（有真实状态，但边界或语义不完美）
@@ -50,7 +51,7 @@
 | 缺口 | 说明 |
 |---|---|
 | 受管 Linux shell | `termx-bash` 只有 ID 识别与 runtime catalog 占位，**无实现**；Linux 侧没有事件源 |
-| docker exec | 未实现（旧纯 PTY 原型已丢弃）；本契约走 `termx-helper/1` + 受管 shell 注入，才能达到精确语义 |
+| docker exec 直连 | 未实现；当前可 `ssh` 到带 sshd 的容器（`termx-sshd`）复用 SSH+helper 链路 |
 | 容器内 helper 注入 | 未实现（helper 的容器内 PTY 重定向内核已具备） |
 | 无超时路径 | raw 路径仍用 1s/5s；只有切到受管 shell/自有循环才能移除 |
 | 受管 shell 的许可/构建/分发方案 | 未决策（bash=GPLv3，需评估 zsh/dash 或自研） |

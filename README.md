@@ -2,7 +2,7 @@
 
 用 Rust 重写终端会话/进程监督层的独立项目，目标是为本地终端与 SSH 终端提供**真实进程状态**、**精确退出/中断**和**交互事件**，而不是依赖输出文本中的完成标记。
 
-> 当前状态：**M1 native manager 已实现**（`contract` / `session_tree` / `native_backend` / `CurrentService` / `session.run` / 当前契约 `termx` CLI / 资源采样）。SSH、relay 嵌套、注入、Web 适配属于后续里程碑；opencode 插件已适配当前 TCP/`session.*` 契约，旧 `terminal.*`/WebSocket 路径已删除。当前缺口与能力矩阵见 `docs/process/STATUS.md`。
+> 当前状态：**M1 native manager 已实现**（`contract` / `session_tree` / `native_backend` / `CurrentService` / `session.run` / 当前契约 `termx` CLI / 资源采样）。SSH + helper + patched `termx-pwsh` 已接入（容器可 SSH 进入）；relay 嵌套、注入、Web xterm/远程登录属于后续里程碑；opencode 插件已适配当前 TCP/`session.*` 契约，旧 `terminal.*`/WebSocket 路径已删除。当前缺口与能力矩阵见 `docs/process/STATUS.md`。
 
 > 架构：**中心化 termx service**。终端归服务所有；opencode 模型/Web/CLI 都是客户端，经**本机 TCP 环回 + 按行 JSON + token** 访问。opencode 会话重启只 detach，不杀终端。
 
@@ -90,7 +90,7 @@ termx --config-dir .tmp/termx prune --states exited --older-than 3600000
 termx --config-dir .tmp/termx list --tree --json
 ```
 
-CLI 是「一次调用一条连接」：`send` 会在同一连接内先自动 `claim` 再发送；`--force` 可抢占他人持有的 lease。`exec`/`transcript` 仅 injected（M1 native 返回 `unsupported_in_native`）；`ssh`/`docker` 在 M1 显式未实现。`run "<cmd>"` 是**一次性 native 执行**（`session.run`）：默认管道、`--timeout` 默认 120000 ms（禁止 0，上限 900000），等待进程退出返回真实退出码/信号，`stdout`/`stderr` 各 64 KiB 超限 `truncated`；正常结束默认**自动删除会话**并自动清理其资源，`--keep` 才保留并返回 `session_id`，超时杀整个进程树并终止会话（`timed_out=true`），每个父会话默认最多 3 个并发 run（`limits.maxOneshotChildren`）。
+CLI 是「一次调用一条连接」：`send` 会在同一连接内先自动 `claim` 再发送；`--force` 可抢占他人持有的 lease。`exec`/`transcript` 仅 injected（M1 native 返回 `unsupported_in_native`）；`ssh` 已接 SSH+helper；`docker` 直连未实现，请 SSH 到容器。`run "<cmd>"` 是**一次性 native 执行**（`session.run`）：默认管道、`--timeout` 默认 120000 ms（禁止 0，上限 900000），等待进程退出返回真实退出码/信号，`stdout`/`stderr` 各 64 KiB 超限 `truncated`；正常结束默认**自动删除会话**并自动清理其资源，`--keep` 才保留并返回 `session_id`，超时杀整个进程树并终止会话（`timed_out=true`），每个父会话默认最多 3 个并发 run（`limits.maxOneshotChildren`）。
 
 ## 构建与测试
 要求 stable Rust ≥ 1.85（edition 2024）。仓库提交 `Cargo.lock`，本机与 CI 门禁统一使用 `--locked`：

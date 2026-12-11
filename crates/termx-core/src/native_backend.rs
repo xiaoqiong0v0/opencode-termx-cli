@@ -1,26 +1,30 @@
-//! 原生后端适配层：把 `termx-proc` 的 PTY / stdio 会话包装成统一句柄。
+//! 原生后端适配层：把 `termx-proc` 的 PTY / stdio 会话与 `termx-ssh` 的远端
+//! 会话包装成统一句柄。
 //!
 //! 本模块只负责进程句柄封装与 spawn 适配，供后续 service 使用；不接入
 //! registry、会话状态机或事件摄取，也不反向依赖 `service`。
 //!
-//! 依赖方向仍是 `core -> proc`。`termx-proc` 的事件通道是
-//! [`tokio::sync::mpsc`]，这里通过一条转发线程桥接成
+//! 依赖方向仍是 `core -> proc` / `core -> ssh`。`termx-proc` / `termx-ssh`
+//! 的事件通道都是 [`tokio::sync::mpsc`]，这里通过一条转发线程桥接成
 //! [`std::sync::mpsc`]，使调用方拿到同步接收端，无需自带 async 运行时。
 
 use std::sync::mpsc::{self, Receiver};
 
 use termx_proc::{ProcError, ProcEvent, PtyConfig, PtySession, StdioSession};
 use termx_protocol::ProcNode;
+use termx_ssh::{SshError, SshSession};
 
-/// 原生进程句柄：PTY 与 stdio 两种形态的统一入口。
+/// 原生进程句柄：PTY、stdio 与 SSH 三种形态的统一入口。
 ///
-/// 变体直接持有 `termx-proc` 的会话，所有操作按形态委托；调用方不需要
-/// 关心底层是伪终端还是管道。
+/// 变体直接持有底层会话，所有操作按形态委托；调用方不需要关心底层是
+/// 本地伪终端、管道还是远端 SSH channel。
 pub enum ProcHandle {
     /// 伪终端会话（可 `resize`、可跑 TUI）。
     Pty(PtySession),
     /// 管道会话（无 TTY）。
     Stdio(StdioSession),
+    /// 远端 SSH 会话（method 均非阻塞）。
+    Ssh(SshSession),
 }
 
 impl ProcHandle {
@@ -36,6 +40,7 @@ impl ProcHandle {
         match self {
             Self::Pty(session) => session.write(data),
             Self::Stdio(session) => session.write(data),
+            Self::Ssh(session) => session.write(data).map_err(map_ssh_error),
         }
     }
 
@@ -51,6 +56,7 @@ impl ProcHandle {
         match self {
             Self::Pty(session) => session.resize(cols, rows),
             Self::Stdio(session) => session.resize(cols, rows),
+            Self::Ssh(session) => session.resize(cols, rows).map_err(map_ssh_error),
         }
     }
 
@@ -65,6 +71,7 @@ impl ProcHandle {
         match self {
             Self::Pty(session) => session.signal(name),
             Self::Stdio(session) => session.signal(name),
+            Self::Ssh(session) => session.signal(name).map_err(map_ssh_error),
         }
     }
 
@@ -78,6 +85,10 @@ impl ProcHandle {
         match self {
             Self::Pty(session) => session.terminate(),
             Self::Stdio(session) => session.terminate(),
+            Self::Ssh(session) => {
+                session.terminate();
+                Ok(())
+            }
         }
     }
 
@@ -86,6 +97,7 @@ impl ProcHandle {
         match self {
             Self::Pty(session) => session.pid(),
             Self::Stdio(session) => session.pid(),
+            Self::Ssh(session) => session.pid(),
         }
     }
 
@@ -97,6 +109,7 @@ impl ProcHandle {
         match self {
             Self::Pty(session) => session.pgid(),
             Self::Stdio(session) => session.pgid(),
+            Self::Ssh(session) => session.pgid(),
         }
     }
 
@@ -108,7 +121,48 @@ impl ProcHandle {
         match self {
             Self::Pty(session) => session.tree(),
             Self::Stdio(session) => session.tree(),
+            // `SshSession::tree` 无 `Result`，查询失败以空列表表示。
+            Self::Ssh(session) => Ok(session.tree()),
         }
+    }
+
+    /// 远端是否已启用带外 shell 事件通道。
+    ///
+    /// 是否为 SSH 后端。
+    pub fn is_ssh(&self) -> bool {
+        matches!(self, Self::Ssh(_))
+    }
+
+    /// 只有 SSH helper 模式且 helper 声明 `shell_events` 时为 `true`；本地
+    /// PTY/stdio 恒为 `false`。service 据此决定是否启用受管记录并关闭
+    /// in-band OSC 判定。
+    pub fn shell_events(&self) -> bool {
+        match self {
+            Self::Pty(_) | Self::Stdio(_) => false,
+            Self::Ssh(session) => session.shell_events(),
+        }
+    }
+
+    /// SSH 对端标签（`user@host:port`）；非 SSH 句柄为 `None`。
+    pub fn peer(&self) -> Option<&str> {
+        match self {
+            Self::Pty(_) | Self::Stdio(_) => None,
+            Self::Ssh(session) => Some(session.peer()),
+        }
+    }
+}
+
+/// 把 `termx-ssh` 错误映射为 [`ProcError`]。
+///
+/// 连接/认证阶段的错误已在 service 的创建路径上报；运行期只剩会话关闭与
+/// 不支持信号两类可透传语义。
+fn map_ssh_error(error: SshError) -> ProcError {
+    match error {
+        SshError::UnsupportedSignal(name) => ProcError::UnsupportedSignal(name),
+        SshError::Closed => ProcError::NotRunning,
+        other => ProcError::Internal {
+            message: other.to_string(),
+        },
     }
 }
 
@@ -172,7 +226,7 @@ pub fn spawn_native(tty: bool, cfg: PtyConfig) -> Result<SpawnedNative, ProcErro
 /// - 上层事件通道关闭时，线程收到 `None` 并退出。
 ///
 /// 线程名固定，便于诊断；线程随通道结束自然回收，无需 join。
-pub(crate) fn relay_events(
+pub fn relay_events(
     mut async_events: tokio::sync::mpsc::Receiver<ProcEvent>,
 ) -> Result<Receiver<ProcEvent>, ProcError> {
     let (tx, rx) = mpsc::channel();
