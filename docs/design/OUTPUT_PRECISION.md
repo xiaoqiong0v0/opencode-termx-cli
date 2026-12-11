@@ -1,0 +1,141 @@
+# 输出精准化（设计，待实现）
+
+- 状态：**设计，待实现**（P0–P4 分阶段，见 §11；尚未冻结协议字段）
+- 依据：`AGENTS.md`（完美优先、禁止猜、降级显式、所有权唯一）
+- 关联：[HOST_OUTPUT_EVENTS](HOST_OUTPUT_EVENTS.md)（现有 `C/O/D` 实现）、[MODES](MODES.md)（native/injected 模式契约）、[SESSION_TREE](SESSION_TREE.md)（嵌套与独立会话）、`../specs/PROTOCOL.md` §8.3/§9/§10
+- 范围：只约定**命令级输出是否可信、来源如何声明、边界如何同步、降级如何显式**；不引入新 UI 概念，不恢复已撤回的 Raw 区块。
+
+## 0. 一句话
+
+主 PTY 是 OS 提供的多写者字节管道，**能读到字节不等于能证明归属**。因此命令级输出只在「有带外事件证据」或「字节窗口被显式隔离」时才算精确；其余一律标 `incomplete`，不冒充精确。
+
+## 1. 目标与非目标
+
+**目标**
+
+- 命令级输出精准：命令文本、输出归属、退出码、结束边界四者一致，且来源可追溯到明确证据。
+- 边界只由带外事件与 OS 事实（进程退出、管道 EOF/close）决定，不用时间窗、字符匹配、prompt 猜测或静默推断作主判据。
+- 精确路径不带降级标记；降级路径显式标记，绝不以「看起来正常」通过。
+- 后台写者不污染前台 PTY；无法隔离时必须显式声明。
+
+**非目标**
+
+- 不做进程树 UI：左栏永远是**会话树**，父子只表示逻辑归属，不枚举 OS 进程。
+- 不恢复 Raw 区块展示：命令输出走 transcript 的 `output`；需要原始字节时用 `session.read`。
+- 不按内层 REPL / 嵌套 shell 的内部命令切分：Python REPL 里每条 `print`、嵌套 shell 里每条 `ls` 不再单独成条，整段算一个窗口。
+- 不为每个进程单独分配 PTY：独立 PTY 仅供**独立会话**使用，避免破坏 `isatty`/`/dev/tty`/job control。
+
+## 2. 精确性定义
+
+命令记录精确成立，需同时满足三件事：
+
+1. **边界来自 `C`/`D`**：`C` 建立 `command-id` 与代次，`D` 用同一 `command-id` 结束；边界其他来源（超时、静默、屏幕文本）只能产生 infer 结果，不能产生精确记录。
+2. **输出按字节游标计量**：输出游标即字节位置（`PROTOCOL.md` §8.4/§12）。命令输出窗口为 `[cursor_after_C_drain, cursor_before_D_drain)`，两侧游标都由 service 在同步屏障排空 PTY 后记录。
+3. **`CommandRecord.source` 可追溯到可信来源**：只有下列四类来源允许声明为精确来源：
+
+| 来源 | 判据 | 精确性 |
+|---|---|---|
+| `O` 事件（宿主带外输出） | 命令处于 active `command-id` 时由受管程序发出 | 精确：文本归属与边界都由事件给出 |
+| `pty_window` | 无 `O` 时，`C`/`D` 两侧 drain 圈定的 PTY 字节窗口 | 窗口精确、内容为纯前台写者时精确；混合/截断标 `incomplete` |
+| `session.run` 的 OS pipe | 一次性 native 执行的 `stdout`/`stderr` 直读 | 精确：字节按 fd 归属，不经 PTY |
+| 独立 child session | 后台任务在自属 PTY/pipe 上的字节 | 精确：归属由会话边界决定，不靠事件顺序切分 |
+
+- 来源字面量随协议实现一并确定；现有实现中的 `shell_integration` 对应「事件来源」（`O`/`C`/`D`）。本文件只约定语义与矩阵，不冻结字段名。
+- 「精确」不等于「完整」：单条截断（64 KiB 上限）与宿主队列丢弃仍会标 `incomplete`，来源仍精确。
+
+## 3. 同步协议
+
+- 同步 ID（`sync`/`sync_ack`）**只走带外事件通道**（受管程序 ↔ service 的 shell 事件通道），**绝不写 stdin**：不污染 history、不污染 Tab 补全、不在终端回显。
+- 该通道**双向**：`sync{id}` 由 host 发往 service，`sync_ack{id}` 由 service 返回 host；两侧使用**同源 token**（与会话 token 同一来源），不额外引入独立凭据。
+- 帧序约定：host 发出 `sync{id}` 后**必须等到同 id 的 `sync_ack`** 才继续发送该屏障后的 `C`/`D` 或写 prompt；期间别的命令不得穿越该屏障。
+- `id` 只需在单会话内唯一；service 对未知/过期 `id` 的 `sync_ack` 不得伪造成功。
+- 禁止用 stdin 写入、OSC 序列、文本标记或固定 sleep 代替同步；这些都不是同步。
+
+## 4. `C` / `D` 两侧 drain
+
+- **`C` 前**：host 等输入行被接受、回显完成后发 `sync`；service 在 `sync_ack` 前把 PTY 里已到的 prompt/回显排空（不进命令窗口）。ack 后 host 才发 `C`，service 在 `C` 后记录 `C_cursor`。
+- **`D` 前**：子进程退出、输出 flush 后 host 发 `sync`；service 在 `sync_ack` 前排空命令输出（确保「命令输出已全部可读」），记录 `D_cursor`；ack 后 host 发 `D` 并写下一个 prompt。
+- 两侧 drain 都是**有界**的：drain 期内不得无限等待；超时进入 §9 的降级路径，不得当作已排空。
+- 记录语义：`D` 到达时若 `C_cursor`/`D_cursor` 缺失（屏障失败或超时），该命令不得声明 `pty_window` 精确，按 §6 标记。
+- 屏障只影响**该会话**的事件顺序与游标记录，不阻塞其他会话。
+
+## 5. 退出完整性
+
+- 进程 `Exited` **不是**终态落点：收到退出先进入 `exit_pending`（保留真实 `exit_code`/`signal`），继续泵输出，直到输出通道 EOF/close 或确认无新字节。
+- 之后才 `mark_exited`：落终态、广播 `exited`、封存 transcript 尾部。
+- **禁止**在收到 `Exited` 时立即 `break` 泵循环：那会丢掉已产生但未读的尾部 `Output`。终态后不再产生新输出（`SESSION_TREE`/`PROTOCOL.md` §17 的终态后只读规则保留），但终态前已产生的输出必须全部可见。
+- 一次性执行（`session.run`）同理：以 OS 进程退出 + 管道读尽为准，不靠时间窗。
+
+## 6. 输出来源矩阵
+
+| 场景 | 采用来源 | 精确标记 |
+|---|---|---|
+| 有 `O` 事件覆盖命令输出 | `O` | 精确，`incomplete` 仅在截断/丢弃时置位 |
+| 无 `O`、纯前台外部命令 | `pty_window` | 窗口精确；前后台混写则 `incomplete` |
+| 混合 host + native（部分 `O`、部分 PTY） | `O` 为主 + `pty_window` 证据 | 标 `incomplete=true`（native 段文本可能缺失），不双写 |
+| 无法完成 drain / 命令超时仍在运行 | 已产生部分 | 标 `incomplete=true`，不冒充精确 |
+| 一次性 native 执行 | `session.run` OS pipe | 精确；超限 `truncated` |
+| 后台任务 | 独立 child session | 精确，归属由会话边界决定 |
+
+- 同一命令不得同时把 `O` 与 `pty_window` 都并入 `output`（避免双写）；无 `O` 时才用 `pty_window`。
+- 交互式 REPL/嵌套 shell 的整段输出按 `pty_window` 记录，见 §7。
+
+## 7. 交互式语义
+
+- **Python REPL / 嵌套 shell 整段一个窗口**：外层 `C`/`D` 之间所有内部命令与回显算同一条记录的输出；不按内部 `print`/`ls` 切分，也不尝试识别内层提示符。
+- `session.exec` 在 5s 内未结束返回 `status=running`（`timed_out=true`），并带回已产生输出；模型用 `read`/`transcript` 继续查询，不伪造完成、不杀进程。
+- **受管子 shell 是独立 `session`**：由 relay 起新 PTY + 事件端点 + token，`parent` 指向父会话；子 shell 有独立 transcript。交互式 relay 必须把子 shell 的显示字节转发到父终端（否则用户看不见），因此父 PTY 的 raw/屏幕会看到这些字节；隔离的是会话、事件与 transcript 归属，不是屏幕显示。交互式 `python` 若由 relay/受管子会话承载，则其内部仍按整段窗口处理。
+
+## 8. 后台隔离
+
+- **这是 P0，不是后置优化**：只要主 PTY 还可能被后台写者写入，`C`/`D` 窗口随时会被污染，退出 drain 与 sync 只能在测试态成立。
+- **不以命令文本识别作为主判据**：正则/字符串匹配 `&`、`Start-Job`、`Start-Process` 会漏掉别名、函数、脚本、`Invoke-Expression`、native 程序自行 fork/daemon 的情况。命令文本最多作 UI 提示，不能决定隔离结果。
+- 主 PTY **只允许前台写者**：后台任务必须在**启动时**落到独立 PTY/pipe + child session（独立事件端点、token、`parent`、`path`）；启动后无法把已继承主 PTY 的字节流重新分流。
+- 判据来自 OS/shell 事实：shell 的 job 生命周期事件、前台进程组（Unix）或 Job Object（Windows）、进程树/句柄事实；命令结束后前台组/Job 仍非空，即存在后台残留写者，必须隔离、终止或显式降级。
+- 父 PTY 不接收**后台任务**的字节；模型经 `session.tree` 查看，用 `read`/`status`/`resources`/`terminate` 管理；受管 child 拥有自己的 transcript。交互式子 shell 是例外：relay 会把显示字节转发到父 PTY，但 child 会话/事件/transcript 仍独立。
+- 无法在启动时隔离的路径（例如前台命令 fork 出继承 PTY 的 daemon）：**必须显式降级或拒绝**，标记为不精确/可能混写，**不做事后过滤**——共享 PTY 下无法按写者拆分字节。
+- 不为隔离引入「每进程一个 PTY」；只按会话边界隔离。
+
+## 9. 失败与降级
+
+| 失败 | 行为 |
+|---|---|
+| `sync_ack` 超时 | 该命令标 `incomplete=true`，不声明 `pty_window` 精确；不用 stdin/命令注入补救 |
+| relay/helper 不可用 | 无屏障则显式标记「degraded/无 barrier」，不声称精确；可退回 `O` 或 `pty_window` 并据实标记 |
+| ConPTY / Unix drain 失败或语义差异 | 显式标记失败范围；Windows 与 Unix 的 drain 语义差异不得互相假设 |
+| 前台命令 fork daemon 且继承 PTY | 显式标记可能混写或拒绝执行，不静默当成功 |
+| 输出截断 / 队列丢弃 | 标 `incomplete=true`；来源仍精确，文本可能不全 |
+
+- `incomplete` 只表示**文本可能缺失**，不改变命令状态与退出码，也不写 `best_effort`。
+- 通道级降级（如无 helper barrier）另用显式标记表达（字段名随协议实现确定），不与 `incomplete` 混为一谈。
+- 任何降级都必须进入模型可见的工具输出与 UI，不得只弹 UI。
+
+## 10. 验收清单
+
+- [ ] 后台不污染主 PTY：`sleep &` / `Start-Job` 的输出只进 child session；无法隔离时显式标记。
+- [ ] 子 shell 独立：child 有独立 session/transcript；交互式 relay 允许把显示转发到父终端，但后台任务不转发。
+- [ ] `python -c "print('hello')"`：终端与 transcript `output` 均为 `hello`，无 prompt/回显混入。
+- [ ] Python REPL：5s 后 `exec` 返回 running，`read` 可查；`exit` 后整段 REPL 归一条命令，内部 `print` 不单独成条。
+- [ ] history 不变：多次 `exec` 后宿主 history 条数不变；Tab 补全不受影响。
+- [ ] 无同步回显：`sync`/`sync_ack` 不产生可见字节。
+- [ ] 退出尾部不丢：大量输出后立即退出的进程，尾部输出完整出现在 transcript。
+- [ ] 来源标记：纯 `O` 命令 `incomplete=false`；纯前台外部命令 `source=pty_window` 且窗口正确；混合命令 `incomplete=true`。
+- [ ] SSH / ConPTY 路径有 barrier；做不到时显式 degraded，不静默当精确。
+
+## 11. 分阶段
+
+| 阶段 | 内容 |
+|---|---|
+| P0 后台隔离 | 识别 `&`/Start-Job/Start-Process/daemon，起独立 child session；无法隔离显式标记；模型可 tree/read/status/terminate。先做显式后台入口，再做 daemon 兜底 |
+| P1 输出完整性 | `Exited` → `exit_pending` → drain/EOF/close → `mark_exited`；不再提前 break 丢尾部输出 |
+| P2 同步协议 | 事件通道双向 `sync`/`sync_ack`，token 同源；host 两处屏障、service 侧 barrier/drain 与游标记录；超时显式降级 |
+| P3 `pty_window` | 无 `O` 时按 `[C_cursor, D_cursor)` 收 PTY 输出并标 `source=pty_window`；有 `O` 时忽略避免双写；混合/截断标 `incomplete` |
+| P4 Web 会话树 | 左栏按 `depth` 折叠；点击切换 session；后台 child 作为子节点；Info 的 Transcript 显示命令输出，不恢复 Raw；native/child 无 transcript 时明确提示 |
+
+## 12. 风险
+
+- **ConPTY / Unix drain 语义不同**：Windows ConPTY 的关闭与刷新时机、Unix `read` 返回 EOF 的时机不一致；屏障与终态判定需按平台分别取证，不能互相假设。
+- **前台命令 fork daemon 并继承 PTY**：窗口会被后台写入污染；必须在启动时隔离或显式拒绝，事后无法拆分。
+- **同步阻塞影响交互延迟**：`sync` 往返是有延迟的；drain 必须有限界，超时只能显式降级，不能阻塞整个会话。
+- **进程级 PTY 破坏 job control**：为「精确」给每个进程单独 PTY 会破坏 `isatty`、`/dev/tty`、前后台切换；不做，只按会话边界隔离。
+- **协议未冻结**：`sync`/`sync_ack`、`pty_window`、degraded 标记等字段实现前不写入 `PROTOCOL.md`；本文件与实现同批并入协议。

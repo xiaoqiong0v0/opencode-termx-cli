@@ -1,5 +1,8 @@
 # 宿主输出事件（O）与模型输出
 
+> **目标态**：本文描述的是**当前实现**。命令级输出精准化的目标契约见 [OUTPUT_PRECISION](OUTPUT_PRECISION.md)。
+> 其中「`D` 后 5s 迟到窗」与「无 `O` 时用 PTY 兜底并靠静默/宽限归因」属于**过渡实现**，目标由 `sync`/`sync_ack` 双向屏障 + `C`/`D` 两侧 drain + `pty_window` 来源标记替代；本文其余已实现行为的描述仍然有效。
+
 ## 目标
 
 普通命令的输入/输出必须与 xterm 显示解耦：transcript 不再等待 ConPTY 渲染/PTY 尾段，也不使用 OSC、token、sleep 或字符匹配。

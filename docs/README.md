@@ -14,6 +14,7 @@
 - [FRAMEWORK_REDESIGN](design/FRAMEWORK_REDESIGN.md)：Runtime、分发、协议演进方案。
 - [ADAPTER](design/ADAPTER.md)：opencode 工具到 RPC 的映射与事件通知。
 - [HOST_OUTPUT_EVENTS](design/HOST_OUTPUT_EVENTS.md)：pwsh 宿主 O 输出事件、PTY 显示分流与模型输出。
+- [OUTPUT_PRECISION](design/OUTPUT_PRECISION.md)：命令级输出精准化（设计，待实现）——`O`/`pty_window` 来源与 `source` 可信度、`sync` 双向屏障、`C`/`D` 两侧 drain、退出完整性、后台隔离与降级标记。
 
 ## 过程
 
