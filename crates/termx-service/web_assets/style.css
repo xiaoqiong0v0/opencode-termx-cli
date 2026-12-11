@@ -8,6 +8,13 @@
   --muted: #8a93a3;
   --accent: #5aa9ff;
   --danger: #ff6b6b;
+  --state-created: #9aa4b2;
+  --state-running: #4cc38a;
+  --state-waiting: #e3b341;
+  --state-exited: #8b949e;
+  --state-interrupted: #f0883e;
+  --state-error: #ff7b72;
+  --state-unknown: #8a93a3;
 }
 
 * {
@@ -107,6 +114,7 @@ h2 {
   text-align: left;
   padding: 8px 10px;
   border: 1px solid transparent;
+  border-left-width: 3px;
   border-radius: 6px;
   background: transparent;
   color: var(--text);
@@ -123,11 +131,89 @@ h2 {
   background: rgb(90 169 255 / 12%);
 }
 
+.session-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.session-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .session-meta {
   display: block;
   color: var(--muted);
   font-size: 12px;
   margin-top: 2px;
+}
+
+/* 状态徽标：圆点 + 文本，颜色之外仍有文字可读。 */
+.state-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  color: var(--state-unknown);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.state-badge::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.state-badge[data-state="created"] {
+  color: var(--state-created);
+}
+
+.state-badge[data-state="running"] {
+  color: var(--state-running);
+}
+
+.state-badge[data-state="waiting_input"] {
+  color: var(--state-waiting);
+}
+
+.state-badge[data-state="exited"] {
+  color: var(--state-exited);
+}
+
+.state-badge[data-state="interrupted"] {
+  color: var(--state-interrupted);
+}
+
+.state-badge[data-state="error"] {
+  color: var(--state-error);
+}
+
+/* 选中会话按钮左侧状态色条，列表里也能快速扫到。 */
+.session-list button[data-state="running"] {
+  border-left-color: var(--state-running);
+}
+
+.session-list button[data-state="waiting_input"] {
+  border-left-color: var(--state-waiting);
+}
+
+.session-list button[data-state="error"] {
+  border-left-color: var(--state-error);
+}
+
+.session-list button[data-state="interrupted"] {
+  border-left-color: var(--state-interrupted);
 }
 
 .terminal-pane {
@@ -136,12 +222,33 @@ h2 {
   overflow: hidden;
 }
 
-.pane-tabs {
+.pane-head {
   flex: 0 0 auto;
   display: flex;
-  gap: 4px;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 4px 8px;
   padding: 6px 8px 0;
   border-bottom: 1px solid var(--border);
+}
+
+.pane-tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.pane-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: auto;
+  padding-bottom: 6px;
+}
+
+.pane-tools button {
+  padding: 4px 8px;
+  font-size: 12px;
 }
 
 .pane-tab {
@@ -266,6 +373,31 @@ h2 {
   text-overflow: ellipsis;
 }
 
+/* 状态栏与选中会话状态同色（文字中已含 state，非仅靠颜色）。 */
+.status-bar[data-state="created"] {
+  color: var(--state-created);
+}
+
+.status-bar[data-state="running"] {
+  color: var(--state-running);
+}
+
+.status-bar[data-state="waiting_input"] {
+  color: var(--state-waiting);
+}
+
+.status-bar[data-state="exited"] {
+  color: var(--state-exited);
+}
+
+.status-bar[data-state="interrupted"] {
+  color: var(--state-interrupted);
+}
+
+.status-bar[data-state="error"] {
+  color: var(--state-error);
+}
+
 .hint {
   flex: 0 0 auto;
   color: var(--muted);
@@ -296,15 +428,50 @@ button.danger {
 
 .message {
   flex: 0 0 auto;
-  min-height: 1.5em;
   margin: 0;
-  padding: 0 10px 6px;
   color: var(--danger);
   font-size: 12px;
 }
 
+.message.error {
+  color: var(--danger);
+}
+
 .message.notice {
-  color: var(--muted);
+  color: var(--accent);
+}
+
+/* 主提示条：参与纵向布局、不覆盖终端，可关闭。 */
+.message-bar {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  background: rgb(255 107 107 / 10%);
+}
+
+.message-bar.notice {
+  background: rgb(90 169 255 / 10%);
+}
+
+.message-bar.hidden {
+  display: none;
+}
+
+.message-text {
+  flex: 1 1 auto;
+  word-break: break-word;
+}
+
+.message-close {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1.2;
 }
 
 .sessions-head {
@@ -434,13 +601,31 @@ button.danger {
   padding: 0;
 }
 
+/* 侧栏折叠：终端独占空间。 */
+.layout.sidebar-collapsed {
+  grid-template-columns: 1fr;
+}
+
+.layout.sidebar-collapsed .sessions {
+  display: none;
+}
+
 @media (max-width: 720px) {
   .layout {
     grid-template-columns: 1fr;
     grid-template-rows: minmax(100px, 24vh) 1fr;
   }
 
+  .layout.sidebar-collapsed {
+    grid-template-rows: 1fr;
+  }
+
   .hint {
     display: none;
+  }
+
+  .topbar,
+  .top-actions {
+    flex-wrap: wrap;
   }
 }

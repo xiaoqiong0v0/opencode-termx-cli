@@ -6,6 +6,9 @@
   const TREE_INTERVAL_MS = 2000;
   const INFO_INTERVAL_MS = 2000;
   const FONT_SIZE = 13;
+  const FONT_MIN = 10;
+  const FONT_MAX = 20;
+  const MESSAGE_DEDUPE_MS = 3000;
   const FONT_FAMILY =
     '"Cascadia Mono", Consolas, "Courier New", monospace';
   const MIN_COLS = 2;
@@ -19,12 +22,20 @@
   const DEFAULT_SSH_CMD = "/usr/local/bin/termx-pwsh";
 
   const els = {
+    layout: document.querySelector(".layout"),
     list: document.getElementById("session-list"),
     treeEmpty: document.getElementById("tree-empty"),
     terminal: document.getElementById("terminal"),
     statusBar: document.getElementById("status-bar"),
     hint: document.getElementById("hint"),
     message: document.getElementById("message"),
+    messageText: document.getElementById("message-text"),
+    messageClose: document.getElementById("message-close"),
+    sidebarToggle: document.getElementById("sidebar-toggle"),
+    fontDec: document.getElementById("font-dec"),
+    fontInc: document.getElementById("font-inc"),
+    fit: document.getElementById("fit"),
+    clear: document.getElementById("clear"),
     refresh: document.getElementById("refresh"),
     logout: document.getElementById("logout"),
     terminate: document.getElementById("terminate"),
@@ -78,7 +89,9 @@
   });
   term.open(els.terminal);
 
-  const cell = measureCell();
+  let fontSize = FONT_SIZE;
+  let cell = measureCell();
+  let sidebarVisible = true;
   let sessions = [];
   let selected = null;
   let cursor = 0;
@@ -91,19 +104,35 @@
   let fitScheduled = false;
   let activeTab = "terminal";
   let infoBusy = false;
+  let messageDedupe = null;
 
   /** 用 canvas 量一个等宽字符，供无 fit addon 时估算行列。 */
   function measureCell() {
     const context = document.createElement("canvas").getContext("2d");
     if (!context) {
-      return { width: FONT_SIZE * 0.6, height: Math.ceil(FONT_SIZE * 1.3) };
+      return { width: fontSize * 0.6, height: Math.ceil(fontSize * 1.3) };
     }
-    context.font = `${FONT_SIZE}px ${FONT_FAMILY}`;
+    context.font = `${fontSize}px ${FONT_FAMILY}`;
     const width = context.measureText("W").width;
     return {
-      width: width > 0 ? width : FONT_SIZE * 0.6,
-      height: Math.ceil(FONT_SIZE * 1.3),
+      width: width > 0 ? width : fontSize * 0.6,
+      height: Math.ceil(fontSize * 1.3),
     };
+  }
+
+  /** 会话生命周期状态集合；未知值回退到 `unknown`。 */
+  const SESSION_STATES = new Set([
+    "created",
+    "running",
+    "waiting_input",
+    "exited",
+    "interrupted",
+    "error",
+  ]);
+
+  function stateKey(state) {
+    const key = String(state || "");
+    return SESSION_STATES.has(key) ? key : "unknown";
   }
 
   function clamp(value, min, max) {
@@ -115,18 +144,39 @@
   }
 
   function clearMessage() {
-    els.message.textContent = "";
-    els.message.classList.remove("notice");
+    els.messageText.textContent = "";
+    els.message.classList.remove("notice", "error");
+    els.message.classList.add("hidden");
+  }
+
+  /** 统一渲染提示条；`dedupeMs > 0` 时同文本在窗口内只显示一次。 */
+  function presentMessage(text, kind, dedupeMs) {
+    const now = Date.now();
+    if (
+      dedupeMs > 0 &&
+      messageDedupe &&
+      messageDedupe.text === text &&
+      now - messageDedupe.at < dedupeMs
+    ) {
+      return;
+    }
+    messageDedupe = { text, at: now };
+    els.messageText.textContent = text;
+    els.message.classList.toggle("notice", kind === "notice");
+    els.message.classList.toggle("error", kind === "error");
+    els.message.classList.remove("hidden");
   }
 
   function showError(error) {
-    els.message.classList.remove("notice");
-    els.message.textContent = String((error && error.message) || error);
+    presentMessage(
+      String((error && error.message) || error),
+      "error",
+      MESSAGE_DEDUPE_MS,
+    );
   }
 
   function showNotice(text) {
-    els.message.classList.add("notice");
-    els.message.textContent = text;
+    presentMessage(String(text), "notice", 0);
   }
 
   async function request(path, init) {
@@ -169,12 +219,14 @@
     const entry = selectedEntry();
     if (!entry) {
       els.statusBar.textContent = "未选择会话 / No session selected";
+      delete els.statusBar.dataset.state;
       return;
     }
     const runtime = (entry.runtime && entry.runtime.id) || "native";
     els.statusBar.textContent =
       `${entry.path} · state=${entry.state} · tty=${entry.tty} · ` +
       `runtime=${runtime} · depth=${entry.depth} · cursor=${cursor}`;
+    els.statusBar.dataset.state = stateKey(entry.state);
   }
 
   /** 字节数同时给出原始值与 MiB，避免大数字难读。 */
@@ -342,19 +394,33 @@
       const item = document.createElement("li");
       const button = document.createElement("button");
       button.type = "button";
-      button.className = entry.session_id === selected ? "selected" : "";
+      const isSelected = entry.session_id === selected;
+      button.className = isSelected ? "selected" : "";
+      const state = stateKey(entry.state);
+      button.dataset.state = state;
+      button.title = `${entry.path} · ${state}`;
+      if (isSelected) {
+        button.setAttribute("aria-current", "true");
+      }
 
+      // 头部：路径 + 状态徽标（带文字，不仅靠颜色区分）。
+      const head = document.createElement("span");
+      head.className = "session-head";
       const path = document.createElement("span");
+      path.className = "session-path";
       path.textContent = entry.path;
+      const badge = document.createElement("span");
+      badge.className = "state-badge";
+      badge.dataset.state = state;
+      badge.textContent = state;
+      head.append(path, badge);
 
       const meta = document.createElement("span");
       meta.className = "session-meta";
       const runtime = (entry.runtime && entry.runtime.id) || "native";
-      meta.textContent =
-        `state=${entry.state} · tty=${entry.tty} · ` +
-        `runtime=${runtime} · depth=${entry.depth}`;
+      meta.textContent = `tty=${entry.tty} · runtime=${runtime} · depth=${entry.depth}`;
 
-      button.append(path, meta);
+      button.append(head, meta);
       button.addEventListener("click", () => selectSession(entry.session_id));
       item.append(button);
       els.list.append(item);
@@ -395,6 +461,37 @@
       fitScheduled = false;
       fitTerminal();
     });
+  }
+
+  /** 同步字号按钮的可用态。 */
+  function updateFontButtons() {
+    els.fontDec.disabled = fontSize <= FONT_MIN;
+    els.fontInc.disabled = fontSize >= FONT_MAX;
+  }
+
+  /** 调整字号：更新 xterm 选项、重算单元格并同步后端行列。 */
+  function setFontSize(next) {
+    const size = clamp(next, FONT_MIN, FONT_MAX);
+    if (size === fontSize) {
+      return;
+    }
+    fontSize = size;
+    term.options.fontSize = size;
+    cell = measureCell();
+    const estimated = estimateSize();
+    if (estimated) {
+      // 行列变化时 xterm 的 onResize 会同步后端；未变化则无需 resize。
+      term.resize(estimated.cols, estimated.rows);
+    }
+    updateFontButtons();
+  }
+
+  /** 侧栏显隐；切换后重新适配终端。 */
+  function setSidebarVisible(visible) {
+    sidebarVisible = visible;
+    els.layout.classList.toggle("sidebar-collapsed", !visible);
+    els.sidebarToggle.setAttribute("aria-expanded", String(visible));
+    scheduleFit();
   }
 
   function applyResize(session, cols, rows) {
@@ -708,7 +805,9 @@
     try {
       params = buildCreateParams();
     } catch (error) {
-      els.createError.textContent = String((error && error.message) || error);
+      const text = String((error && error.message) || error);
+      els.createError.textContent = text;
+      showError(text);
       return;
     }
     els.createSubmit.disabled = true;
@@ -722,13 +821,33 @@
       }
       showNotice("已创建 / Created");
     } catch (error) {
-      els.createError.textContent = String((error && error.message) || error);
+      const text = String((error && error.message) || error);
+      els.createError.textContent = text;
+      showError(text);
     } finally {
       els.createSubmit.disabled = false;
     }
   }
 
   els.terminate.addEventListener("click", terminateSelected);
+  els.messageClose.addEventListener("click", clearMessage);
+  els.sidebarToggle.addEventListener("click", () => {
+    setSidebarVisible(!sidebarVisible);
+  });
+  els.fontDec.addEventListener("click", () => setFontSize(fontSize - 1));
+  els.fontInc.addEventListener("click", () => setFontSize(fontSize + 1));
+  els.fit.addEventListener("click", () => {
+    fitTerminal();
+    if (activeTab === "terminal") {
+      term.focus();
+    }
+  });
+  els.clear.addEventListener("click", () => {
+    term.clear();
+    if (activeTab === "terminal") {
+      term.focus();
+    }
+  });
   els.tabTerminal.addEventListener("click", () => setActiveTab("terminal"));
   els.tabInfo.addEventListener("click", () => setActiveTab("info"));
   els.refresh.addEventListener("click", () => {
@@ -762,6 +881,10 @@
 
   const observer = new ResizeObserver(scheduleFit);
   observer.observe(els.terminal);
+
+  updateFontButtons();
+  // 窄屏默认收起侧栏，避免挤占终端；宽屏保持展开。
+  setSidebarVisible(!window.matchMedia("(max-width: 720px)").matches);
 
   loadTree();
   window.setInterval(loadTree, TREE_INTERVAL_MS);

@@ -11,44 +11,112 @@
     <header class="topbar">
       <h1>termx <span class="muted">本机终端 / Local Terminal</span></h1>
       <div class="top-actions">
-        <button id="refresh" type="button">刷新 / Refresh</button>
-        <button id="logout" type="button">退出 / Logout</button>
-        <button id="terminate" type="button" class="danger" disabled>
+        <button
+          id="sidebar-toggle"
+          type="button"
+          aria-expanded="true"
+          aria-controls="session-panel"
+          title="显示或隐藏会话侧栏 / Toggle sessions sidebar"
+          aria-label="显示或隐藏会话侧栏 / Toggle sessions sidebar"
+        >
+          侧栏 / Sidebar
+        </button>
+        <button id="refresh" type="button" title="刷新会话树 / Refresh sessions" aria-label="刷新会话树 / Refresh sessions">
+          刷新 / Refresh
+        </button>
+        <button id="logout" type="button" title="退出登录 / Log out" aria-label="退出登录 / Log out">
+          退出 / Logout
+        </button>
+        <button
+          id="terminate"
+          type="button"
+          class="danger"
+          disabled
+          title="终止选中会话 / Terminate selected session"
+          aria-label="终止选中会话 / Terminate selected session"
+        >
           终止 / Terminate
         </button>
       </div>
     </header>
 
     <main class="layout">
-      <aside class="sessions">
+      <aside id="session-panel" class="sessions">
         <div class="sessions-head">
           <h2>会话 / Sessions</h2>
-          <button id="create-open" type="button">新建 / New</button>
+          <button
+            id="create-open"
+            type="button"
+            title="新建会话 / New session"
+            aria-label="新建会话 / New session"
+          >
+            新建 / New
+          </button>
         </div>
         <ul id="session-list" class="session-list"></ul>
         <p id="tree-empty" class="muted hidden">暂无会话 / No sessions</p>
       </aside>
 
       <section class="terminal-pane">
-        <div class="pane-tabs" role="tablist">
-          <button
-            id="tab-terminal"
-            class="pane-tab active"
-            type="button"
-            role="tab"
-            aria-selected="true"
-          >
-            终端 / Terminal
-          </button>
-          <button
-            id="tab-info"
-            class="pane-tab"
-            type="button"
-            role="tab"
-            aria-selected="false"
-          >
-            信息 / Info
-          </button>
+        <div class="pane-head">
+          <div class="pane-tabs" role="tablist">
+            <button
+              id="tab-terminal"
+              class="pane-tab active"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              title="显示终端 / Show terminal"
+              aria-label="显示终端 / Show terminal"
+            >
+              终端 / Terminal
+            </button>
+            <button
+              id="tab-info"
+              class="pane-tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              title="显示会话信息 / Show session info"
+              aria-label="显示会话信息 / Show session info"
+            >
+              信息 / Info
+            </button>
+          </div>
+          <div class="pane-tools" role="toolbar" aria-label="终端控制 / Terminal controls">
+            <button
+              id="font-dec"
+              type="button"
+              title="缩小字体 / Decrease font size"
+              aria-label="缩小字体 / Decrease font size"
+            >
+              A-
+            </button>
+            <button
+              id="font-inc"
+              type="button"
+              title="放大字体 / Increase font size"
+              aria-label="放大字体 / Increase font size"
+            >
+              A+
+            </button>
+            <button
+              id="fit"
+              type="button"
+              title="按容器适配行列 / Fit terminal to container"
+              aria-label="按容器适配行列 / Fit terminal to container"
+            >
+              适配 / Fit
+            </button>
+            <button
+              id="clear"
+              type="button"
+              title="清屏（不影响后端缓冲）/ Clear screen without touching server buffer"
+              aria-label="清屏（不影响后端缓冲）/ Clear screen without touching server buffer"
+            >
+              清屏 / Clear
+            </button>
+          </div>
         </div>
         <div id="terminal-view" class="pane-view terminal-view">
           <div id="terminal" class="terminal" aria-label="terminal"></div>
@@ -72,7 +140,18 @@
           <span id="status-bar" class="status-bar">未选择会话 / No session selected</span>
           <span id="hint" class="hint">直接键入并回车 / Type directly; Enter sends</span>
         </div>
-        <p id="message" class="message" role="status"></p>
+        <div id="message" class="message message-bar hidden" role="status" aria-live="polite">
+          <span id="message-text" class="message-text"></span>
+          <button
+            id="message-close"
+            type="button"
+            class="message-close"
+            title="关闭提示 / Dismiss message"
+            aria-label="关闭提示 / Dismiss message"
+          >
+            ×
+          </button>
+        </div>
       </section>
     </main>
 
@@ -189,8 +268,22 @@
 
         <p id="create-error" class="message" role="alert"></p>
         <div class="create-actions">
-          <button id="create-submit" type="submit">创建 / Create</button>
-          <button id="create-cancel" type="button">取消 / Cancel</button>
+          <button
+            id="create-submit"
+            type="submit"
+            title="创建会话 / Create session"
+            aria-label="创建会话 / Create session"
+          >
+            创建 / Create
+          </button>
+          <button
+            id="create-cancel"
+            type="button"
+            title="取消创建 / Cancel"
+            aria-label="取消创建 / Cancel"
+          >
+            取消 / Cancel
+          </button>
         </div>
       </form>
     </div>
