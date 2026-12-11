@@ -2,13 +2,19 @@
 //!
 //! 所有等待都有 5s 上限；端口先绑定 `:0` 取空闲值再释放，避免固定端口冲突。
 
-use std::{fs, net::SocketAddr, time::Duration};
+use std::{
+    fs,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use termx_protocol::{PROTOCOL_VERSION, contract::Response, from_json, to_json};
-use termx_service::{CurrentService, CurrentServiceError, ServiceConfig, TOKEN_FILE_NAME};
+use termx_service::{
+    AUTH_COOKIE_NAME, AuthState, CurrentService, CurrentServiceError, ServiceConfig, TOKEN_FILE_NAME,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -42,14 +48,25 @@ struct TestService {
 }
 
 impl TestService {
-    /// 用随机空闲端口启动带 Web 面板的 service。
+    /// 用随机空闲端口启动带 Web 面板的 service（仅环回、免登录）。
     async fn start_web() -> Self {
+        Self::start_web_with(false, None).await
+    }
+
+    /// 用随机空闲端口启动带 Web 面板的 service，可指定远程绑定与密码。
+    async fn start_web_with(allow_remote: bool, password: Option<&str>) -> Self {
         let dir = tempfile::tempdir().expect("创建临时目录失败");
         let port = free_port();
-        let config = ServiceConfig::new(dir.path().to_path_buf()).with_web_port(port);
+        let config = ServiceConfig::new(dir.path().to_path_buf())
+            .with_web_port(port)
+            .with_web_allow_remote(allow_remote)
+            .with_web_password(password.map(str::to_string));
         let service = CurrentService::bind(config).await.expect("服务绑定失败");
         let addr = service.local_addr();
-        let web_addr = service.web_addr().expect("Web 面板应已绑定");
+        let mut web_addr = service.web_addr().expect("Web 面板应已绑定");
+        if web_addr.ip().is_unspecified() {
+            web_addr.set_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        }
         let token = fs::read_to_string(dir.path().join(TOKEN_FILE_NAME))
             .expect("token 文件缺失")
             .trim()
@@ -119,24 +136,56 @@ fn free_port() -> u16 {
 struct HttpResponse {
     /// 状态码。
     status: u16,
+    /// 响应头（名字小写）。
+    headers: Vec<(String, String)>,
     /// 响应体。
     body: String,
 }
 
-/// 发送一次 HTTP 请求（`Connection: close`，读到 EOF）。
+impl HttpResponse {
+    /// 按名字（大小写不敏感）读取第一个响应头。
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// 发送一次 JSON HTTP 请求（`Connection: close`，读到 EOF）。
 async fn http_request(
     addr: SocketAddr,
     method: &str,
     path: &str,
     body: Option<&str>,
 ) -> HttpResponse {
+    http_request_with(addr, method, path, body, "application/json", &[]).await
+}
+
+/// 发送一次可指定 Content-Type 与额外请求头的 HTTP 请求。
+async fn http_request_with(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+) -> HttpResponse {
     let mut stream = TcpStream::connect(addr).await.expect("连接 Web 面板失败");
     let body = body.unwrap_or("");
-    let request = format!(
+    let mut request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+         Content-Type: {content_type}\r\nContent-Length: {}\r\n",
         body.len()
     );
+    for (name, value) in extra_headers {
+        request.push_str(name);
+        request.push_str(": ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
     stream
         .write_all(request.as_bytes())
         .await
@@ -157,8 +206,15 @@ async fn http_request(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse().ok())
         .expect("缺少 HTTP 状态码");
+    let headers = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        .collect();
     HttpResponse {
         status,
+        headers,
         body: body.to_string(),
     }
 }
@@ -495,16 +551,145 @@ async fn web_disabled_when_port_is_zero() {
     assert!(service.web_addr().is_none(), "web_port=0 时不应绑定 Web");
 }
 
-/// `web_allow_remote=true` 明确失败，不静默降级为仅本机。
+/// `web_allow_remote=true` 但没配置密码：明确报错，不静默降级。
 #[tokio::test]
-async fn web_allow_remote_is_explicit_error() {
+async fn web_remote_without_password_is_explicit_error() {
     let dir = tempfile::tempdir().expect("创建临时目录失败");
     let config = ServiceConfig::new(dir.path().to_path_buf())
         .with_web_port(free_port())
         .with_web_allow_remote(true);
     let result = CurrentService::bind(config).await;
     assert!(
-        matches!(result, Err(CurrentServiceError::WebRemoteUnsupported)),
-        "远程 Web 应明确报错"
+        matches!(
+            result,
+            Err(CurrentServiceError::WebRemotePasswordRequired)
+        ),
+        "远程 Web 缺少密码应明确报错"
+    );
+}
+
+/// 远程模式：登录页、常量时间密码校验、session Cookie 与退出。
+#[tokio::test]
+async fn web_remote_login_sets_cookie_and_logout_clears_it() {
+    const PASSWORD: &str = "s3cret";
+    let mut service = TestService::start_web_with(true, Some(PASSWORD)).await;
+    let addr = service.web_addr;
+
+    // 环回来源仍免登录。
+    let tree = http_request(addr, "GET", "/api/tree", None).await;
+    assert_eq!(tree.status, 200, "环回应免登录: {}", tree.body);
+
+    let login = http_request(addr, "GET", "/login", None).await;
+    assert_eq!(login.status, 200, "登录页应可访问: {}", login.body);
+    assert!(
+        login.body.contains("name=\"password\""),
+        "登录页应包含密码表单"
+    );
+
+    let wrong = http_request_with(
+        addr,
+        "POST",
+        "/login",
+        Some("password=wrong"),
+        "application/x-www-form-urlencoded",
+        &[],
+    )
+    .await;
+    assert_eq!(wrong.status, 401, "错误密码应 401: {}", wrong.body);
+    assert!(
+        wrong.header("set-cookie").is_none(),
+        "失败登录不应设置 Cookie"
+    );
+
+    let ok = http_request_with(
+        addr,
+        "POST",
+        "/login",
+        Some(&format!("password={PASSWORD}")),
+        "application/x-www-form-urlencoded",
+        &[],
+    )
+    .await;
+    assert!(
+        matches!(ok.status, 200 | 303),
+        "正确密码应成功: {}",
+        ok.status
+    );
+    let set_cookie = ok.header("set-cookie").expect("登录成功应设置 Cookie");
+    assert!(set_cookie.starts_with(&format!("{AUTH_COOKIE_NAME}=")));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(set_cookie.contains("Path=/"));
+    let token = set_cookie
+        .split(';')
+        .next()
+        .expect("Cookie 缺少键值")
+        .trim_start_matches(&format!("{AUTH_COOKIE_NAME}="))
+        .to_string();
+    assert!(!token.is_empty(), "Cookie token 不应为空");
+    let cookie = format!("{AUTH_COOKIE_NAME}={token}");
+
+    // 携带 Cookie 访问 API。
+    let authed = http_request_with(
+        addr,
+        "GET",
+        "/api/tree",
+        None,
+        "application/json",
+        &[("Cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(authed.status, 200, "带 Cookie 应可访问 API: {}", authed.body);
+
+    // 退出：清 Cookie 并删除 session。
+    let out = http_request_with(
+        addr,
+        "POST",
+        "/logout",
+        Some(""),
+        "application/x-www-form-urlencoded",
+        &[("Cookie", &cookie)],
+    )
+    .await;
+    assert!(matches!(out.status, 200 | 303), "logout 应重定向: {}", out.status);
+    let cleared = out.header("set-cookie").expect("logout 应清 Cookie");
+    assert!(cleared.contains("Max-Age=0"), "logout 清除 Cookie: {cleared}");
+
+    service.stop().await;
+}
+
+/// `AuthState` 纯逻辑：环回免登录，非环回必须持有有效 token。
+#[test]
+fn auth_state_requires_token_for_non_loopback_peers() {
+    let auth = AuthState::new(Some("s3cret".to_string()));
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let remote = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+
+    assert!(auth.authorize(loopback, None), "环回来源免登录");
+    assert!(!auth.authorize(remote, None), "非环回无 Cookie 应拒绝");
+    assert!(
+        !auth.authorize(remote, Some("bogus")),
+        "非环回伪造 token 应拒绝"
+    );
+    assert!(!auth.authorize(remote, Some("")), "空 token 应拒绝");
+
+    let token = auth.login("s3cret").expect("正确密码应签发 token");
+    assert!(auth.authorize(remote, Some(&token)), "有效 token 应通过");
+    assert!(auth.login("wrong").is_none(), "错误密码不应签发 token");
+
+    auth.logout(&token);
+    assert!(
+        !auth.authorize(remote, Some(&token)),
+        "退出后 token 应失效"
+    );
+
+    let disabled = AuthState::new(None);
+    assert!(
+        !disabled.authorize(remote, None),
+        "未配置密码时非环回应拒绝"
+    );
+    assert!(
+        disabled.login("anything").is_none(),
+        "未配置密码时登录不可用"
     );
 }

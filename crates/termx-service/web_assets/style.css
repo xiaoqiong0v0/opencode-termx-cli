@@ -336,6 +336,10 @@ button.danger {
   overflow: auto;
 }
 
+.modal.hidden {
+  display: none;
+}
+
 .create-form {
   display: flex;
   flex-direction: column;

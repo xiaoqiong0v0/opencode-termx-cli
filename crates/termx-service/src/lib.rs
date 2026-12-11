@@ -20,3 +20,4 @@ pub use config::{
     TOKEN_FILE_NAME,
 };
 pub use server_current::{CurrentService, CurrentServiceError};
+pub use web::{AUTH_COOKIE_NAME, AuthState};

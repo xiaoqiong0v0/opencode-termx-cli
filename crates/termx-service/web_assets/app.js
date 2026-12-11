@@ -26,6 +26,7 @@
     hint: document.getElementById("hint"),
     message: document.getElementById("message"),
     refresh: document.getElementById("refresh"),
+    logout: document.getElementById("logout"),
     terminate: document.getElementById("terminate"),
     tabTerminal: document.getElementById("tab-terminal"),
     tabInfo: document.getElementById("tab-info"),
@@ -131,6 +132,10 @@
   async function request(path, init) {
     const response = await fetch(path, init);
     const body = await response.json().catch(() => ({}));
+    if (response.status === 401) {
+      window.location.href = "/login";
+      throw new Error("auth_failed: 请先登录 / login required");
+    }
     if (!response.ok) {
       const detail = (body && body.error) || {};
       const code = detail.code ? `${detail.code}: ` : "";
@@ -729,6 +734,14 @@
   els.refresh.addEventListener("click", () => {
     clearMessage();
     loadTree();
+  });
+  els.logout.addEventListener("click", async () => {
+    try {
+      await fetch("/logout", { method: "POST", credentials: "same-origin" });
+    } catch (_) {
+      // 网络失败也回到登录页，避免停留在无 cookie 的界面。
+    }
+    window.location.href = "/login";
   });
   els.terminal.addEventListener("click", () => term.focus());
   els.createOpen.addEventListener("click", openCreate);

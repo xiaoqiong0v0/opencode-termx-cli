@@ -1,22 +1,32 @@
-//! 本机最小 Web 面板：静态页 + 创建/只读/输入/终止 JSON API。
+//! Web 面板：静态页、登录鉴权与创建/只读/输入/终止 JSON API。
 //!
-//! 只在 `127.0.0.1` 上由 [`crate::CurrentService`] 绑定；浏览器不接触 token，
-//! 所有 RPC 都由本模块直接访问共享状态完成。无 WebSocket/SSE、无外部 CDN。
+//! `web_allow_remote=false` 时只绑定 `127.0.0.1`，本机来源免登录；
+//! `web_allow_remote=true` 时绑定 `0.0.0.0`，非环回来源必须先通过
+//! `/login` 换取内存 session Cookie。浏览器不接触 manager token，所有 RPC
+//! 都由本模块直接访问共享状态完成。无 WebSocket/SSE、无外部 CDN。
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json, Router,
     extract::{
-        Query, State,
+        ConnectInfo, Form, Query, Request, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::{StatusCode, header},
-    response::{IntoResponse, Response},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq as _;
 use termx_protocol::contract::{
     CreateParams, CreateResult, ErrorCode, ReadParams, ReadResult, ResourcesResult, Session,
     SimpleResult, TranscriptResult, TreeResult,
@@ -24,7 +34,7 @@ use termx_protocol::contract::{
 use termx_runtime::RuntimeCatalog;
 
 use crate::{
-    config::RemoteInjectionConfig,
+    config::{RemoteInjectionConfig, generate_token},
     server_current::{
         RpcError, SharedState, web_claim, web_create, web_read, web_resize, web_resources, web_send,
         web_status, web_terminate, web_transcript, web_tree,
@@ -34,11 +44,103 @@ use crate::{
 /// 页面使用的固定输入 lease owner。
 const WEB_OWNER: &str = "web";
 
+/// 登录 Cookie 名。
+pub const AUTH_COOKIE_NAME: &str = "termx_web";
+/// 登录会话有效期（12 小时）。
+const AUTH_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// 登录失败提示；静态文案，不拼接用户输入。
+const LOGIN_ERROR: &str = "密码错误 / invalid password";
+
 const INDEX_HTML: &str = include_str!("../web_assets/index.html");
+const LOGIN_HTML: &str = include_str!("../web_assets/login.html");
 const APP_JS: &str = include_str!("../web_assets/app.js");
 const STYLE_CSS: &str = include_str!("../web_assets/style.css");
 const XTERM_JS: &str = include_str!("../web_assets/xterm.js");
 const XTERM_CSS: &str = include_str!("../web_assets/xterm.css");
+
+/// Web 登录状态：配置密码与内存 session token 表。
+///
+/// session 表只保存 token 与到期时刻，不保存密码或 manager token。
+#[derive(Clone)]
+pub struct AuthState {
+    /// 远程访问所需密码；`None`/空串表示不启用登录（本机免登录）。
+    password: Option<Arc<str>>,
+    /// token -> 到期时刻。
+    sessions: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl AuthState {
+    /// 用配置密码构造鉴权状态；空白密码视为未配置。
+    pub fn new(password: Option<String>) -> Self {
+        let password = password
+            .map(|password| password.trim().to_string())
+            .filter(|password| !password.is_empty())
+            .map(Arc::from);
+        Self {
+            password,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// 是否启用登录（配置了非空密码）。
+    pub fn requires_login(&self) -> bool {
+        self.password.is_some()
+    }
+
+    /// 鉴权纯逻辑：环回来源免登录；非环回来源校验 Cookie token 是否有效。
+    pub fn authorize(&self, peer: IpAddr, cookie: Option<&str>) -> bool {
+        if peer.is_loopback() {
+            return true;
+        }
+        if self.password.is_none() {
+            return false;
+        }
+        let Some(token) = cookie.filter(|value| !value.is_empty()) else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut sessions = self.lock_sessions();
+        // 惰性清理过期 token，避免表随时间无限增长。
+        sessions.retain(|_, expiry| *expiry > now);
+        sessions.contains_key(token)
+    }
+
+    /// 常量时间比较密码；成功时生成新 token 并写入 session 表。
+    pub fn login(&self, password: &str) -> Option<String> {
+        if !self.password_matches(password) {
+            return None;
+        }
+        let now = Instant::now();
+        let token = generate_token();
+        let mut sessions = self.lock_sessions();
+        // 惰性清理过期 token，避免表无限增长。
+        sessions.retain(|_, expiry| *expiry > now);
+        sessions.insert(token.clone(), now + AUTH_TTL);
+        Some(token)
+    }
+
+    /// 删除指定 token（退出登录）。
+    pub fn logout(&self, token: &str) {
+        self.lock_sessions().remove(token);
+    }
+
+    /// 常量时间比较配置密码与用户输入；长度不同直接失败。
+    fn password_matches(&self, provided: &str) -> bool {
+        let Some(expected) = self.password.as_deref() else {
+            return false;
+        };
+        let expected = expected.as_bytes();
+        let provided = provided.as_bytes();
+        expected.len() == provided.len() && bool::from(expected.ct_eq(provided))
+    }
+
+    /// 加锁并容忍 poisoning（内部不使用 panic 作为控制流）。
+    fn lock_sessions(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
 
 /// Web 面板路由与共享状态。
 pub(crate) fn router(
@@ -46,9 +148,12 @@ pub(crate) fn router(
     runtimes: Arc<RuntimeCatalog>,
     known_hosts_path: PathBuf,
     remote_injection: RemoteInjectionConfig,
+    auth: AuthState,
 ) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/login", get(login_page).post(login_submit))
+        .route("/logout", get(logout).post(logout))
         .route("/app.js", get(app_js))
         .route("/style.css", get(style_css))
         .route("/xterm.js", get(xterm_js))
@@ -70,7 +175,9 @@ pub(crate) fn router(
             runtimes,
             known_hosts_path,
             remote_injection,
+            auth: auth.clone(),
         })
+        .layer(middleware::from_fn_with_state(auth, auth_middleware))
 }
 
 /// 路由状态。
@@ -84,6 +191,8 @@ struct WebState {
     known_hosts_path: PathBuf,
     /// 远端注入授权与路径配置。
     remote_injection: RemoteInjectionConfig,
+    /// 登录鉴权状态。
+    auth: AuthState,
 }
 
 /// `GET /api/status` 与 `/api/read` 的定位参数。
@@ -281,6 +390,113 @@ async fn xterm_css() -> impl IntoResponse {
 /// `GET /favicon.ico`：避免浏览器 404。
 async fn favicon() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+/// 鉴权中间件：环回来源直通；非环回来源校验登录 Cookie。
+///
+/// 登录页、退出与 favicon 不受阻；`/api/*` 未登录返回统一 JSON 401，
+/// 其余页面请求重定向到 `/login`。不读取 `X-Forwarded-For` 等可伪造头。
+async fn auth_middleware(
+    State(auth): State<AuthState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    if matches!(path.as_str(), "/login" | "/logout" | "/favicon.ico") {
+        return next.run(request).await;
+    }
+    let cookie = cookie_token(request.headers());
+    if auth.authorize(peer.ip(), cookie.as_deref()) {
+        return next.run(request).await;
+    }
+    if path.starts_with("/api/") {
+        return ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            code: "auth_failed".to_string(),
+            message: "请先登录 / login required".to_string(),
+        }
+        .into_response();
+    }
+    Redirect::to("/login").into_response()
+}
+
+/// `GET /login`：未配置密码时直接回到首页（本机免登录）。
+async fn login_page(State(state): State<WebState>) -> Response {
+    if state.auth.requires_login() {
+        Html(render_login(None)).into_response()
+    } else {
+        Redirect::to("/").into_response()
+    }
+}
+
+/// `POST /login` 表单。
+#[derive(Debug, Deserialize)]
+struct LoginForm {
+    /// 用户输入的登录密码。
+    password: String,
+}
+
+/// `POST /login`：常量时间校验密码，成功写入内存 session 并设 Cookie。
+async fn login_submit(State(state): State<WebState>, Form(form): Form<LoginForm>) -> Response {
+    if !state.auth.requires_login() {
+        return Redirect::to("/").into_response();
+    }
+    let Some(token) = state.auth.login(&form.password) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html(render_login(Some(LOGIN_ERROR))),
+        )
+            .into_response();
+    };
+    let mut response = Redirect::to("/").into_response();
+    if let Ok(value) = HeaderValue::from_str(&session_cookie(&token)) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
+}
+
+/// `GET|POST /logout`：删除 session 并清 Cookie，随后回到登录页。
+async fn logout(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    if let Some(token) = cookie_token(&headers) {
+        state.auth.logout(&token);
+    }
+    let mut response = Redirect::to("/login").into_response();
+    if let Ok(value) = HeaderValue::from_str(&clear_cookie()) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
+}
+
+/// 渲染登录页；`error` 为固定文案，不拼接用户输入。
+fn render_login(error: Option<&str>) -> String {
+    let block = error.map_or_else(String::new, |message| {
+        format!("<p class=\"error\" role=\"alert\">{message}</p>")
+    });
+    LOGIN_HTML.replace("{{ERROR}}", &block)
+}
+
+/// 登录成功后的 Cookie；HTTP 下不设置 `Secure`。
+fn session_cookie(token: &str) -> String {
+    format!("{AUTH_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/")
+}
+
+/// 清除登录 Cookie。
+fn clear_cookie() -> String {
+    format!("{AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+}
+
+/// 手写 `Cookie` 头解析：取指定名字的值，忽略其它 Cookie。
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == AUTH_COOKIE_NAME)
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// `GET /api/tree`。

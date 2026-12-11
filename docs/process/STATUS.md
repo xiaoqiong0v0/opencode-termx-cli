@@ -39,7 +39,7 @@
 
 | 能力 | 问题 |
 |---|---|
-| 本机 Web xterm 面板 | `CurrentService` 在 `web.port>0` 时提供 `127.0.0.1` HTTP 面板：xterm.js + diff 轮询 + send/resize/terminate + 信息 Tab + 新建会话（local/runtime/SSH）；无远程登录/WS |
+| 本机 Web xterm 面板 | `CurrentService` 在 `web.port>0` 时提供 `127.0.0.1` HTTP 面板：xterm.js + diff 轮询 + send/resize/terminate + 信息 Tab + 新建会话（local/runtime/SSH）+ 远程密码登录；无 WS |
 | Windows 受管 `termx-pwsh`（M2） | 代码路径已接：`managed_backend` + `shell_events` + `ManagedTranscript` + service/`CurrentClient`/`termx` CLI 的 `exec/transcript`；真实 patched `termx-pwsh` 已构建并通过 `exec "exit 7"` e2e（`TERMX_TEST_PWSH` 指向 publish/pwsh.exe）；`.tmp` 的原版 7.6.9 不发事件 |
 | 普通 `bash/sh`（本地、SSH、容器） | 无事件源 → 只能是 native：无命令边界/退出码，`exec`/`transcript` 不可用 |
 | `waiting_input` 对非受管程序 | 启发式（前台 pgrp/静默），带 confidence，不是精确事件（本契约：native 不产生该事件，仅 injected 有） |

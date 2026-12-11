@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     future::Future,
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex, MutexGuard,
         mpsc::{Receiver, RecvTimeoutError},
@@ -188,11 +188,11 @@ pub enum CurrentServiceError {
     /// 获取单实例锁时的其它 I/O 失败。
     #[error("获取单实例锁失败 / failed to acquire service lock: {0}")]
     Lock(io::Error),
-    /// 请求了远程 Web，但本轮只实现本机回环面板。
+    /// 请求了远程 Web，但未配置登录密码。
     #[error(
-        "远程 Web 未实现 / remote web is not implemented; set web_allow_remote=false"
+        "远程 Web 需要非空 web_password / remote web requires a non-empty web_password (set TERMX_WEB_PASSWORD)"
     )]
-    WebRemoteUnsupported,
+    WebRemotePasswordRequired,
 }
 
 /// 已绑定的 Web 面板监听器；仅在 `web_port > 0` 时存在。
@@ -201,6 +201,8 @@ struct WebHandle {
     listener: TcpListener,
     /// 实际监听地址。
     addr: SocketAddr,
+    /// 登录鉴权状态。
+    auth: crate::web::AuthState,
 }
 
 /// 从配置目录加载 runtime catalog。
@@ -226,22 +228,46 @@ fn load_runtime_catalog(config: &ServiceConfig) -> Arc<RuntimeCatalog> {
     Arc::new(catalog)
 }
 
-/// 按配置绑定本机 Web 面板监听器。
+/// 按配置绑定 Web 面板监听器。
 ///
-/// `web_port=0` 返回 `None`；`web_allow_remote=true` 明确失败（远程 Web 未实现），
-/// 不静默降级为仅本机。成功时只在 `127.0.0.1` 上监听。
+/// `web_port=0` 返回 `None`。`web_allow_remote=false` 只监听 `127.0.0.1`
+/// （本机免登录）；`web_allow_remote=true` 监听 `0.0.0.0`，且必须配置非空
+/// `web_password`，否则返回 [`CurrentServiceError::WebRemotePasswordRequired`]。
+/// 启动日志只打印地址，不打印密码。
 async fn bind_web(config: &ServiceConfig) -> Result<Option<WebHandle>, CurrentServiceError> {
     if config.web_port == 0 {
         return Ok(None);
     }
-    if config.web_allow_remote {
-        tracing::warn!("web_allow_remote=true 但远程 Web 未实现，拒绝启动 / remote web not implemented");
-        return Err(CurrentServiceError::WebRemoteUnsupported);
-    }
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.web_port)).await?;
+    let (addrinfo, auth) = if config.web_allow_remote {
+        let Some(password) = config
+            .web_password
+            .as_deref()
+            .map(str::trim)
+            .filter(|password| !password.is_empty())
+        else {
+            tracing::warn!(
+                "web_allow_remote=true 但未配置 TERMX_WEB_PASSWORD，拒绝启动 / remote web requires a password"
+            );
+            return Err(CurrentServiceError::WebRemotePasswordRequired);
+        };
+        (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.web_port),
+            crate::web::AuthState::new(Some(password.to_string())),
+        )
+    } else {
+        (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config.web_port),
+            crate::web::AuthState::new(config.web_password.clone()),
+        )
+    };
+    let listener = TcpListener::bind(addrinfo).await?;
     let addr = listener.local_addr()?;
-    tracing::info!(%addr, "Web 面板已绑定 / web panel bound");
-    Ok(Some(WebHandle { listener, addr }))
+    tracing::info!(%addr, remote = config.web_allow_remote, "Web 面板已绑定 / web panel bound");
+    Ok(Some(WebHandle {
+        listener,
+        addr,
+        auth,
+    }))
 }
 
 /// 新 service：绑定环回 TCP，按行 JSON 处理 `termx/1` 请求。
@@ -354,9 +380,14 @@ impl CurrentService {
                 Arc::clone(&runtimes),
                 known_hosts_path.clone(),
                 remote_injection.clone(),
+                web.auth,
             );
             tokio::spawn(async move {
-                let served = axum::serve(web.listener, router).with_graceful_shutdown(async {
+                let served = axum::serve(
+                    web.listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async {
                     let _ = web_stop_rx.await;
                 });
                 if let Err(error) = served.await {
