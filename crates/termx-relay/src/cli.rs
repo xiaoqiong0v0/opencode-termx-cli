@@ -31,6 +31,12 @@ pub struct Cli {
     /// child 继承的受管 runtime；缺省读 `TERMX_RUNTIME_ID`。
     #[arg(long, value_name = "ID")]
     runtime: Option<String>,
+    /// 强制 native child，忽略 `TERMX_RUNTIME_ID`（后台包装用）。
+    #[arg(long)]
+    native: bool,
+    /// 当次解除资源硬上限（仅受管 host 的受控包装使用）。
+    #[arg(long)]
+    allow_resource: bool,
     /// 新会话 path 段（缺省由 service 决定）。
     #[arg(long, value_name = "NAME")]
     name: Option<String>,
@@ -66,6 +72,8 @@ pub struct RelayArgs {
     pub cwd: PathBuf,
     /// 后台 detach 模式：不启用 raw mode、不建输入连接、不转发 `Output`。
     pub detach: bool,
+    /// 当次解除资源硬上限。
+    pub allow_resource: bool,
     /// 可执行程序。
     pub program: String,
     /// 程序参数。
@@ -108,10 +116,13 @@ impl Cli {
             .parent
             .or_else(|| non_empty_env(SESSION_ID_ENV))
             .ok_or(CliError::MissingParent(SESSION_ID_ENV))?;
-        let runtime = self
-            .runtime
-            .or_else(|| non_empty_env(RUNTIME_ID_ENV))
-            .filter(|value| !value.trim().is_empty());
+        let runtime = if self.native {
+            None
+        } else {
+            self.runtime
+                .or_else(|| non_empty_env(RUNTIME_ID_ENV))
+                .filter(|value| !value.trim().is_empty())
+        };
         let cwd = match self.cwd {
             Some(cwd) => cwd,
             None => env::current_dir().map_err(|error| CliError::CurrentDir(error.to_string()))?,
@@ -124,6 +135,7 @@ impl Cli {
             name: self.name,
             cwd,
             detach: self.detach,
+            allow_resource: self.allow_resource,
             program,
             args,
         })
@@ -164,9 +176,11 @@ mod tests {
             config_dir: Some(PathBuf::from("cfg")),
             parent: Some("parent-id".to_string()),
             runtime: None,
+            native: false,
             name: Some("child".to_string()),
             cwd: Some(PathBuf::from("work")),
             detach: false,
+            allow_resource: false,
             program: vec![OsString::from("sh"), OsString::from("-c")],
         };
         let args = cli.resolve().expect("应解析成功");

@@ -143,6 +143,7 @@ pub async fn run(args: RelayArgs) -> Result<i32, RelayError> {
         tty: Some(true),
         runtime_id: runtime,
         allow_injection,
+        allow_resource: args.allow_resource.then_some(true),
         cmd: Some(args.program),
         args: Some(args.args),
         cwd: Some(cwd),

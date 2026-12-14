@@ -91,6 +91,7 @@
 - **这是 P0，不是后置优化**：只要主 PTY 还可能被后台写者写入，`C`/`D` 窗口随时会被污染，退出 drain 与 sync 只能在测试态成立。
 - **不以命令文本识别作为主判据**：正则/字符串匹配 `&`、`Start-Job`、`Start-Process` 会漏掉别名、函数、脚本、`Invoke-Expression`、native 程序自行 fork/daemon 的情况。命令文本最多作 UI 提示，不能决定隔离结果。
 - 主 PTY **只允许前台写者**：后台任务必须在**启动时**落到独立 PTY/pipe + child session（独立事件端点、token、`parent`、`path`）；启动后无法把已继承主 PTY 的字节流重新分流。
+- 实测：PowerShell 的 `&` 与 `Start-Job` 输出进入 job，不直接写父 PTY；`Start-Process -NoNewWindow` 会继承父 console，当前由 host 包进 native `termx-relay --detach` child session。
 - 判据来自 OS/shell 事实：shell 的 job 生命周期事件、前台进程组（Unix）或 Job Object（Windows）、进程树/句柄事实；命令结束后前台组/Job 仍非空，即存在后台残留写者，必须隔离、终止或显式降级。
 - 父 PTY 不接收**后台任务**的字节；后台 relay 用 `--detach`：不接管 stdin、不转发 `Output`，只等终态退出码；模型经 `session.tree` 查看，用 `read`/`status`/`resources`/`terminate` 管理。受管 child 拥有自己的 transcript。交互式子 shell 是例外：relay 会把显示字节转发到父 PTY，但 child 会话/事件/transcript 仍独立。
 - 无法在启动时隔离的路径（例如前台命令 fork 出继承 PTY 的 daemon）：**必须显式降级或拒绝**，标记为不精确/可能混写，**不做事后过滤**——共享 PTY 下无法按写者拆分字节。
@@ -112,7 +113,7 @@
 
 ## 10. 验收清单
 
-- [ ] 后台不污染主 PTY：`sleep &` / `Start-Job` 的输出只进 child session；无法隔离时显式标记。
+- [ ] 后台不污染主 PTY：`sleep &` / `Start-Job` 的输出只进 job/child；`Start-Process -NoNewWindow` 的输出只进 child session；无法隔离时显式标记。
 - [ ] 子 shell 独立：child 有独立 session/transcript；交互式 relay 允许把显示转发到父终端，但后台任务不转发。
 - [ ] `python -c "print('hello')"`：终端与 transcript `output` 均为 `hello`，无 prompt/回显混入。
 - [ ] Python REPL：5s 后 `exec` 返回 running，`read` 可查；`exit` 后整段 REPL 归一条命令，内部 `print` 不单独成条。
