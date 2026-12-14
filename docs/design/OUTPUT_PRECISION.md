@@ -127,7 +127,7 @@
 
 | 阶段 | 内容 |
 |---|---|
-| P0 后台隔离 | 识别 `&`/Start-Job/Start-Process/daemon，起独立 child session；无法隔离显式标记；模型可 tree/read/status/terminate。先做显式后台入口，再做 daemon 兜底 |
+| P0 后台隔离（部分实现） | 识别 `&`/Start-Job/Start-Process/daemon，起独立 child session；无法隔离显式标记；模型可 tree/read/status/terminate。已实现 `Start-Process -NoNewWindow` 及内置 `start`/`saps` 别名改写；`-NoNewWindow -PassThru` 保留原命令但标 `incomplete` 并警告；daemon 兜底仍待做 |
 | P1 输出完整性 | `Exited` → `exit_pending` → drain/EOF/close → `mark_exited`；不再提前 break 丢尾部输出 |
 | P2 同步协议（已实现） | 事件通道双向 `sync`/`sync_ack`，token 同源；host 在 C/D 前同步，service 侧 barrier + 等待 Output 已应用；超时由 D 的 `dropped` 显式降级。当前 `pty_window` 以同步后的 C/D 窗口文本记录，C/D 字节 cursor 尚未单独暴露到 `CommandRecord` |
 | P3 `pty_window`（已实现） | 无 `O` 时按 `[C_cursor, D_cursor)` 收 PTY 输出并标 `source=pty_window`；有 `O` 时忽略避免双写；混合/截断标 `incomplete` |
