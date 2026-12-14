@@ -184,7 +184,8 @@ impl ManagedTranscript {
     /// - `O`：base64 解码后追加到当前运行记录；
     /// - `D`：结束当前 / 按 id 匹配的运行记录，写入真实退出码；
     /// - `X`：只撤销 pending，不伪造完成；
-    /// - `A` / `B`：不改变记录。
+    /// - `A` / `B`：不改变记录；
+    /// - `S` / `K`：同步屏障，不改变记录与 revision。
     pub fn apply(&mut self, event: &ShellEvent) -> Option<String> {
         match event.kind {
             ShellEventKind::CommandStart => self.apply_command_start(event),
@@ -197,6 +198,8 @@ impl ManagedTranscript {
                 Some(pending.id)
             }
             ShellEventKind::PromptStart | ShellEventKind::PromptEnd => None,
+            // 同步请求/确认只用于带外屏障，不属于命令记录，也不改变 revision。
+            ShellEventKind::Sync | ShellEventKind::SyncAck => None,
         }
     }
 

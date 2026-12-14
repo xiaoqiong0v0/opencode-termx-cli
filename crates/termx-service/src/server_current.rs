@@ -18,6 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
         mpsc::{Receiver, RecvTimeoutError},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -35,8 +36,8 @@ use termx_core::{
     spawn_managed,
 };
 use termx_proc::{
-    BarrierHandle, DEFAULT_BARRIER_TIMEOUT, OutputStream, ProcError, ProcEvent, PtyConfig,
-    resource_snapshot,
+    BarrierHandle, BarrierReport, DEFAULT_BARRIER_TIMEOUT, OutputStream, ProcError, ProcEvent,
+    PtyConfig, resource_snapshot,
 };
 use termx_protocol::{
     PROTOCOL_VERSION, SshConfig,
@@ -52,7 +53,7 @@ use termx_protocol::{
     from_json, to_json,
 };
 use termx_runtime::{ResolvedRuntime, RuntimeCatalog, RuntimeError, current_arch, current_platform};
-use termx_shell_events::{ShellEvent, ShellEventCancel, ShellEventKind};
+use termx_shell_events::{ShellEvent, ShellEventAck, ShellEventCancel, ShellEventKind};
 use termx_ssh::{SHELL_EVENT_PROGRAMS, SshConnectRequest, SshError, SshSession};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -90,6 +91,10 @@ const TERMINAL_DRAIN: Duration = Duration::from_millis(500);
 const RUN_OUTPUT_LIMIT: usize = RUN_OUTPUT_LIMIT_BYTES as usize;
 /// `session.exec` 轮询命令记录的间隔。
 const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// `S` 屏障在 service 侧排空 PTY 的上限；须小于 host 的 ack 超时。
+const SHELL_SYNC_BARRIER_TIMEOUT: Duration = Duration::from_millis(1000);
+/// `S` 屏障后等待对应 `Output` 已真正应用到 transcript 的上限。
+const SHELL_SYNC_APPLIED_TIMEOUT: Duration = Duration::from_millis(500);
 /// 命令记录运行中状态字符串（与 §8.3 的 `TranscriptStatus` 一致）。
 const STATUS_RUNNING: &str = "running";
 /// 受管 spawn 注入的配置目录变量（host 接入 relay 用，service 权威）。
@@ -119,11 +124,17 @@ struct ManagedPlan {
 
 /// 受管（injected）会话的运行时资源。
 ///
-/// `barrier` 供 `session.exec`（S4b）在 `D` 前排空 PTY 输出；`cancel` 持有事件
-/// 通道的取消/清理句柄，会话终止时显式释放以结束监听与泵线程。
+/// `barrier` 供 `session.exec`（S4b）与 `S` 同步屏障排空 PTY 输出；`applied_output`
+/// 记录 PTY 泵已真正应用的 `Output` 数（对应 `BarrierReport::Drained.output_seq`
+/// 的同一序列）；`ack` 用于把 `S` 的屏障结果回写 host；`cancel` 持有事件通道的
+/// 取消/清理句柄，会话终止时显式释放以结束监听与泵线程。
 struct ManagedResources {
     /// PTY 输出屏障句柄。
     barrier: BarrierHandle,
+    /// 已应用到 transcript 的 `Output` 序号（进程事件通道内的单调序列）。
+    applied_output: Arc<AtomicU64>,
+    /// `S` 同步 ack 句柄。
+    ack: ShellEventAck,
     /// 带外事件通道取消句柄。
     cancel: ShellEventCancel,
 }
@@ -142,7 +153,7 @@ pub(crate) struct Shared {
     tree: SessionTree,
     /// `session_id` -> 进程句柄。
     handles: HashMap<String, Handle>,
-    /// 受管会话的运行时资源（`barrier` / 事件通道取消句柄）。
+    /// 受管会话的运行时资源（`barrier` / ack / 事件通道取消句柄）。
     managed: HashMap<String, ManagedResources>,
     /// `session_id` -> `connection_id` -> 订阅者。
     subscribers: HashMap<String, HashMap<String, Subscriber>>,
@@ -1403,6 +1414,7 @@ impl Conn {
             proc_events,
             shell_events,
             cancel,
+            ack,
             pid: _,
             pgid: _,
             barrier,
@@ -1444,7 +1456,12 @@ impl Conn {
         state.handles.insert(id.clone(), handle);
         state.managed.insert(
             id.clone(),
-            ManagedResources { barrier, cancel },
+            ManagedResources {
+                barrier,
+                applied_output: Arc::new(AtomicU64::new(0)),
+                ack,
+                cancel,
+            },
         );
         broadcast_pending(&mut state, &id);
         drop(state);
@@ -2684,28 +2701,36 @@ fn spawn_shell_pump(shared: SharedState, id: String, events: mpsc::Receiver<Shel
         .spawn(move || shell_pump(shared, id, events));
 }
 
-/// shell 事件泵：`D` 前先排空 PTY 输出，再应用事件并广播。
+/// shell 事件泵：`D` 前先排空 PTY 输出；`S` 先屏障、再等对应输出已应用，然后回 ack。
 ///
-/// 屏障等待有 2s 上限，超时只记录，不阻塞泵；会话终态或通道结束时退出。
+/// 屏障等待有上限，超时只记录，不阻塞泵；会话终态或通道结束时退出。`S`
+/// 只用于同步，不写入 transcript，也不广播为会话事件。
 fn shell_pump(shared: SharedState, id: String, mut events: mpsc::Receiver<ShellEvent>) {
     while let Some(event) = events.blocking_recv() {
-        if event.kind == ShellEventKind::CommandEnd {
-            let barrier = {
-                let state = lock_shared(&shared);
-                state
-                    .managed
-                    .get(&id)
-                    .map(|resources| resources.barrier.clone())
-            };
-            if let Some(barrier) = barrier {
-                if let Err(error) = barrier.barrier(DEFAULT_BARRIER_TIMEOUT) {
-                    tracing::debug!(
-                        %error,
-                        session = %id,
-                        "shell 事件屏障未在时限内排空 / shell event barrier timed out"
-                    );
+        match event.kind {
+            ShellEventKind::Sync => {
+                handle_sync(&shared, &id, &event);
+                continue;
+            }
+            ShellEventKind::CommandEnd => {
+                let barrier = {
+                    let state = lock_shared(&shared);
+                    state
+                        .managed
+                        .get(&id)
+                        .map(|resources| resources.barrier.clone())
+                };
+                if let Some(barrier) = barrier {
+                    if let Err(error) = barrier.barrier(DEFAULT_BARRIER_TIMEOUT) {
+                        tracing::debug!(
+                            %error,
+                            session = %id,
+                            "shell 事件屏障未在时限内排空 / shell event barrier timed out"
+                        );
+                    }
                 }
             }
+            _ => {}
         }
         let now = now_rfc3339();
         let mut state = lock_shared(&shared);
@@ -2720,6 +2745,68 @@ fn shell_pump(shared: SharedState, id: String, mut events: mpsc::Receiver<ShellE
                 );
             }
         }
+    }
+}
+
+/// 处理带外 `S`：克隆屏障与已应用计数后立即释放 `Shared` 锁，再阻塞等待。
+///
+/// 成功或失败都回 `K`；会话资源已释放时不伪造 ack，由 host 侧超时降级。
+fn handle_sync(shared: &SharedState, id: &str, event: &ShellEvent) {
+    let resources = {
+        let state = lock_shared(shared);
+        state.managed.get(id).map(|resources| {
+            (
+                resources.barrier.clone(),
+                Arc::clone(&resources.applied_output),
+                resources.ack.clone(),
+            )
+        })
+    };
+    let Some((barrier, applied, ack)) = resources else {
+        tracing::debug!(session = %id, "sync 到达时会话资源已释放 / sync for released session");
+        return;
+    };
+    let ok = sync_barrier(&barrier, &applied, id);
+    if !ack.ack(event.id.as_deref().unwrap_or_default(), ok) {
+        tracing::debug!(session = %id, "sync ack 未投递 / sync ack not delivered");
+    }
+}
+
+/// `S` 屏障：先排空 PTY，再等对应 `Output` 真正应用到 transcript。
+///
+/// 返回 `false` 表示屏障失败/超时或平台不支持，调用方不得声称精确。
+fn sync_barrier(barrier: &BarrierHandle, applied: &AtomicU64, id: &str) -> bool {
+    let output_seq = match barrier.barrier(SHELL_SYNC_BARRIER_TIMEOUT) {
+        Ok(BarrierReport::Drained { output_seq }) => output_seq,
+        Ok(BarrierReport::Unsupported) => {
+            tracing::debug!(session = %id, "PTY 后端不支持屏障 / PTY backend has no barrier");
+            return false;
+        }
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                session = %id,
+                "sync 屏障失败 / sync barrier failed"
+            );
+            return false;
+        }
+    };
+    let deadline = Instant::now() + SHELL_SYNC_APPLIED_TIMEOUT;
+    loop {
+        let applied_now = applied.load(AtomicOrdering::Acquire);
+        if applied_now >= output_seq {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            tracing::debug!(
+                session = %id,
+                output_seq,
+                applied = applied_now,
+                "等待已应用输出超时 / waiting for applied output timed out"
+            );
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -2743,7 +2830,15 @@ fn apply_event(shared: &SharedState, id: &str, event: ProcEvent) -> bool {
             needs_dsr_reply = scan.windows(4).any(|window| window == b"\x1b[6n");
             let tail_start = scan.len().saturating_sub(3);
             state.dsr_tail.insert(id.to_string(), scan[tail_start..].to_vec());
-            let _ = state.tree.managed_append_pty(id, &data);
+            // 只有真正写入 transcript 的 `Output` 才计入已应用序号；`S`
+            // 屏障据此判定对应输出已 apply，而不只是进了 ProcEvent 队列。
+            if state.tree.managed_append_pty(id, &data).is_ok() {
+                if let Some(resources) = state.managed.get(id) {
+                    resources
+                        .applied_output
+                        .fetch_add(1, AtomicOrdering::Release);
+                }
+            }
             state.tree.append_output(id, &data, &now)
         }
         ProcEvent::Exited(code) => state.tree.mark_exited(id, code, &now),

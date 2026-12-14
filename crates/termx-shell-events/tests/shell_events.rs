@@ -1,44 +1,74 @@
-//! 共享事件通道的传输边界：只 accept 一次、单帧上限。
+//! 共享事件通道的传输边界：只 accept 一次、单帧上限、双向 sync ack。
 
 #![cfg(any(windows, unix))]
 
 use std::time::Duration;
 
-#[cfg(unix)]
-use termx_shell_events::ShellEventKind;
-use termx_shell_events::{MAX_FRAME_BYTES, ShellEventChannel};
+use termx_shell_events::{MAX_FRAME_BYTES, ShellEventChannel, ShellEventKind};
 use tokio::{
-    io::{AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
 };
 
+/// 连接 `channel` 暴露的端点；双向通道可读 `K`。
+#[cfg(windows)]
+type Client = tokio::net::windows::named_pipe::NamedPipeClient;
+
+/// 连接 `channel` 暴露的端点；双向通道可读 `K`。
+#[cfg(unix)]
+type Client = tokio::net::UnixStream;
+
 /// 连接 channel 暴露的端点。
 #[cfg(windows)]
-async fn connect(endpoint: &str) -> Box<dyn AsyncWrite + Unpin + Send> {
+async fn connect(endpoint: &str) -> Client {
     use tokio::net::windows::named_pipe::ClientOptions;
 
     let name = endpoint.strip_prefix("pipe:").expect("pipe 端点");
-    let client = ClientOptions::new()
+    ClientOptions::new()
         .open(format!(r"\\.\pipe\{name}"))
-        .expect("连接 named pipe");
-    Box::new(client)
+        .expect("连接 named pipe")
 }
 
 /// 连接 channel 暴露的端点。
 #[cfg(unix)]
-async fn connect(endpoint: &str) -> Box<dyn AsyncWrite + Unpin + Send> {
+async fn connect(endpoint: &str) -> Client {
     let path = endpoint.strip_prefix("unix:").expect("unix 端点");
-    let stream = tokio::net::UnixStream::connect(path)
+    tokio::net::UnixStream::connect(path)
         .await
-        .expect("连接 Unix socket");
-    Box::new(stream)
+        .expect("连接 Unix socket")
 }
 
 /// 写一行原始文本。
-async fn send_line(stream: &mut Box<dyn AsyncWrite + Unpin + Send>, line: &str) {
+async fn send_line(stream: &mut (impl AsyncWrite + Unpin), line: &str) {
     stream.write_all(line.as_bytes()).await.expect("写帧");
     stream.write_all(b"\n").await.expect("写换行");
     stream.flush().await.expect("flush");
+}
+
+/// 逐字节读取一行（最多 2s），返回去掉 CR/LF 的文本。
+async fn read_line(stream: &mut (impl AsyncRead + Unpin)) -> String {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let read = timeout(Duration::from_secs(2), stream.read(&mut byte))
+            .await
+            .expect("读取 ack 超时")
+            .expect("读取 ack");
+        if read == 0 || byte[0] == b'\n' {
+            break;
+        }
+        if byte[0] != b'\r' {
+            line.push(byte[0]);
+        }
+    }
+    String::from_utf8_lossy(&line).into_owned()
+}
+
+/// 握手并返回已连接的客户端。
+async fn handshake(endpoint: &str, token: &str) -> Client {
+    let mut client = connect(endpoint).await;
+    send_line(&mut client, &format!(r#"{{"v":1,"token":"{token}"}}"#)).await;
+    client
 }
 
 /// 只服务第一条连接；第二条连接不会产生任何事件。
@@ -51,7 +81,7 @@ async fn only_first_connection_is_served() {
     let channel = ShellEventChannel::open().expect("打开通道");
     let endpoint = channel.endpoint().to_string();
     let token = channel.token().to_string();
-    let (mut receiver, _cancel) = channel.split();
+    let (mut receiver, _cancel, _ack) = channel.split();
 
     let mut first = connect(&endpoint).await;
     send_line(&mut first, &format!(r#"{{"v":1,"token":"{token}"}}"#)).await;
@@ -79,7 +109,7 @@ async fn oversized_frame_is_rejected() {
     let channel = ShellEventChannel::open().expect("打开通道");
     let endpoint = channel.endpoint().to_string();
     let token = channel.token().to_string();
-    let (mut receiver, _cancel) = channel.split();
+    let (mut receiver, _cancel, _ack) = channel.split();
 
     let mut stream = connect(&endpoint).await;
     send_line(&mut stream, &format!(r#"{{"v":1,"token":"{token}"}}"#)).await;
@@ -93,4 +123,56 @@ async fn oversized_frame_is_rejected() {
         .await
         .expect("等待断开超时");
     assert!(result.is_none(), "超限帧不应投递事件");
+}
+
+/// 握手 → `S` → service 回 ack → client 收到 `K` code=0。
+#[tokio::test]
+async fn sync_request_is_acknowledged() {
+    let channel = ShellEventChannel::open().expect("打开通道");
+    let endpoint = channel.endpoint().to_string();
+    let token = channel.token().to_string();
+    let (mut receiver, _cancel, ack) = channel.split();
+
+    let mut client = handshake(&endpoint, &token).await;
+    send_line(&mut client, r#"{"v":1,"event":"S","id":"sync-1"}"#).await;
+
+    let event = timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .expect("等待 S 超时")
+        .expect("应收到 S");
+    assert_eq!(event.kind, ShellEventKind::Sync);
+    assert_eq!(event.id.as_deref(), Some("sync-1"));
+
+    assert!(ack.ack("sync-1", true), "ack 应入队");
+    let line = read_line(&mut client).await;
+    let value: serde_json::Value = serde_json::from_str(&line).expect("K 应是合法 JSON");
+    assert_eq!(value["event"], "K");
+    assert_eq!(value["id"], "sync-1");
+    assert_eq!(value["code"], 0);
+}
+
+/// ack 句柄断开（通道关闭/会话释放）后必须回 `K` code=1，绝不伪造成功。
+#[tokio::test]
+async fn sync_ack_disconnect_reports_failure() {
+    let channel = ShellEventChannel::open().expect("打开通道");
+    let endpoint = channel.endpoint().to_string();
+    let token = channel.token().to_string();
+    let (mut receiver, _cancel, ack) = channel.split();
+
+    let mut client = handshake(&endpoint, &token).await;
+    send_line(&mut client, r#"{"v":1,"event":"S","id":"sync-drop"}"#).await;
+
+    let event = timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .expect("等待 S 超时")
+        .expect("应收到 S");
+    assert_eq!(event.kind, ShellEventKind::Sync);
+
+    // 丢弃 ack 句柄，模拟 service 侧资源释放：等待 ack 失败并立即回 K。
+    drop(ack);
+    let line = read_line(&mut client).await;
+    let value: serde_json::Value = serde_json::from_str(&line).expect("K 应是合法 JSON");
+    assert_eq!(value["event"], "K");
+    assert_eq!(value["id"], "sync-drop");
+    assert_eq!(value["code"], 1);
 }

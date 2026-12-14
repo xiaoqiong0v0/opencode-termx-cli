@@ -18,6 +18,10 @@ pub enum ShellEventKind {
     CommandOutput,
     /// 命令取消（`X`）：多行输入未执行，撤销 `terminal.send` 留下的 pending 记录。
     CommandAbort,
+    /// 同步请求（`S`）：host 在 `C`/`D` 前的带外屏障，`id` 为单会话内唯一的同步 id。
+    Sync,
+    /// 同步确认（`K`）：service 在屏障与应用完成后回写，`code` 0 成功、1 失败。
+    SyncAck,
 }
 
 impl ShellEventKind {
@@ -30,6 +34,8 @@ impl ShellEventKind {
             Self::CommandEnd => "D",
             Self::CommandOutput => "O",
             Self::CommandAbort => "X",
+            Self::Sync => "S",
+            Self::SyncAck => "K",
         }
     }
 
@@ -42,6 +48,8 @@ impl ShellEventKind {
             "D" => Some(Self::CommandEnd),
             "O" => Some(Self::CommandOutput),
             "X" => Some(Self::CommandAbort),
+            "S" => Some(Self::Sync),
+            "K" => Some(Self::SyncAck),
             _ => None,
         }
     }
@@ -52,9 +60,9 @@ impl ShellEventKind {
 pub struct ShellEvent {
     /// 事件类型。
     pub kind: ShellEventKind,
-    /// `D` 的退出码；其他事件为 `None`。
+    /// `D` 的退出码；`K` 的 0/1 同步结果；其他事件为 `None`。
     pub code: Option<i32>,
-    /// `C`/`D` 的 command-id；其他事件为 `None`。
+    /// `C`/`D` 的 command-id、`S`/`K` 的同步 id；其他事件为 `None`。
     pub id: Option<String>,
     /// `C` 实际执行的完整命令文本；旧探针不填。
     pub command: Option<String>,
@@ -87,6 +95,8 @@ mod tests {
             ShellEventKind::CommandEnd,
             ShellEventKind::CommandOutput,
             ShellEventKind::CommandAbort,
+            ShellEventKind::Sync,
+            ShellEventKind::SyncAck,
         ] {
             assert_eq!(ShellEventKind::parse(kind.as_str()), Some(kind));
         }

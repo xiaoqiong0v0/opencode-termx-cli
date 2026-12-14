@@ -23,7 +23,7 @@ use termx_proc::{
 use termx_protocol::helper::{HELPER_CAPABILITIES, HelperEvent, HelperRequest};
 use termx_protocol::shell_events::{ShellEvent, ShellEventKind};
 use termx_protocol::{ErrorCode, HELPER_PROTOCOL_VERSION, ProcNode, Stream, to_json};
-use termx_shell_events::ShellEventCancel;
+use termx_shell_events::{ShellEventAck, ShellEventCancel};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines, Stdin};
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -228,6 +228,8 @@ struct HelperState {
     forwarder: Option<JoinHandle<()>>,
     /// shell 事件通道的取消句柄；drop 时关闭 listener 并清理 socket。
     shell_events_cancel: Option<ShellEventCancel>,
+    /// shell 事件的 sync ack 句柄；helper 侧完成屏障后回写 `K`。
+    shell_events_ack: Option<ShellEventAck>,
     /// 把 shell 事件转成 `HelperEvent::ShellEvent` 的转发任务。
     shell_events_forwarder: Option<JoinHandle<()>>,
     /// 会话是否仍在运行；由转发任务在事件流结束时置 `false`。
@@ -241,6 +243,7 @@ impl HelperState {
             session: None,
             forwarder: None,
             shell_events_cancel: None,
+            shell_events_ack: None,
             shell_events_forwarder: None,
             running: Arc::new(AtomicBool::new(false)),
         }
@@ -324,13 +327,15 @@ impl HelperState {
                     progress_tx,
                 ));
                 if let Some(channel) = event_channel {
-                    let (receiver, cancel) = channel.split();
+                    let (receiver, cancel, ack) = channel.split();
                     self.shell_events_cancel = Some(cancel);
+                    self.shell_events_ack = Some(ack.clone());
                     self.shell_events_forwarder = Some(spawn_shell_event_forwarder(
                         receiver,
                         out_tx.clone(),
                         barrier,
                         progress_rx,
+                        Some(ack),
                     ));
                 }
                 debug!(pid, pgid, events = events_enabled, "PTY 会话已启动");
@@ -448,6 +453,7 @@ impl HelperState {
     /// 关闭 shell 事件 listener、等待转发任务退出；Unix socket 随之清理。
     async fn stop_shell_events(&mut self) {
         drop(self.shell_events_cancel.take());
+        drop(self.shell_events_ack.take());
         if let Some(forwarder) = self.shell_events_forwarder.take() {
             let _ = forwarder.await;
         }
@@ -482,18 +488,29 @@ where
 
 /// 把通道事件转成 `HelperEvent::ShellEvent` 写入协议输出。
 ///
-/// `D`（命令结束）必须先让 PTY 转发任务把所有先于 D 的 `Output` 写入
-/// `out_tx`，再转发 D。A/B/C/X 不参与屏障。
+/// `D`（命令结束）与 `S`（同步请求）都必须先让 PTY 转发任务把所有先于它们
+/// 的 `Output` 写入 `out_tx`。`S` 由 helper 本地完成屏障后直接回写 `K`，不再
+/// 转发给 service（service 侧不需要再重复屏障）。A/B/C/X 不参与屏障。
 fn spawn_shell_event_forwarder(
     mut events: Receiver<ShellEvent>,
     out_tx: UnboundedSender<HelperEvent>,
     barrier: Arc<dyn OutputBarrier>,
     mut progress: watch::Receiver<OutputProgress>,
+    ack: Option<ShellEventAck>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
+            if event.kind == ShellEventKind::Sync {
+                // SSH/helper 拓扑下由 helper 自己拥有 PTY 与事件通道，屏障
+                // 在此完成；成功与否都显式回 `K`，让 host 决定是否降级。
+                let ok = drain_output_before_boundary(&barrier, &mut progress).await;
+                if let (Some(ack), Some(id)) = (ack.as_ref(), event.id.as_deref()) {
+                    let _ = ack.ack(id, ok);
+                }
+                continue;
+            }
             if event.kind == ShellEventKind::CommandEnd
-                && !wait_for_output_before_command_end(&barrier, &mut progress).await
+                && !drain_output_before_boundary(&barrier, &mut progress).await
             {
                 // 屏障超时：不转发该 D，让 service 侧退化为静默判定（不伪造退出码）。
                 continue;
@@ -503,10 +520,11 @@ fn spawn_shell_event_forwarder(
     })
 }
 
-/// 在转发 D 之前排空 PTY 输出，并等待转发任务把这些输出写入协议输出端。
+/// 在转发边界事件（`S` / `D`）之前排空 PTY 输出，并等待转发任务把这些
+/// 输出写入协议输出端。
 ///
-/// 返回 `false` 仅表示屏障超时；此时调用方丢弃 D。
-async fn wait_for_output_before_command_end(
+/// 返回 `false` 仅表示屏障超时；调用方据此丢弃 `D` 或回失败 `K`。
+async fn drain_output_before_boundary(
     barrier: &Arc<dyn OutputBarrier>,
     progress: &mut watch::Receiver<OutputProgress>,
 ) -> bool {
@@ -517,15 +535,15 @@ async fn wait_for_output_before_command_end(
         // 平台/后端没有屏障：保持既有行为。
         Ok(Ok(BarrierReport::Unsupported)) => return true,
         Ok(Err(ProcError::BarrierTimeout)) => {
-            warn!("PTY 输出屏障超时，丢弃 D 让 transcript 退化为静默判定");
+            warn!("PTY 输出屏障超时，边界事件降级 / PTY output barrier timed out");
             return false;
         }
         Ok(Err(error)) => {
-            warn!(%error, "PTY 输出屏障失败，继续转发 D");
+            warn!(%error, "PTY 输出屏障失败，继续边界事件 / output barrier failed");
             return true;
         }
         Err(error) => {
-            warn!(%error, "PTY 输出屏障任务失败，继续转发 D");
+            warn!(%error, "PTY 输出屏障任务失败，继续边界事件 / output barrier task failed");
             return true;
         }
     };
@@ -536,12 +554,12 @@ async fn wait_for_output_before_command_end(
     if wait_forwarded(progress, output_seq, OUTPUT_BARRIER_TIMEOUT).await {
         return true;
     }
-    // 转发任务已结束或超时：无法保证 D 在 Output 之后，丢弃 D，
+    // 转发任务已结束或超时：无法保证边界事件在 Output 之后，按失败处理，
     // 与 service 侧一致退化为静默判定，不伪造顺序。
     warn!(
         output_seq,
         forwarded = progress.borrow().forwarded,
-        "等待 PTY 输出转发超时，丢弃 D"
+        "等待 PTY 输出转发超时，边界事件降级 / output forward wait timed out"
     );
     false
 }
@@ -858,8 +876,13 @@ mod tests {
             calls: AtomicUsize::new(0),
             output: Mutex::new(Some(proc_tx)),
         });
-        let shell_forwarder =
-            spawn_shell_event_forwarder(shell_rx, out_tx.clone(), barrier.clone(), progress_rx);
+        let shell_forwarder = spawn_shell_event_forwarder(
+            shell_rx,
+            out_tx.clone(),
+            barrier.clone(),
+            progress_rx,
+            None,
+        );
 
         // C 不触发屏障，立即转发。
         shell_tx
@@ -921,7 +944,7 @@ mod tests {
         let (_tx, mut rx) = watch::channel(OutputProgress::default());
         let barrier: Arc<dyn OutputBarrier> = Arc::new(TimeoutBarrier);
         assert!(
-            !wait_for_output_before_command_end(&barrier, &mut rx).await,
+            !drain_output_before_boundary(&barrier, &mut rx).await,
             "屏障超时应返回 false，让调用方丢弃 D"
         );
     }

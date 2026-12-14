@@ -17,7 +17,9 @@ use std::sync::mpsc::Receiver;
 use termx_proc::{BarrierHandle, ProcEvent, PtyConfig, PtySession};
 use termx_protocol::shell_events::ShellEvent;
 use termx_runtime::ResolvedRuntime;
-use termx_shell_events::{EVENT_ENDPOINT_ENV, EVENT_TOKEN_ENV, ShellEventCancel, ShellEventChannel};
+use termx_shell_events::{
+    EVENT_ENDPOINT_ENV, EVENT_TOKEN_ENV, ShellEventAck, ShellEventCancel, ShellEventChannel,
+};
 
 use crate::native_backend::{ProcHandle, relay_events};
 
@@ -30,10 +32,12 @@ pub struct ManagedSpawn {
     pub handle: ProcHandle,
     /// 进程事件接收端；由后台转发线程桥接自异步事件通道。
     pub proc_events: Receiver<ProcEvent>,
-    /// 带外 shell 事件接收端（`A/B/C/D/O/X`）。
+    /// 带外 shell 事件接收端（`A/B/C/D/O/X/S`）。
     pub shell_events: tokio::sync::mpsc::Receiver<ShellEvent>,
     /// 事件通道取消/清理句柄。
     pub cancel: ShellEventCancel,
+    /// `S` 事件的 ack 句柄：service 屏障后回写 `K`。
+    pub ack: ShellEventAck,
     /// 根进程 ID。
     pub pid: u32,
     /// 进程组 ID。
@@ -90,13 +94,14 @@ pub fn spawn_managed(
     let pid = handle.pid();
     let pgid = handle.pgid();
     let proc_events = relay_events(async_events)?;
-    let (shell_events, cancel) = channel.split();
+    let (shell_events, cancel, ack) = channel.split();
 
     Ok(ManagedSpawn {
         handle,
         proc_events,
         shell_events,
         cancel,
+        ack,
         pid,
         pgid,
         barrier,
@@ -323,7 +328,7 @@ mod tests {
         let channel = ShellEventChannel::open().expect("打开事件通道应成功");
         assert!(!channel.endpoint().is_empty(), "endpoint 不应为空");
         assert!(!channel.token().is_empty(), "token 不应为空");
-        let (_rx, cancel) = channel.split();
+        let (_rx, cancel, _ack) = channel.split();
         drop(cancel);
     }
 }

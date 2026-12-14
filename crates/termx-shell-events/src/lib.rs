@@ -2,7 +2,11 @@
 //!
 //! `termx-pwsh` 在启动时读取宿主注入的 `TERMX_EVENT_ENDPOINT` 与
 //! `TERMX_EVENT_TOKEN`，连接后先发一行 token 握手，再按 JSON Lines 发送
-//! `A/B/C/D/O/X` 事件。通道不占用 TCP 端口。
+//! `A/B/C/D/O/X` 事件，以及 `S`/`K` 同步帧。通道不占用 TCP 端口。
+//!
+//! 通道是双向的：host 在 `C`/`D` 前发 `S`（`sync`），service 屏障并应用完
+//! 对应 `Output` 后通过 [`ShellEventAck`] 回写 `K`（`sync_ack`，code 0 成功、
+//! 1 失败）。`sync` 只走带外通道，绝不写 stdin/history。
 //!
 //! 本 crate 只负责传输与帧解析；`C`/`D`/`O` 的 command-id + transcript 代次语义
 //! 由 service 的 `ShellEventTracker` 实现。
@@ -22,7 +26,7 @@ use std::{fmt::Write as _, io, sync::Arc, time::Duration};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::mpsc,
     task::AbortHandle,
     time::timeout,
@@ -42,6 +46,14 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 事件接收队列容量；满时丢弃新事件，绝不阻塞 prompt。
 pub const EVENT_QUEUE_CAPACITY: usize = 256;
+/// 等待 service 回写 sync ack 的上限；超时写 `K` code=1，绝不伪造成功。
+pub const SYNC_ACK_TIMEOUT: Duration = Duration::from_millis(2000);
+/// sync ack 队列容量；正常情况下 host 一次只有一个未完成同步。
+pub const SYNC_ACK_QUEUE_CAPACITY: usize = 16;
+/// sync ack 成功码（与线上 `K.code` 一致）。
+pub const SYNC_ACK_OK: i32 = 0;
+/// sync ack 失败码（屏障超时、通道断开、未知 id）。
+pub const SYNC_ACK_FAILED: i32 = 1;
 
 /// 打开的事件通道；`endpoint`/`token` 在 spawn 前注入终端环境。
 pub struct ShellEventChannel {
@@ -49,6 +61,7 @@ pub struct ShellEventChannel {
     token: String,
     receiver: mpsc::Receiver<ShellEvent>,
     cancel: ShellEventCancel,
+    ack: ShellEventAck,
 }
 
 impl ShellEventChannel {
@@ -58,7 +71,8 @@ impl ShellEventChannel {
     pub fn open() -> io::Result<Self> {
         let token = random_hex(32);
         let (sender, receiver) = mpsc::channel(EVENT_QUEUE_CAPACITY);
-        let (endpoint, handle) = spawn_listener(Arc::new(token.clone()), sender)?;
+        let (ack_sender, ack_receiver) = mpsc::channel(SYNC_ACK_QUEUE_CAPACITY);
+        let (endpoint, handle) = spawn_listener(Arc::new(token.clone()), sender, ack_receiver)?;
         Ok(Self {
             endpoint,
             token,
@@ -66,6 +80,7 @@ impl ShellEventChannel {
             cancel: ShellEventCancel {
                 abort: handle.abort_handle(),
             },
+            ack: ShellEventAck { sender: ack_sender },
         })
     }
 
@@ -79,10 +94,45 @@ impl ShellEventChannel {
         &self.token
     }
 
-    /// 拆出事件接收端与取消句柄；取消句柄 drop 时关闭通道并清理 socket。
-    pub fn split(self) -> (mpsc::Receiver<ShellEvent>, ShellEventCancel) {
-        (self.receiver, self.cancel)
+    /// 拆出事件接收端、取消句柄与 sync ack 句柄。
+    ///
+    /// 取消句柄 drop 时关闭通道并清理 socket；ack 句柄用于在收到 `S` 后
+    /// 把 `K` 写回 host，通道关闭后 `ack` 只返回 `false`，不伪造成功。
+    pub fn split(self) -> (mpsc::Receiver<ShellEvent>, ShellEventCancel, ShellEventAck) {
+        (self.receiver, self.cancel, self.ack)
     }
+}
+
+/// 服务端回写 sync ack 的句柄；可克隆，跨线程安全。
+#[derive(Clone)]
+pub struct ShellEventAck {
+    sender: mpsc::Sender<SyncAck>,
+}
+
+impl ShellEventAck {
+    /// 回写一条 `K`（`ok` 为 true 时 code=0，否则 code=1）。
+    ///
+    /// 同步 API：调用方（service 的阻塞泵线程或 helper 的异步任务）无需
+    /// `await`。返回 `false` 表示 ack 队列已满/通道已关闭；此时 host 会按
+    /// 超时处理为失败，绝不静默当成成功。
+    pub fn ack(&self, id: &str, ok: bool) -> bool {
+        let code = if ok { SYNC_ACK_OK } else { SYNC_ACK_FAILED };
+        self.sender
+            .try_send(SyncAck {
+                id: id.to_string(),
+                code,
+            })
+            .is_ok()
+    }
+}
+
+/// 一条内部 sync ack 消息；由监听任务转成线上 `K`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncAck {
+    /// 对应 `S` 的 id。
+    pub id: String,
+    /// `0` 成功，`1` 失败。
+    pub code: i32,
 }
 
 /// 通道取消/清理句柄。
@@ -130,16 +180,22 @@ struct WireEvent {
     dropped: bool,
 }
 
-/// 监听端只持有 `AsyncRead`；服务端不需要回写。
+/// 监听端：读 host 事件、写回 `sync_ack`。
+///
+/// 通道双向：host 在 `C`/`D` 前发 `S`，service 完成屏障后通过 [`ShellEventAck`]
+/// 回写 `K`。`S` 仍作为普通事件投递给 service，`K` 只由本函数写回 host，
+/// 不进入事件队列。
 async fn serve_stream<S>(
     stream: S,
     token: Arc<String>,
     sender: mpsc::Sender<ShellEvent>,
+    mut ack_receiver: mpsc::Receiver<SyncAck>,
 ) -> io::Result<()>
 where
-    S: AsyncRead + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut reader = BufReader::new(stream);
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
     let handshake = match timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader)).await {
         Ok(Ok(Some(line))) => line,
         _ => return Ok(()),
@@ -148,7 +204,6 @@ where
     if hello.v != 1 || !token_matches(&token, &hello.token) {
         return Ok(());
     }
-
     while let Some(line) = read_frame(&mut reader).await? {
         if line.is_empty() {
             continue;
@@ -172,11 +227,56 @@ where
             data: wire.data,
             dropped: wire.dropped,
         };
+        if kind == ShellEventKind::Sync {
+            // 先让 service 看到 S（它据此做 barrier），再等它回 ack；
+            // 无论成功/超时都必须写回 K，host 才能决定是否标 incomplete。
+            let id = event.id.clone().unwrap_or_default();
+            if sender.send(event).await.is_err() {
+                break;
+            }
+            let ok = wait_sync_ack(&mut ack_receiver, &id).await;
+            write_sync_ack(&mut write_half, &id, ok).await?;
+            continue;
+        }
         if sender.send(event).await.is_err() {
             break;
         }
     }
     Ok(())
+}
+
+/// 等待同 id 的 ack；过期/未知 id 的 ack 不伪造成功，继续等待本 id。
+async fn wait_sync_ack(receiver: &mut mpsc::Receiver<SyncAck>, id: &str) -> bool {
+    let deadline = tokio::time::Instant::now() + SYNC_ACK_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        match timeout(remaining, receiver.recv()).await {
+            Ok(Some(ack)) if ack.id == id => return ack.code == SYNC_ACK_OK,
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => return false,
+        }
+    }
+}
+
+/// 把 `K` 帧写回 host；写失败由调用方断开通道。
+async fn write_sync_ack<W>(writer: &mut W, id: &str, ok: bool) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let code = if ok { SYNC_ACK_OK } else { SYNC_ACK_FAILED };
+    let frame = serde_json::json!({
+        "v": 1,
+        "event": ShellEventKind::SyncAck.as_str(),
+        "id": id,
+        "code": code,
+    });
+    let mut bytes = serde_json::to_vec(&frame).map_err(invalid_data)?;
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await?;
+    writer.flush().await
 }
 
 /// 读取一行，最多 [`MAX_FRAME_BYTES`]；超限返回 `InvalidData`。
@@ -248,6 +348,7 @@ fn random_hex(bytes: usize) -> String {
 fn spawn_listener(
     token: Arc<String>,
     sender: mpsc::Sender<ShellEvent>,
+    ack_receiver: mpsc::Receiver<SyncAck>,
 ) -> io::Result<(String, tokio::task::JoinHandle<()>)> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -257,11 +358,14 @@ fn spawn_listener(
     options
         .first_pipe_instance(true)
         .reject_remote_clients(true);
+    // 双向通道：读 host 事件，同时写回 `sync_ack`。tokio 的 ServerOptions
+    // 默认不保证 outbound，必须显式打开，否则客户端读半边立刻 EOF。
+    options.access_inbound(true).access_outbound(true);
     let server = options.create(&path)?;
 
     let handle = tokio::spawn(async move {
         if let Ok(Ok(())) = timeout(CONNECT_TIMEOUT, server.connect()).await {
-            let _ = serve_stream(server, token, sender).await;
+            let _ = serve_stream(server, token, sender, ack_receiver).await;
         }
     });
     Ok((format!("pipe:{name}"), handle))
@@ -271,6 +375,7 @@ fn spawn_listener(
 fn spawn_listener(
     token: Arc<String>,
     sender: mpsc::Sender<ShellEvent>,
+    ack_receiver: mpsc::Receiver<SyncAck>,
 ) -> io::Result<(String, tokio::task::JoinHandle<()>)> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -299,7 +404,7 @@ fn spawn_listener(
     let handle = tokio::spawn(async move {
         let _cleanup = cleanup;
         if let Ok(Ok((stream, _))) = timeout(CONNECT_TIMEOUT, listener.accept()).await {
-            let _ = serve_stream(stream, token, sender).await;
+            let _ = serve_stream(stream, token, sender, ack_receiver).await;
         }
     });
     Ok((endpoint, handle))

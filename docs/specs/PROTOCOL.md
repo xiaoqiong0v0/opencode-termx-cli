@@ -448,7 +448,7 @@ manager（每台目标机一个）
 - helper 协议 `termx-helper/1`（与主协议标识独立校验）：帧带 `session_id`，支持**多会话** `spawn/input/resize/signal/terminate` 与 **per-session token**；每台目标机一个 helper 作为 manager。
 - helper 本地 stdio 传输：stdin/stdout 各一行一个 UTF-8 JSON 对象（JSON Lines）；**stdout 只承载协议帧**，日志一律 stderr；首帧必须是 `hello` 且 `proto` 匹配，否则回 `error` 后退出；字段 snake_case；`input`/`resize`/`signal`/`terminate` 成功不回 ack、失败才回 `error`；终态由 `exited` / `signaled` 唯一表达；同一 session 同一时刻只允许一个 PTY 会话，活动会话未结束时同 `session_id` 再 `spawn` → `bad_request`；stdin EOF / helper 退出 → 终止该 manager 的全部会话与进程树并释放 PTY，不留孤儿；`error.code` 复用 §14 错误码表，避免两套词表漂移。
 - **能力协商**（不改协议标识）：`hello_ok.capabilities` 含 `shell_events` 表示支持带外事件通道；通道建立失败只降级（`started.events=false`）不阻塞 `spawn`，降级必须显式可见。
-- 事件格式：子进程按 JSON Lines 发 `A/B/C/D/O/X`（`O` 携带 base64 UTF-8 输出）；通道端点经 `TERMX_EVENT_ENDPOINT` / `TERMX_EVENT_TOKEN` 注入——只写专用缓存目录，**不写用户 rc、不抢 `PROMPT_COMMAND`/`DEBUG`、不注入 shell 全局变量**。
+- 事件格式：子进程按 JSON Lines 发 `A/B/C/D/O/X`（`O` 携带 base64 UTF-8 输出）；通道端点经 `TERMX_EVENT_ENDPOINT` / `TERMX_EVENT_TOKEN` 注入——只写专用缓存目录，**不写用户 rc、不抢 `PROMPT_COMMAND`/`DEBUG`、不注入 shell 全局变量**。通道可双向：host 在 C/D 前发 `S{id}`，service 排空 PTY 并确认 Output 已应用后回 `K{id,code}`；`S/K` 只走该通道，不写 stdin、不产生可见字节。
 - in-band OSC / 文本 marker 只能作为**受控降级**且必须显式标注，不得作为主事件源；静默超时不得作为完成判定主路径。
 - 同一标识内新增字段向后兼容；破坏式变更直接改契约，不为旧实现留兼容字段。
 
