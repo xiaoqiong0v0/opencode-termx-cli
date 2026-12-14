@@ -84,6 +84,8 @@ const DEFAULT_ROWS: u16 = 24;
 const MIN_OUTBOUND_CAPACITY: usize = 1;
 /// `session.run` 超时后再次排空已产生输出的时间上限。
 const RUN_TIMEOUT_DRAIN: Duration = Duration::from_millis(500);
+/// 进程终态后继续排空尾部 Output 的上限；超时只限制 drain，不改变终态事实。
+const TERMINAL_DRAIN: Duration = Duration::from_millis(500);
 /// `session.run` 返回输出上限（字节，与协议 `RUN_OUTPUT_LIMIT_BYTES` 一致）。
 const RUN_OUTPUT_LIMIT: usize = RUN_OUTPUT_LIMIT_BYTES as usize;
 /// `session.exec` 轮询命令记录的间隔。
@@ -2491,31 +2493,35 @@ fn wait_run(
     let mut exit_code = None;
     let mut signal = None;
     let mut timed_out = false;
+    let mut pending_terminal: Option<RunTerminal> = None;
+    let mut drain_deadline: Option<Instant> = None;
 
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let wait_until = drain_deadline.unwrap_or(deadline);
+        let remaining = wait_until.saturating_duration_since(now);
         match events.recv_timeout(remaining) {
             Ok(ProcEvent::Output { data, stream }) => {
                 collect_run_output(&shared, &id, stream, &data, &mut capture);
             }
             Ok(ProcEvent::Exited(code)) => {
                 exit_code = Some(code);
-                mark_run_terminal(&shared, &id, RunTerminal::Exited(code));
-                break;
+                pending_terminal = Some(RunTerminal::Exited(code));
+                drain_deadline = Some(now + TERMINAL_DRAIN);
             }
             Ok(ProcEvent::Signaled(signo)) => {
                 let name = signal_name(signo).to_string();
                 signal = Some(name.clone());
-                mark_run_terminal(
-                    &shared,
-                    &id,
-                    RunTerminal::Interrupted(name, "signal".to_string()),
-                );
-                break;
+                pending_terminal =
+                    Some(RunTerminal::Interrupted(name, "signal".to_string()));
+                drain_deadline = Some(now + TERMINAL_DRAIN);
             }
             // 本地原生后端不产生带外事件；忽略。
             Ok(ProcEvent::ShellEvent(_)) => {}
             Err(RecvTimeoutError::Timeout) => {
+                if pending_terminal.is_some() {
+                    break;
+                }
                 timed_out = true;
                 if let Ok(mut handle) = handle.lock() {
                     let _ = handle.terminate();
@@ -2529,15 +2535,21 @@ fn wait_run(
                 break;
             }
             Err(RecvTimeoutError::Disconnected) => {
-                // 通道在终态前关闭：按中断终态收敛，不伪造退出码。
-                mark_run_terminal(
-                    &shared,
-                    &id,
-                    RunTerminal::Interrupted("UNKNOWN".to_string(), "signal".to_string()),
-                );
+                if pending_terminal.is_none() {
+                    // 通道在终态前关闭：按中断终态收敛，不伪造退出码。
+                    mark_run_terminal(
+                        &shared,
+                        &id,
+                        RunTerminal::Interrupted("UNKNOWN".to_string(), "signal".to_string()),
+                    );
+                }
                 break;
             }
         }
+    }
+
+    if let Some(terminal) = pending_terminal {
+        mark_run_terminal(&shared, &id, terminal);
     }
 
     let session_id = {
@@ -2620,11 +2632,44 @@ fn spawn_pump(shared: SharedState, id: String, events: std::sync::mpsc::Receiver
 }
 
 /// 事件泵：读 `ProcEvent`，更新会话树并广播新事件。
+///
+/// 终态事件不立即应用：`Exited` / `Signaled` 只标记 pending，继续排空同一
+/// 进程事件通道；通道关闭（读/等线程都已退出）后才落终态。这样不会因为
+/// 终态先于尾部 Output 到达而让 `append_output` 拒绝输出。
 fn pump(shared: SharedState, id: String, events: std::sync::mpsc::Receiver<ProcEvent>) {
-    while let Ok(event) = events.recv() {
-        if apply_event(&shared, &id, event) {
-            break;
+    let mut pending_terminal = None;
+    let mut drain_deadline: Option<Instant> = None;
+
+    loop {
+        let event = if let Some(deadline) = drain_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match events.recv_timeout(remaining) {
+                Ok(event) => event,
+                Err(_) => break,
+            }
+        } else {
+            match events.recv() {
+                Ok(event) => event,
+                Err(_) => break,
+            }
+        };
+
+        match event {
+            ProcEvent::Exited(_) | ProcEvent::Signaled(_) => {
+                pending_terminal.get_or_insert(event);
+                drain_deadline = Some(Instant::now() + TERMINAL_DRAIN);
+            }
+            other => {
+                let _ = apply_event(&shared, &id, other);
+            }
         }
+    }
+
+    if let Some(event) = pending_terminal {
+        let _ = apply_event(&shared, &id, event);
     }
 }
 
