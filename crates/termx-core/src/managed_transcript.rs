@@ -31,6 +31,8 @@ pub const DEFAULT_TRANSCRIPT_LIMIT: u32 = 20;
 
 /// 事件来源标识：受管 shell 的带外事件。
 const SOURCE_SHELL_INTEGRATION: &str = "shell_integration";
+/// 无 `O` 时由 C/D 窗口内 PTY 字节补齐的来源。
+const SOURCE_PTY_WINDOW: &str = "pty_window";
 
 /// 记录状态；失败退出码仍是 `Done`，不引入 `error`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +124,12 @@ pub struct ManagedTranscript {
     revision: u64,
     /// 单条命令输出上限（字节）。
     per_command_limit: usize,
+    /// 当前命令的 C/D 窗口内 PTY 文本（仅无 `O` 时使用）。
+    pty_window: String,
+    /// PTY 窗口是否因超限截断。
+    pty_truncated: bool,
+    /// PTY 窗口是否包含非法 UTF-8。
+    pty_invalid: bool,
 }
 
 impl Default for ManagedTranscript {
@@ -140,6 +148,9 @@ impl ManagedTranscript {
             current: None,
             revision: 0,
             per_command_limit,
+            pty_window: String::new(),
+            pty_truncated: false,
+            pty_invalid: false,
         }
     }
 
@@ -181,6 +192,7 @@ impl ManagedTranscript {
             ShellEventKind::CommandEnd => self.apply_command_end(event),
             ShellEventKind::CommandAbort => {
                 let pending = self.pending.take()?;
+                self.clear_pty_window();
                 self.revision += 1;
                 Some(pending.id)
             }
@@ -227,11 +239,39 @@ impl ManagedTranscript {
             dropped: false,
             seen_output: false,
         };
+        self.clear_pty_window();
         self.current = Some(self.push_record(record));
         self.revision += 1;
         Some(id)
     }
 
+    /// 追加当前命令 C/D 窗口内的 PTY 字节。
+    ///
+    /// 只在没有 `O` 时用于 transcript；有 `O` 时该缓冲保留作覆盖证据并在
+    /// `D` 上把混合输出标为 `incomplete`，不双写。
+    pub fn append_pty(&mut self, data: &[u8]) {
+        if self
+            .current
+            .filter(|index| {
+                self.records
+                    .get(*index)
+                    .is_some_and(|record| record.status == ManagedStatus::Running)
+            })
+            .is_none()
+        {
+            return;
+        }
+        let text = match std::str::from_utf8(data) {
+            Ok(text) => text.to_string(),
+            Err(_) => {
+                self.pty_invalid = true;
+                String::from_utf8_lossy(data).into_owned()
+            }
+        };
+        if append_bounded(&mut self.pty_window, &text, self.per_command_limit) {
+            self.pty_truncated = true;
+        }
+    }
     /// 处理 `O`：严格 UTF-8 解码，超限截断并标记 `incomplete`。
     fn apply_output(&mut self, event: &ShellEvent) -> Option<String> {
         let index = self.current.filter(|index| {
@@ -276,14 +316,29 @@ impl ManagedTranscript {
             })
             .or_else(|| self.find_running(wanted))?;
         let ended_at_ms = event.ended_at_ms.unwrap_or_else(now_ms);
+        let pty = std::mem::take(&mut self.pty_window);
+        let pty_truncated = std::mem::take(&mut self.pty_truncated);
+        let pty_invalid = std::mem::take(&mut self.pty_invalid);
         let record = &mut self.records[index];
         record.status = ManagedStatus::Done;
         record.ended_at_ms = Some(ended_at_ms);
         record.exit_code = event.code;
-        record.source = SOURCE_SHELL_INTEGRATION.to_string();
-        if event.dropped {
-            record.dropped = true;
-            record.incomplete = true;
+        if !record.seen_output && !pty.is_empty() {
+            record.output = pty;
+            record.source = SOURCE_PTY_WINDOW.to_string();
+            if pty_truncated || pty_invalid || event.dropped {
+                record.incomplete = true;
+            }
+        } else {
+            record.source = SOURCE_SHELL_INTEGRATION.to_string();
+            if record.seen_output && !pty.is_empty() {
+                // 混合 O + PTY：不双写，但 native 段文本可能缺失。
+                record.incomplete = true;
+            }
+            if event.dropped {
+                record.dropped = true;
+                record.incomplete = true;
+            }
         }
         let id = record.id.clone();
         if self.current == Some(index) {
@@ -355,6 +410,13 @@ impl ManagedTranscript {
                 .get(*index)
                 .is_some_and(|record| record.status == ManagedStatus::Running)
         })
+    }
+
+    /// 清空当前命令的 PTY 窗口与截断/编码标记。
+    fn clear_pty_window(&mut self) {
+        self.pty_window.clear();
+        self.pty_truncated = false;
+        self.pty_invalid = false;
     }
 
     /// 追加记录并维持容量；返回新记录下标，必要时修正 `current`。
@@ -484,6 +546,45 @@ mod tests {
         assert_eq!(record.source, SOURCE_SHELL_INTEGRATION);
         assert_eq!(record.status, "done");
         assert!(record.ended_at.is_some());
+    }
+
+    #[test]
+    fn pty_window_fills_output_when_no_o_arrives() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("echo hi", 1_500);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("echo hi".to_string());
+        transcript.apply(&start);
+
+        transcript.append_pty(b"hi\r\n");
+        transcript.apply(&end_event(0));
+
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.output, "hi\r\n");
+        assert_eq!(executed.incomplete, Some(false));
+        let record = transcript.read(None, Some(&id));
+        assert_eq!(record.commands[0].source, SOURCE_PTY_WINDOW);
+    }
+
+    #[test]
+    fn mixed_o_and_pty_window_is_not_duplicated_but_incomplete() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("mixed", 1_600);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("mixed".to_string());
+        transcript.apply(&start);
+
+        transcript.apply(&output_event("host\n"));
+        transcript.append_pty(b"native\r\n");
+        transcript.apply(&end_event(0));
+
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.output, "host\n");
+        assert_eq!(executed.incomplete, Some(true));
+        let record = transcript.read(None, Some(&id));
+        assert_eq!(record.commands[0].source, SOURCE_SHELL_INTEGRATION);
     }
 
     #[test]

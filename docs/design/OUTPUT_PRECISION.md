@@ -84,7 +84,7 @@
 
 - **Python REPL / 嵌套 shell 整段一个窗口**：外层 `C`/`D` 之间所有内部命令与回显算同一条记录的输出；不按内部 `print`/`ls` 切分，也不尝试识别内层提示符。
 - `session.exec` 在 5s 内未结束返回 `status=running`（`timed_out=true`），并带回已产生输出；模型用 `read`/`transcript` 继续查询，不伪造完成、不杀进程。
-- **受管子 shell 是独立 `session`**：由 relay 起新 PTY + 事件端点 + token，`parent` 指向父会话；子 shell 有独立 transcript。交互式 relay 必须把子 shell 的显示字节转发到父终端（否则用户看不见），因此父 PTY 的 raw/屏幕会看到这些字节；隔离的是会话、事件与 transcript 归属，不是屏幕显示。交互式 `python` 若由 relay/受管子会话承载，则其内部仍按整段窗口处理。当前 P0 host 接入下父命令 transcript 的 `output` 为空（显示字节在父 PTY，child transcript 有），由 P3 `pty_window` 补齐。
+- **受管子 shell 是独立 `session`**：由 relay 起新 PTY + 事件端点 + token，`parent` 指向父会话；子 shell 有独立 transcript。交互式 relay 必须把子 shell 的显示字节转发到父终端（否则用户看不见），因此父 PTY 的 raw/屏幕会看到这些字节；隔离的是会话、事件与 transcript 归属，不是屏幕显示。交互式 `python` 若由 relay/受管子会话承载，则其内部仍按整段窗口处理。P3 已实现：无 `O` 时父命令 transcript 用 `C/D` 窗口内 PTY 字节补齐，`source=pty_window`（含 child 显示与提示回显）。
 
 ## 8. 后台隔离
 
@@ -130,7 +130,7 @@
 | P0 后台隔离 | 识别 `&`/Start-Job/Start-Process/daemon，起独立 child session；无法隔离显式标记；模型可 tree/read/status/terminate。先做显式后台入口，再做 daemon 兜底 |
 | P1 输出完整性 | `Exited` → `exit_pending` → drain/EOF/close → `mark_exited`；不再提前 break 丢尾部输出 |
 | P2 同步协议 | 事件通道双向 `sync`/`sync_ack`，token 同源；host 两处屏障、service 侧 barrier/drain 与游标记录；超时显式降级 |
-| P3 `pty_window` | 无 `O` 时按 `[C_cursor, D_cursor)` 收 PTY 输出并标 `source=pty_window`；有 `O` 时忽略避免双写；混合/截断标 `incomplete` |
+| P3 `pty_window`（已实现） | 无 `O` 时按 `[C_cursor, D_cursor)` 收 PTY 输出并标 `source=pty_window`；有 `O` 时忽略避免双写；混合/截断标 `incomplete` |
 | P4 Web 会话树 | 左栏按 `depth` 折叠；点击切换 session；后台 child 作为子节点；Info 的 Transcript 显示命令输出，不恢复 Raw；native/child 无 transcript 时明确提示 |
 
 ## 12. 风险

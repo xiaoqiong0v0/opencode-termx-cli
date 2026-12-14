@@ -2743,6 +2743,7 @@ fn apply_event(shared: &SharedState, id: &str, event: ProcEvent) -> bool {
             needs_dsr_reply = scan.windows(4).any(|window| window == b"\x1b[6n");
             let tail_start = scan.len().saturating_sub(3);
             state.dsr_tail.insert(id.to_string(), scan[tail_start..].to_vec());
+            let _ = state.tree.managed_append_pty(id, &data);
             state.tree.append_output(id, &data, &now)
         }
         ProcEvent::Exited(code) => state.tree.mark_exited(id, code, &now),

@@ -1179,6 +1179,22 @@ impl SessionTree {
         Ok(changed)
     }
 
+    /// 把 C/D 窗口内的 PTY 输出交给事件驱动记录，仅在无 `O` 时用于 transcript。
+    ///
+    /// 会话不存在或已终态返回错误；service 的 PTY 泵可安全忽略。
+    pub fn managed_append_pty(&mut self, id: &str, data: &[u8]) -> Result<(), SessionTreeError> {
+        let entry = self.sessions.get_mut(id).ok_or(SessionTreeError::NotFound)?;
+        if is_terminal(entry.session.state) {
+            return Err(SessionTreeError::AlreadyTerminal);
+        }
+        let managed = entry
+            .managed
+            .as_mut()
+            .ok_or_else(managed_unavailable)?;
+        managed.append_pty(data);
+        Ok(())
+    }
+
     /// `session.exec` 读取命令结果；会话或记录不存在返回 `None`。
     pub fn managed_exec(&self, id: &str, command_id: &str) -> Option<ExecResult> {
         self.sessions
