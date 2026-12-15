@@ -95,6 +95,7 @@
 - 判据来自 OS/shell 事实：shell 的 job 生命周期事件、前台进程组（Unix）或 Job Object（Windows）、进程树/句柄事实；命令结束后前台组/Job 仍非空，即存在后台残留写者，必须隔离、终止或显式降级。
 - 父 PTY 不接收**后台任务**的字节；后台 relay 用 `--detach`：不接管 stdin、不转发 `Output`，只等终态退出码；模型经 `session.tree` 查看，用 `read`/`status`/`resources`/`terminate` 管理。受管 child 拥有自己的 transcript。交互式子 shell 是例外：relay 会把显示字节转发到父 PTY，但 child 会话/事件/transcript 仍独立。
 - 无法在启动时隔离的路径（例如前台命令 fork 出继承 PTY 的 daemon）：**必须显式降级或拒绝**，标记为不精确/可能混写，**不做事后过滤**——共享 PTY 下无法按写者拆分字节。
+- 写者检测用 OS 事实而非文本：host 在 `B`/`C`/`D` 帧前探测当前 console 上除自身外的进程（Windows 为 console 进程列表；非 Windows 为 `unknown`），结果经 `pty_writers` 上报；`D..A` 的 PTY 字节在 `A` 到达时立即结算（`I..A` 输入阶段字节在 `A` 清空输入窗口、不归因上一条命令），`A..B` prompt 窗口的活跃写者由 `B` 的探测判定。`residual` 是已发生的后台写者证据（标 `incomplete=true` + `background_output` 警告）；`unknown`/字段缺失是探测降级，不标 `incomplete`，置 `writer_unverified` 并发 `pty_writers_unknown` 警告。
 - 不为隔离引入「每进程一个 PTY」；只按会话边界隔离。
 
 ## 9. 失败与降级
@@ -105,6 +106,9 @@
 | relay/helper 不可用 | 无屏障则显式标记「degraded/无 barrier」，不声称精确；可退回 `O` 或 `pty_window` 并据实标记 |
 | ConPTY / Unix drain 失败或语义差异 | 显式标记失败范围；Windows 与 Unix 的 drain 语义差异不得互相假设 |
 | 前台命令 fork daemon 且继承 PTY | 显式标记可能混写或拒绝执行，不静默当成功 |
+| `B`/`C`/`D` 的 `pty_writers` 为 `residual` | 对应命令（或上一条已结束记录）标 `incomplete=true` 并发 `background_output` 警告；不伪造退出码 |
+| `B`/`C`/`D` 的 `pty_writers` 为 `unknown` 或字段缺失 | 不标 `incomplete`（探测降级不等于已发生文本缺失）；置 `writer_unverified` 并发 `pty_writers_unknown` 警告（输出精确性未验证）；不伪造退出码 |
+| `pty_writers` 字段值非法（本地帧 / helper） | 显式降级为 `unknown` 并继续投递事件（不丢帧、不默认 clean），按上一行处理 |
 | 输出截断 / 队列丢弃 | 标 `incomplete=true`；来源仍精确，文本可能不全 |
 
 - `incomplete` 只表示**文本可能缺失**，不改变命令状态与退出码，也不写 `best_effort`。
@@ -114,6 +118,7 @@
 ## 10. 验收清单
 
 - [ ] 后台不污染主 PTY：`sleep &` / `Start-Job` 的输出只进 job/child；`Start-Process -NoNewWindow` 的输出只进 child session；无法隔离时显式标记。
+- [ ] 后台写者不依赖文本/下一命令：`D..A` 缺口内写入在 `A` 到达即标上一条 `incomplete=true` 并告警；`I..A` 输入阶段字节在 `A` 清空输入窗口、不归因上一条；`A..B` 窗口活跃写者由 `B` 的 OS 探测判定；`Start-Job` 不误标；`residual` 标 `incomplete=true` + `background_output` 警告；`unknown`/字段缺失不标 `incomplete`、发 `pty_writers_unknown` 警告而非当成 `clean`。
 - [ ] 子 shell 独立：child 有独立 session/transcript；交互式 relay 允许把显示转发到父终端，但后台任务不转发。
 - [ ] `python -c "print('hello')"`：终端与 transcript `output` 均为 `hello`，无 prompt/回显混入。
 - [ ] Python REPL：5s 后 `exec` 返回 running，`read` 可查；`exit` 后整段 REPL 归一条命令，内部 `print` 不单独成条。
@@ -127,7 +132,7 @@
 
 | 阶段 | 内容 |
 |---|---|
-| P0 后台隔离（部分实现） | 识别 `&`/Start-Job/Start-Process/daemon，起独立 child session；无法隔离显式标记；模型可 tree/read/status/terminate。已实现 `Start-Process -NoNewWindow` 及内置 `start`/`saps` 别名改写；`-NoNewWindow -PassThru` 保留原命令但标 `incomplete` 并警告；daemon 在 prompt 结束（`B`）后检测 `C` 前的 PTY 字节（剔除 `I..C` 本行输入回显），标上一条命令 `incomplete` 并发 `background_output` 警告 |
+| P0 后台隔离（部分实现） | 识别 `&`/Start-Job/Start-Process/daemon，起独立 child session；无法隔离显式标记；模型可 tree/read/status/terminate。已实现 `Start-Process -NoNewWindow` 及内置 `start`/`saps` 别名改写；`-NoNewWindow -PassThru` 保留原命令但标 `incomplete` 并警告；host 在 `B`/`C`/`D` 上报 `pty_writers`（OS console 进程探测，缺失/非 Windows 为 `unknown`），`D..A` PTY 字节在 `A` 立即结算、`I..A` 输入阶段在 `A` 清空不归因、`A..B` 窗口由 `B` 探测，`B..C` 保留输入回显剔除；`residual` 标 `incomplete=true` 并发 `background_output` 警告，`unknown`/缺失发 `pty_writers_unknown` 警告但不标 `incomplete` |
 | P1 输出完整性 | `Exited` → `exit_pending` → drain/EOF/close → `mark_exited`；不再提前 break 丢尾部输出 |
 | P2 同步协议（已实现） | 事件通道双向 `sync`/`sync_ack`，token 同源；host 在 C/D 前同步，service 侧 barrier + 等待 Output 已应用；超时由 D 的 `dropped` 显式降级。当前 `pty_window` 以同步后的 C/D 窗口文本记录，C/D 字节 cursor 尚未单独暴露到 `CommandRecord` |
 | P3 `pty_window`（已实现） | 无 `O` 时按 `[C_cursor, D_cursor)` 收 PTY 输出并标 `source=pty_window`；有 `O` 时忽略避免双写；混合/截断标 `incomplete` |
@@ -136,7 +141,7 @@
 ## 12. 风险
 
 - **ConPTY / Unix drain 语义不同**：Windows ConPTY 的关闭与刷新时机、Unix `read` 返回 EOF 的时机不一致；屏障与终态判定需按平台分别取证，不能互相假设。
-- **前台命令 fork daemon 并继承 PTY**：窗口会被后台写入污染；无法事后拆分。当前在 `B` 后捕获 PTY 字节并剔除本行输入回显，标上一条命令 `incomplete` 并发 `background_output` 警告；A..B prompt 窗口内及 `D..A` 缺口内的后台字节仍可能被忽略。
+- **前台命令 fork daemon 并继承 PTY**：窗口会被后台写入污染；无法事后拆分。当前用 `B`/`C`/`D` 的 OS 写者探测、`D..A` 迟到字节在 `A` 结算、`B..C` 字节证据（剔除本行输入回显）标上一条命令 `incomplete` 并发 `background_output` 警告。残余限制：若写者在两次探测之间启动并在下一次探测前退出（例如 `A..B` 之前或输入阶段短命 daemon），OS 快照无法看到且不得用文本猜测；非 Windows 探测结果为 `unknown`，按显式降级（`pty_writers_unknown` 警告，不标 `incomplete`）处理；`B..I`/`I..C` 的终端模式切换字节（如 DECCKM）经 PTY 回显属于既有 Unix 限制，不引入文本猜测。
 - **同步阻塞影响交互延迟**：`sync` 往返是有延迟的；drain 必须有限界，超时只能显式降级，不能阻塞整个会话。
 - **进程级 PTY 破坏 job control**：为「精确」给每个进程单独 PTY 会破坏 `isatty`、`/dev/tty`、前后台切换；不做，只按会话边界隔离。
 - **协议未冻结**：`sync`/`sync_ack`、`pty_window`、degraded 标记等字段实现前不写入 `PROTOCOL.md`；本文件与实现同批并入协议。

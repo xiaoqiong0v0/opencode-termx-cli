@@ -140,6 +140,9 @@ pub enum HelperEvent {
         /// `D` 表示有 `O` 帧被丢弃；旧 helper 不填。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         dropped: bool,
+        /// `B`/`C`/`D` 的 console 写者探测结果（`clean`/`residual`/`unknown`）；helper 转发保留。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pty_writers: Option<String>,
     },
     /// 进程树快照，对应一次 `tree` 请求。
     ///
@@ -249,6 +252,7 @@ mod tests {
                 ended_at_ms: Some(1_700_000_001_000),
                 data: Some("aGVsbG8=".to_string()),
                 dropped: true,
+                pty_writers: Some("residual".to_string()),
             },
             HelperEvent::Tree {
                 processes: vec![crate::ProcNode {
@@ -325,6 +329,7 @@ mod tests {
             ended_at_ms: None,
             data: None,
             dropped: false,
+            pty_writers: None,
         };
         let value: JsonValue =
             serde_json::from_str(&serde_json::to_string(&shell_event).expect("序列化失败"))
@@ -337,6 +342,7 @@ mod tests {
             "ended_at_ms",
             "data",
             "dropped",
+            "pty_writers",
         ] {
             assert!(value.get(key).is_none(), "{key} 不应出现");
         }
@@ -356,8 +362,32 @@ mod tests {
                 ended_at_ms: None,
                 data: None,
                 dropped: false,
+                pty_writers: None,
             }
         );
+
+        // `pty_writers` 出现时按原字符串透传，不做归一化。
+        let with_writers: HelperEvent =
+            serde_json::from_str(r#"{"type":"shell_event","event":"B","pty_writers":"residual"}"#)
+                .expect("带 pty_writers 的 shell_event 应可解析");
+        assert_eq!(
+            with_writers,
+            HelperEvent::ShellEvent {
+                event: "B".to_string(),
+                code: None,
+                id: None,
+                command: None,
+                started_at_ms: None,
+                ended_at_ms: None,
+                data: None,
+                dropped: false,
+                pty_writers: Some("residual".to_string()),
+            }
+        );
+        let value: JsonValue =
+            serde_json::from_str(&serde_json::to_string(&with_writers).expect("序列化失败"))
+                .expect("JSON 解析失败");
+        assert_eq!(value["pty_writers"], "residual");
 
         let event = HelperEvent::Output {
             data: "aGk=".to_string(),

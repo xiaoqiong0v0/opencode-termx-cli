@@ -2791,6 +2791,11 @@ fn shell_pump(shared: SharedState, id: String, mut events: mpsc::Receiver<ShellE
                         .tree
                         .push_background_output_warning(&id, &now);
                 }
+                if state.tree.managed_take_writer_unverified(&id) {
+                    let _ = state
+                        .tree
+                        .push_writer_unverified_warning(&id, &now);
+                }
                 broadcast_pending(&mut state, &id);
             }
             Err(SessionTreeError::AlreadyTerminal) | Err(SessionTreeError::NotFound) => break,
@@ -2905,11 +2910,19 @@ fn apply_event(shared: &SharedState, id: &str, event: ProcEvent) -> bool {
                 .mark_interrupted(id, signal_name(signal), "signal", &now)
         }
         // 本地受管会话走独立 shell 泵；SSH helper 的 `ProcEvent::ShellEvent`
-        // 与输出共用同一事件流，在这里按受管事件应用。
-        ProcEvent::ShellEvent(event) => state
-            .tree
-            .managed_apply(id, &event, &now)
-            .map(|_| ()),
+        // 与输出共用同一事件流，在这里按受管事件应用，并同样发出后台写者警告。
+        ProcEvent::ShellEvent(event) => {
+            let result = state.tree.managed_apply(id, &event, &now);
+            if result.is_ok() {
+                if state.tree.managed_take_background_output(id) {
+                    let _ = state.tree.push_background_output_warning(id, &now);
+                }
+                if state.tree.managed_take_writer_unverified(id) {
+                    let _ = state.tree.push_writer_unverified_warning(id, &now);
+                }
+            }
+            result.map(|_| ())
+        }
     };
     if applied.is_ok() {
         broadcast_pending(&mut state, id);
@@ -3040,6 +3053,179 @@ impl From<SessionTreeError> for RpcError {
             SessionTreeError::ResourceBlocked => ErrorCode::ResourceBlocked,
         };
         Self::new(code, error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod remote_shell_event_tests {
+    use std::{
+        path::PathBuf,
+        sync::{Arc, Mutex},
+    };
+
+    use super::{Shared, apply_event};
+    use termx_core::now_rfc3339;
+    use termx_proc::ProcEvent;
+    use termx_protocol::{
+        contract::{CreateParams, Limits},
+        shell_events::{PtyWriters, ShellEvent, ShellEventKind},
+    };
+
+    /// 构造一个启用受管记录的会话，返回共享状态与会话 id。
+    fn shared_with_managed() -> (Arc<Mutex<Shared>>, String) {
+        let mut shared = Shared::new(
+            Limits::default(),
+            4096,
+            120_000,
+            120_000,
+            PathBuf::from("cfg"),
+            None,
+        );
+        let now = now_rfc3339();
+        let id = "root".to_string();
+        shared
+            .tree
+            .create_with_id(id.clone(), CreateParams::default(), &now)
+            .expect("根会话应创建成功");
+        shared.tree.mark_started(&id, &now).expect("started");
+        shared
+            .tree
+            .enable_managed(&id, 8, 1024)
+            .expect("enable managed");
+        (Arc::new(Mutex::new(shared)), id)
+    }
+
+    /// 远端 `ProcEvent::ShellEvent` 路径同样按写者状态标 incomplete 并发警告。
+    #[test]
+    fn remote_shell_event_residual_writer_marks_incomplete_and_warns() {
+        let (shared, id) = shared_with_managed();
+        let command_id = {
+            let mut state = shared.lock().expect("lock");
+            state
+                .tree
+                .managed_begin(&id, "daemon\n", 1_000)
+                .expect("begin pending")
+        };
+
+        let start = ShellEvent {
+            kind: ShellEventKind::CommandStart,
+            pty_writers: Some(PtyWriters::Clean),
+            code: None,
+            id: None,
+            command: Some("daemon".to_string()),
+            started_at_ms: Some(1_000),
+            ended_at_ms: None,
+            data: None,
+            dropped: false,
+        };
+        assert!(!apply_event(&shared, &id, ProcEvent::ShellEvent(start)));
+
+        let end = ShellEvent {
+            kind: ShellEventKind::CommandEnd,
+            pty_writers: Some(PtyWriters::Residual),
+            code: Some(0),
+            id: None,
+            command: None,
+            started_at_ms: None,
+            ended_at_ms: Some(1_100),
+            data: None,
+            dropped: false,
+        };
+        assert!(!apply_event(&shared, &id, ProcEvent::ShellEvent(end)));
+
+        let state = shared.lock().expect("lock");
+        let executed = state
+            .tree
+            .managed_exec(&id, &command_id)
+            .expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(true));
+        assert_eq!(executed.exit_code, Some(0));
+        let session = state.tree.status(&id).expect("status");
+        assert!(
+            session
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "background_output"),
+            "应写入 background_output 警告: {:?}",
+            session.warnings
+        );
+        assert!(
+            session
+                .warnings
+                .iter()
+                .all(|warning| warning.code != "pty_writers_unknown"),
+            "Residual 不应写 pty_writers_unknown: {:?}",
+            session.warnings
+        );
+    }
+
+    /// 远端 `ProcEvent::ShellEvent` 的 D 为 Unknown：不标 incomplete，只发
+    /// `pty_writers_unknown` 警告并消费降级标志。
+    #[test]
+    fn remote_shell_event_unknown_writer_warns_without_incomplete() {
+        let (shared, id) = shared_with_managed();
+        let command_id = {
+            let mut state = shared.lock().expect("lock");
+            state
+                .tree
+                .managed_begin(&id, "probe\n", 2_000)
+                .expect("begin pending")
+        };
+
+        let start = ShellEvent {
+            kind: ShellEventKind::CommandStart,
+            pty_writers: Some(PtyWriters::Clean),
+            code: None,
+            id: None,
+            command: Some("probe".to_string()),
+            started_at_ms: Some(2_000),
+            ended_at_ms: None,
+            data: None,
+            dropped: false,
+        };
+        assert!(!apply_event(&shared, &id, ProcEvent::ShellEvent(start)));
+
+        let end = ShellEvent {
+            kind: ShellEventKind::CommandEnd,
+            pty_writers: Some(PtyWriters::Unknown),
+            code: Some(0),
+            id: None,
+            command: None,
+            started_at_ms: None,
+            ended_at_ms: Some(2_100),
+            data: None,
+            dropped: false,
+        };
+        assert!(!apply_event(&shared, &id, ProcEvent::ShellEvent(end)));
+
+        let mut state = shared.lock().expect("lock");
+        let executed = state
+            .tree
+            .managed_exec(&id, &command_id)
+            .expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert_eq!(executed.exit_code, Some(0));
+        assert!(
+            !state.tree.managed_take_writer_unverified(&id),
+            "service 应用后应已消费 writer_unverified"
+        );
+        let session = state.tree.status(&id).expect("status");
+        assert!(
+            session
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "pty_writers_unknown"),
+            "应写入 pty_writers_unknown 警告: {:?}",
+            session.warnings
+        );
+        assert!(
+            session
+                .warnings
+                .iter()
+                .all(|warning| warning.code != "background_output"),
+            "Unknown 不应写 background_output: {:?}",
+            session.warnings
+        );
     }
 }
 

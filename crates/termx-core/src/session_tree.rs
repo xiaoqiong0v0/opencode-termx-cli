@@ -1179,7 +1179,7 @@ impl SessionTree {
         Ok(changed)
     }
 
-    /// 取出并清除上一条命令的“D 后后台输出”检测标志。
+    /// 取出并清除上一条命令的后台写者检测标志。
     ///
     /// 会话不存在/未启用/无该标志返回 false。
     pub fn managed_take_background_output(&mut self, id: &str) -> bool {
@@ -1189,14 +1189,52 @@ impl SessionTree {
             .is_some_and(ManagedTranscript::take_background_output)
     }
 
-    /// 为会话追加一次后台输出警告；同一会话只发一次。
+    /// 取出并清除“写者探测不可用（unknown/缺失）”的显式降级标志。
     ///
-    /// 同时写入 `Session.warnings` 并发出 `resource_warning` 事件，保证
-    /// `status`/`tree` 与 attach 订阅者都能看到。
+    /// 会话不存在/未启用/无该标志返回 false。
+    pub fn managed_take_writer_unverified(&mut self, id: &str) -> bool {
+        self.sessions
+            .get_mut(id)
+            .and_then(|entry| entry.managed.as_mut())
+            .is_some_and(ManagedTranscript::take_writer_unverified)
+    }
+
+    /// 为会话追加一次后台写者警告；同一会话同一警告码只发一次。
     pub fn push_background_output_warning(
         &mut self,
         id: &str,
         ts: &str,
+    ) -> Result<bool, SessionTreeError> {
+        self.push_managed_warning(
+            id,
+            ts,
+            "background_output",
+            "检测到可能污染主 PTY 的后台写者，命令输出可能不完整 / background writer that may pollute the main PTY detected; command output may be incomplete",
+        )
+    }
+
+    /// 为会话追加一次“写者探测不可用”警告；同一会话同一警告码只发一次。
+    pub fn push_writer_unverified_warning(
+        &mut self,
+        id: &str,
+        ts: &str,
+    ) -> Result<bool, SessionTreeError> {
+        self.push_managed_warning(
+            id,
+            ts,
+            "pty_writers_unknown",
+            "无法探测主 PTY 的后台写者，输出精确性未验证（未标记 incomplete）/ unable to probe background writers on the main PTY; output precision unverified (not marked incomplete)",
+        )
+    }
+
+    /// 追加受管命令警告：同时写入 `Session.warnings` 并发出 `resource_warning`
+    /// 事件，保证 `status`/`tree` 与 attach 订阅者都能看到。
+    fn push_managed_warning(
+        &mut self,
+        id: &str,
+        ts: &str,
+        code: &str,
+        message: &str,
     ) -> Result<bool, SessionTreeError> {
         let depth = self
             .sessions
@@ -1205,12 +1243,12 @@ impl SessionTree {
             .session
             .depth;
         let warning = Warning {
-            code: "background_output".to_string(),
+            code: code.to_string(),
             severity: Severity::Warn,
             session_id: id.to_string(),
             depth,
             metrics: serde_json::json!({}),
-            message: "检测到命令结束后的后台输出，命令输出可能不完整 / background output detected after command end; command output may be incomplete".to_string(),
+            message: message.to_string(),
         };
         let emitted = self.push_resource_warning(id, &warning, ts)?;
         if emitted {
@@ -2668,10 +2706,17 @@ mod tests {
         assert_eq!(tree.prune(None, Some(600_000), now_ms), 1);
     }
 
-    /// 构造基础 shell 事件。
+    /// 构造基础 shell 事件：B/C/D 显式 Clean，其余不带写者字段。
     fn shell_event(kind: ShellEventKind) -> ShellEvent {
+        let pty_writers = match kind {
+            ShellEventKind::PromptEnd
+            | ShellEventKind::CommandStart
+            | ShellEventKind::CommandEnd => Some(termx_protocol::shell_events::PtyWriters::Clean),
+            _ => None,
+        };
         ShellEvent {
             kind,
+            pty_writers,
             code: None,
             id: None,
             command: None,

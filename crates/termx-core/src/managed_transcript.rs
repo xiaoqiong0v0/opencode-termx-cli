@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use termx_protocol::contract::{CommandRecord, ExecResult, TranscriptResult};
-use termx_protocol::shell_events::{ShellEvent, ShellEventKind};
+use termx_protocol::shell_events::{PtyWriters, ShellEvent, ShellEventKind};
 use time::OffsetDateTime;
 use ulid::Ulid;
 
@@ -142,8 +142,10 @@ pub struct ManagedTranscript {
     late_pty_truncated: bool,
     /// `late_pty` 是否包含非法 UTF-8。
     late_pty_invalid: bool,
-    /// 上一条命令是否检测到 D 后的后台输出（供 service 发警告）。
+    /// 上一条命令是否检测到后台写者证据（供 service 发警告）。
     background_output: bool,
+    /// 最近一次 B/C/D 的写者探测为 unknown/缺失，输出精确性未验证（供 service 发警告）。
+    writer_unverified: bool,
 }
 
 impl Default for ManagedTranscript {
@@ -172,6 +174,7 @@ impl ManagedTranscript {
             late_pty_truncated: false,
             late_pty_invalid: false,
             background_output: false,
+            writer_unverified: false,
         }
     }
 
@@ -204,8 +207,9 @@ impl ManagedTranscript {
     /// - `C`：绑定 pending（或新建记录），以 `C` 自带 id/command 为准；
     /// - `O`：base64 解码后追加到当前运行记录；
     /// - `D`：结束当前 / 按 id 匹配的运行记录，写入真实退出码；
-    /// - `X`：只撤销 pending，不伪造完成；
-    /// - `A` / `B`：不改变记录；
+    /// - `X`：只撤销 pending，不伪造完成，并清空输入/迟到窗口；
+    /// - `A`：结算 `D..A` 的后台证据后进入 prompt 窗口；
+    /// - `B`：按 host 上报的写者状态标上一条已结束记录并开启 `B..C` 窗口；
     /// - `S` / `K`：同步屏障，不改变记录与 revision。
     pub fn apply(&mut self, event: &ShellEvent) -> Option<String> {
         match event.kind {
@@ -213,26 +217,52 @@ impl ManagedTranscript {
             ShellEventKind::CommandOutput => self.apply_output(event),
             ShellEventKind::CommandEnd => self.apply_command_end(event),
             ShellEventKind::CommandAbort => {
-                let pending = self.pending.take()?;
+                let pending = self.pending.take();
                 self.clear_pty_window();
+                self.clear_late_pty();
                 self.post_command = false;
                 self.prompt_active = false;
                 self.input_active = false;
-                self.clear_late_pty();
-                self.revision += 1;
-                Some(pending.id)
+                if let Some(pending) = pending {
+                    self.revision += 1;
+                    Some(pending.id)
+                } else {
+                    None
+                }
             }
             ShellEventKind::PromptStart => {
+                // D..A 缺口内的字节是后台/迟到证据；到达 A 立即结算，
+                // 不等下一条 C，空闲 daemon 也能及时标上一条记录。
+                // 但 I..A（空回车/Ctrl-C 等输入阶段）的字节只是输入回显，
+                // 在输入窗口内不结算后台证据，只清空该窗口。
+                let changed = if self.input_active {
+                    self.clear_late_pty();
+                    None
+                } else {
+                    self.settle_late_pty(None)
+                };
                 self.prompt_active = true;
                 self.post_command = false;
                 self.input_active = false;
-                None
+                changed
             }
             ShellEventKind::PromptEnd => {
+                // B 前若没有 A（异常序列），先结算残留的迟到窗口。
+                let mut changed = self.settle_late_pty(None);
+                // A..B prompt 窗口内活跃的后台写者由 host 的 OS 探测给出。
+                match writer_evidence(event) {
+                    WriterEvidence::Residual => {
+                        if let Some(id) = self.mark_previous_incomplete() {
+                            changed = Some(id);
+                        }
+                    }
+                    WriterEvidence::Unverified => self.writer_unverified = true,
+                    WriterEvidence::Clean => {}
+                }
                 self.prompt_active = false;
                 self.post_command = true;
                 self.input_active = false;
-                None
+                changed
             }
             ShellEventKind::InputStart => {
                 self.prompt_active = false;
@@ -270,8 +300,13 @@ impl ManagedTranscript {
             .started_at_ms
             .or_else(|| pending.as_ref().map(|value| value.started_at_ms))
             .unwrap_or_else(now_ms);
-        // 新命令边界先结算上一条 D 后的后台输出证据，再开启新窗口。
+        // 新命令边界先结算上一条 B..C 的后台输出证据，再开启新窗口。
         self.finish_background_window(&command);
+        let writer = writer_evidence(event);
+        let writer_residual = writer == WriterEvidence::Residual;
+        if writer == WriterEvidence::Unverified {
+            self.writer_unverified = true;
+        }
         let record = ManagedCommand {
             id: id.clone(),
             command,
@@ -281,12 +316,15 @@ impl ManagedTranscript {
             output: String::new(),
             exit_code: None,
             source: SOURCE_SHELL_INTEGRATION.to_string(),
-            incomplete: false,
+            incomplete: writer_residual,
             dropped: false,
             seen_output: false,
         };
         self.clear_pty_window();
         self.current = Some(self.push_record(record));
+        if writer_residual {
+            self.background_output = true;
+        }
         self.revision += 1;
         Some(id)
     }
@@ -375,6 +413,11 @@ impl ManagedTranscript {
             })
             .or_else(|| self.find_running(wanted))?;
         let ended_at_ms = event.ended_at_ms.unwrap_or_else(now_ms);
+        let writer = writer_evidence(event);
+        let writer_residual = writer == WriterEvidence::Residual;
+        if writer == WriterEvidence::Unverified {
+            self.writer_unverified = true;
+        }
         let pty = std::mem::take(&mut self.pty_window);
         let pty_truncated = std::mem::take(&mut self.pty_truncated);
         let pty_invalid = std::mem::take(&mut self.pty_invalid);
@@ -399,11 +442,19 @@ impl ManagedTranscript {
                 record.incomplete = true;
             }
         }
+        // D 仍持有父 console 的额外进程：OS 事实判据，本命令可能已被污染。
+        if writer_residual {
+            record.incomplete = true;
+        }
         let id = record.id.clone();
         if self.current == Some(index) {
             self.current = None;
         }
-        self.post_command = false;
+        if writer_residual {
+            self.background_output = true;
+        }
+        // D 之后到 A 之前的 PTY 字节属于后台/迟到证据，进入同一 late 缓冲。
+        self.post_command = true;
         self.prompt_active = false;
         self.input_active = false;
         self.clear_late_pty();
@@ -492,33 +543,59 @@ impl ManagedTranscript {
     /// 结算 D 后的后台输出窗口：非空且不是下一行输入回显时，把上一条
     /// 已结束命令标为 incomplete。
     fn finish_background_window(&mut self, command: &str) {
-        // 输入回显发生在 I..C 之间；若缓冲恰好只有本行命令回显则忽略。
-        // 后台写者与回显混在一起时仍会命中。
-        let echo_only = self.input_active
-            && self.late_pty.trim_end_matches(['\r', '\n'])
-                == command.trim_end_matches(['\r', '\n'])
-            && !self.late_pty_truncated
-            && !self.late_pty_invalid;
-        let polluted = !echo_only
-            && (!self.late_pty.is_empty() || self.late_pty_truncated || self.late_pty_invalid);
-        if polluted {
-            if let Some(record) = self.records.back_mut() {
-                if record.status != ManagedStatus::Running {
-                    record.incomplete = true;
-                    self.background_output = true;
-                    self.revision += 1;
-                }
-            }
-        }
-        self.clear_late_pty();
+        self.settle_late_pty(Some(command));
         self.post_command = false;
         self.prompt_active = false;
         self.input_active = false;
     }
 
-    /// 取出并清除“上一条命令后检测到后台输出”的标志，供 service 发显式警告。
+    /// 结算 `late_pty` 证据缓冲并清空。
+    ///
+    /// `echo_command` 为 `Some` 时按 `I..C` 本行输入回显剔除；`A` 的
+    /// `D..A` 窗口没有输入回显，传 `None`。返回被标为 incomplete 的上一
+    /// 条已结束记录 id。
+    fn settle_late_pty(&mut self, echo_command: Option<&str>) -> Option<String> {
+        // 输入回显发生在 I..C 之间；若缓冲恰好只有本行命令回显则忽略。
+        // 后台写者与回显混在一起时仍会命中。
+        let echo_only = echo_command.is_some_and(|command| {
+            self.input_active
+                && self.late_pty.trim_end_matches(['\r', '\n'])
+                    == command.trim_end_matches(['\r', '\n'])
+                && !self.late_pty_truncated
+                && !self.late_pty_invalid
+        });
+        let polluted = !echo_only
+            && (!self.late_pty.is_empty() || self.late_pty_truncated || self.late_pty_invalid);
+        let changed = if polluted {
+            self.mark_previous_incomplete()
+        } else {
+            None
+        };
+        self.clear_late_pty();
+        changed
+    }
+
+    /// 把上一条已结束记录标为 `incomplete` 并置后台输出警告标志。
+    fn mark_previous_incomplete(&mut self) -> Option<String> {
+        let record = self.records.back_mut()?;
+        if record.status == ManagedStatus::Running {
+            return None;
+        }
+        record.incomplete = true;
+        let id = record.id.clone();
+        self.background_output = true;
+        self.revision += 1;
+        Some(id)
+    }
+
+    /// 取出并清除“上一条命令后检测到后台写者”的标志，供 service 发显式警告。
     pub fn take_background_output(&mut self) -> bool {
         std::mem::take(&mut self.background_output)
+    }
+
+    /// 取出并清除“写者探测不可用（unknown/缺失）”的显式降级标志。
+    pub fn take_writer_unverified(&mut self) -> bool {
+        std::mem::take(&mut self.writer_unverified)
     }
 
     /// 追加记录并维持容量；返回新记录下标，必要时修正 `current`。
@@ -532,6 +609,26 @@ impl ManagedTranscript {
             };
         }
         self.records.len() - 1
+    }
+}
+
+/// `B`/`C`/`D` 的写者探测证据分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriterEvidence {
+    /// 探测确认无其它写者。
+    Clean,
+    /// 探测确认存在其它写者（已发生的污染证据）。
+    Residual,
+    /// 无法探测或字段缺失（显式降级，不等于已发生文本缺失）。
+    Unverified,
+}
+
+/// 把事件上的 `pty_writers` 映射为证据；缺失字段显式降级为 `Unverified`。
+fn writer_evidence(event: &ShellEvent) -> WriterEvidence {
+    match event.pty_writers {
+        Some(PtyWriters::Clean) => WriterEvidence::Clean,
+        Some(PtyWriters::Residual) => WriterEvidence::Residual,
+        Some(PtyWriters::Unknown) | None => WriterEvidence::Unverified,
     }
 }
 
@@ -583,10 +680,17 @@ fn strip_ansi(input: &str) -> String {
 mod tests {
     use super::*;
 
-    /// 构造基础事件，字段按需填充。
+    /// 构造基础事件：B/C/D 显式给 Clean，其余事件不带写者字段。
     fn event(kind: ShellEventKind) -> ShellEvent {
+        let pty_writers = match kind {
+            ShellEventKind::PromptEnd
+            | ShellEventKind::CommandStart
+            | ShellEventKind::CommandEnd => Some(PtyWriters::Clean),
+            _ => None,
+        };
         ShellEvent {
             kind,
+            pty_writers,
             code: None,
             id: None,
             command: None,
@@ -595,6 +699,13 @@ mod tests {
             data: None,
             dropped: false,
         }
+    }
+
+    /// 构造带指定写者状态的 B/C/D 事件。
+    fn event_with_writers(kind: ShellEventKind, writers: Option<PtyWriters>) -> ShellEvent {
+        let mut value = event(kind);
+        value.pty_writers = writers;
+        value
     }
 
     /// 构造带 base64 数据的 `O` 事件。
@@ -759,7 +870,7 @@ mod tests {
     }
 
     #[test]
-    fn output_before_prompt_start_is_ignored() {
+    fn d_after_a_gap_bytes_mark_previous_at_a_without_next_command() {
         let mut transcript =
             ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
         let id = transcript.begin_pending("bg2", 7_400);
@@ -769,17 +880,214 @@ mod tests {
         transcript.append_pty(b"ok\r\n");
         transcript.apply(&end_event(0));
 
-        // D 与 A 之间的缺口不作为后台证据，避免 relay 警告误判；A/B 后才是
-        // prompt 结束的检测窗口。
+        // D..A 缺口内的字节是后台/迟到证据；A 到达即结算，不等下一条 C。
         transcript.append_pty(b"leak\r\n");
-        transcript.apply(&event(ShellEventKind::PromptStart));
+        let changed = transcript.apply(&event(ShellEventKind::PromptStart));
+        assert_eq!(changed.as_deref(), Some(id.as_str()));
+        let executed = transcript.exec_result(&id).expect("上一条命令应可读");
+        assert_eq!(executed.incomplete, Some(true));
+        assert!(transcript.take_background_output());
+        assert!(!transcript.take_background_output());
+
+        // 后续 prompt 与 B..C 窗口不串到下一条命令。
         transcript.append_pty(b"PS> ");
         transcript.apply(&event(ShellEventKind::PromptEnd));
         let _ = start_next_command(&mut transcript, "next", 7_500);
-
         let executed = transcript.exec_result(&id).expect("上一条命令应可读");
+        assert_eq!(executed.incomplete, Some(true));
+        assert!(!transcript.take_background_output());
+    }
+
+    #[test]
+    fn prompt_start_while_input_active_clears_input_window_without_settling() {
+        // B(Clean) -> I -> 空回车或 Ctrl-C -> A：输入阶段字节不能归因上一条命令。
+        for input in [&b"\r\n"[..], &b"^C\r\n"[..]] {
+            let mut transcript =
+                ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+            let id = transcript.begin_pending("ok", 7_550);
+            let mut start = event(ShellEventKind::CommandStart);
+            start.command = Some("ok".to_string());
+            transcript.apply(&start);
+            transcript.append_pty(b"ok\r\n");
+            transcript.apply(&end_event(0));
+            transcript.apply(&event(ShellEventKind::PromptStart));
+            transcript.append_pty(b"PS> ");
+            transcript.apply(&event(ShellEventKind::PromptEnd));
+            transcript.apply(&event(ShellEventKind::InputStart));
+            transcript.append_pty(input);
+
+            let changed = transcript.apply(&event(ShellEventKind::PromptStart));
+            assert_eq!(changed, None, "input={input:?}");
+            let executed = transcript.exec_result(&id).expect("上一条命令应可读");
+            assert_eq!(executed.incomplete, Some(false), "input={input:?}");
+            assert!(!transcript.take_background_output(), "input={input:?}");
+            assert!(!transcript.take_writer_unverified(), "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn prompt_window_residual_writer_marks_previous_at_b() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("ok", 7_600);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("ok".to_string());
+        transcript.apply(&start);
+        transcript.append_pty(b"ok\r\n");
+        transcript.apply(&end_event(0));
+        transcript.apply(&event(ShellEventKind::PromptStart));
+        // A..B 的 prompt 字节本身不计后台证据，判据来自 B 的 OS 探测。
+        transcript.append_pty(b"PS> ");
+        let changed = transcript.apply(&event_with_writers(
+            ShellEventKind::PromptEnd,
+            Some(PtyWriters::Residual),
+        ));
+        assert_eq!(changed.as_deref(), Some(id.as_str()));
+        let executed = transcript.exec_result(&id).expect("上一条命令应可读");
+        assert_eq!(executed.incomplete, Some(true));
+        assert!(transcript.take_background_output());
+        assert!(!transcript.take_writer_unverified());
+    }
+
+    #[test]
+    fn prompt_window_unknown_or_missing_writer_sets_unverified_only() {
+        for writers in [Some(PtyWriters::Unknown), None] {
+            let mut transcript =
+                ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+            let id = transcript.begin_pending("ok", 7_650);
+            let mut start = event(ShellEventKind::CommandStart);
+            start.command = Some("ok".to_string());
+            transcript.apply(&start);
+            transcript.append_pty(b"ok\r\n");
+            transcript.apply(&end_event(0));
+            transcript.apply(&event(ShellEventKind::PromptStart));
+            transcript.append_pty(b"PS> ");
+            let changed = transcript.apply(&event_with_writers(ShellEventKind::PromptEnd, writers));
+            assert_eq!(changed, None, "writers={writers:?}");
+            let executed = transcript.exec_result(&id).expect("上一条命令应可读");
+            assert_eq!(executed.incomplete, Some(false), "writers={writers:?}");
+            assert!(!transcript.take_background_output(), "writers={writers:?}");
+            assert!(transcript.take_writer_unverified(), "writers={writers:?}");
+            assert!(!transcript.take_writer_unverified(), "writers={writers:?}");
+        }
+    }
+
+    #[test]
+    fn command_end_residual_writer_marks_current_command() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("daemon", 7_700);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("daemon".to_string());
+        transcript.apply(&start);
+        transcript.apply(&output_event("ok\n"));
+        let mut end = event_with_writers(ShellEventKind::CommandEnd, Some(PtyWriters::Residual));
+        end.code = Some(0);
+        assert_eq!(transcript.apply(&end).as_deref(), Some(id.as_str()));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(true));
+        assert!(transcript.take_background_output());
+        assert!(!transcript.take_writer_unverified());
+    }
+
+    #[test]
+    fn command_end_unknown_or_missing_writer_sets_unverified_only() {
+        for writers in [Some(PtyWriters::Unknown), None] {
+            let mut transcript =
+                ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+            let id = transcript.begin_pending("daemon", 7_750);
+            let mut start = event(ShellEventKind::CommandStart);
+            start.command = Some("daemon".to_string());
+            transcript.apply(&start);
+            transcript.apply(&output_event("ok\n"));
+            let mut end = event_with_writers(ShellEventKind::CommandEnd, writers);
+            end.code = Some(0);
+            assert_eq!(transcript.apply(&end).as_deref(), Some(id.as_str()));
+            let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+            assert_eq!(executed.incomplete, Some(false), "writers={writers:?}");
+            assert!(!transcript.take_background_output(), "writers={writers:?}");
+            assert!(transcript.take_writer_unverified(), "writers={writers:?}");
+            assert!(!transcript.take_writer_unverified(), "writers={writers:?}");
+        }
+    }
+
+    #[test]
+    fn command_start_residual_writer_marks_new_record() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("echo hi", 7_800);
+        let mut start =
+            event_with_writers(ShellEventKind::CommandStart, Some(PtyWriters::Residual));
+        start.command = Some("echo hi".to_string());
+        assert_eq!(transcript.apply(&start).as_deref(), Some(id.as_str()));
+        // O 覆盖输出时 incomplete 仍保留。
+        transcript.apply(&output_event("hi\n"));
+        let mut end = end_event(0);
+        end.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&end);
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.output, "hi\n");
+        assert_eq!(executed.incomplete, Some(true));
+        assert!(transcript.take_background_output());
+        assert!(!transcript.take_writer_unverified());
+    }
+
+    #[test]
+    fn command_start_unknown_or_missing_writer_sets_unverified_only() {
+        for writers in [Some(PtyWriters::Unknown), None] {
+            let mut transcript =
+                ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+            let id = transcript.begin_pending("echo hi", 7_825);
+            let mut start = event_with_writers(ShellEventKind::CommandStart, writers);
+            start.command = Some("echo hi".to_string());
+            assert_eq!(transcript.apply(&start).as_deref(), Some(id.as_str()));
+            transcript.apply(&output_event("hi\n"));
+            let mut end = end_event(0);
+            end.pty_writers = Some(PtyWriters::Clean);
+            transcript.apply(&end);
+            let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+            assert_eq!(executed.incomplete, Some(false), "writers={writers:?}");
+            assert!(!transcript.take_background_output(), "writers={writers:?}");
+            assert!(transcript.take_writer_unverified(), "writers={writers:?}");
+            assert!(!transcript.take_writer_unverified(), "writers={writers:?}");
+        }
+    }
+
+    #[test]
+    fn clean_writers_do_not_mark_incomplete() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("echo hi", 7_850);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("echo hi".to_string());
+        transcript.apply(&start);
+        transcript.apply(&output_event("hi\n"));
+        transcript.apply(&event(ShellEventKind::CommandEnd));
+        transcript.apply(&event(ShellEventKind::PromptStart));
+        transcript.append_pty(b"PS> ");
+        transcript.apply(&event(ShellEventKind::PromptEnd));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
         assert_eq!(executed.incomplete, Some(false));
         assert!(!transcript.take_background_output());
+        assert!(!transcript.take_writer_unverified());
+    }
+
+    #[test]
+    fn d_after_a_invalid_or_truncated_late_bytes_mark_previous_at_a() {
+        let mut transcript = ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, 4);
+        let id = transcript.begin_pending("bin", 7_900);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("bin".to_string());
+        transcript.apply(&start);
+        transcript.apply(&output_event("ok"));
+        transcript.apply(&event(ShellEventKind::CommandEnd));
+
+        // 非法 UTF-8 与超限都算 D..A 窗口里的后台证据。
+        transcript.append_pty(&[0xff, 0xfe, b'x', b'y', b'z']);
+        transcript.apply(&event(ShellEventKind::PromptStart));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(true));
+        assert!(transcript.take_background_output());
     }
 
     fn start_next_command(

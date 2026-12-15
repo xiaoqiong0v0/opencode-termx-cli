@@ -3,6 +3,8 @@
 //! 这些类型同时供本地事件通道（named pipe / Unix domain socket）、远端
 //! helper 转发与 service 的 transcript 判定使用；本模块不依赖 OS。
 
+use serde::{Deserialize, Serialize};
+
 /// shell 事件类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellEventKind {
@@ -59,11 +61,48 @@ impl ShellEventKind {
     }
 }
 
+/// `B`/`C`/`D` 的 console 写者探测结果（OS 事实，不靠文本/prompt 猜测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PtyWriters {
+    /// 当前 console 上除 host 自身外没有其它进程。
+    Clean,
+    /// 当前 console 上存在除 host 自身外的其它进程（后台写者）。
+    Residual,
+    /// 无法探测或平台不支持（显式降级，不得视为 clean）。
+    Unknown,
+}
+
+impl PtyWriters {
+    /// 线上小写取值。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Residual => "residual",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// 解析线上取值；未知值返回 `None`。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "clean" => Some(Self::Clean),
+            "residual" => Some(Self::Residual),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
 /// 一条 shell 事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellEvent {
     /// 事件类型。
     pub kind: ShellEventKind,
+    /// `B`/`C`/`D` 由 host 上报的当前 console 写者探测结果；其他事件为 `None`。
+    ///
+    /// `None` 表示对端未提供该字段，消费方必须按 [`PtyWriters::Unknown`] 显式降级。
+    pub pty_writers: Option<PtyWriters>,
     /// `D` 的退出码；`K` 的 0/1 同步结果；其他事件为 `None`。
     pub code: Option<i32>,
     /// `C`/`D` 的 command-id、`S`/`K` 的同步 id；其他事件为 `None`。
@@ -107,5 +146,28 @@ mod tests {
         }
         assert_eq!(ShellEventKind::parse("E"), None);
         assert_eq!(ShellEventKind::parse("a"), None);
+    }
+
+    /// 写者探测结果：线上值往返、serde 形状与非法值。
+    #[test]
+    fn pty_writers_round_trip_and_reject_unknown_values() {
+        for (value, raw) in [
+            (PtyWriters::Clean, "clean"),
+            (PtyWriters::Residual, "residual"),
+            (PtyWriters::Unknown, "unknown"),
+        ] {
+            assert_eq!(value.as_str(), raw);
+            assert_eq!(PtyWriters::parse(raw), Some(value));
+            let json = serde_json::to_string(&value).expect("序列化失败");
+            assert_eq!(json, format!("\"{raw}\""));
+            assert_eq!(
+                serde_json::from_str::<PtyWriters>(&json).expect("反序列化失败"),
+                value
+            );
+        }
+        assert_eq!(PtyWriters::parse("Clean"), None);
+        assert_eq!(PtyWriters::parse("dirty"), None);
+        assert_eq!(PtyWriters::parse(""), None);
+        assert!(serde_json::from_str::<PtyWriters>("\"dirty\"").is_err());
     }
 }

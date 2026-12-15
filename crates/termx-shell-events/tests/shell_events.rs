@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use termx_shell_events::{MAX_FRAME_BYTES, ShellEventChannel, ShellEventKind};
+use termx_shell_events::{MAX_FRAME_BYTES, PtyWriters, ShellEventChannel, ShellEventKind};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
@@ -123,6 +123,43 @@ async fn oversized_frame_is_rejected() {
         .await
         .expect("等待断开超时");
     assert!(result.is_none(), "超限帧不应投递事件");
+}
+
+/// `pty_writers` 合法值投递，非法值降级为 `unknown` 并继续投递（不能丢帧）。
+#[tokio::test]
+async fn invalid_pty_writers_value_is_forwarded_as_unknown() {
+    let channel = ShellEventChannel::open().expect("打开通道");
+    let endpoint = channel.endpoint().to_string();
+    let token = channel.token().to_string();
+    let (mut receiver, _cancel, _ack) = channel.split();
+
+    let mut client = handshake(&endpoint, &token).await;
+    send_line(
+        &mut client,
+        r#"{"v":1,"event":"D","id":"bad","pty_writers":"dirty"}"#,
+    )
+    .await;
+    send_line(
+        &mut client,
+        r#"{"v":1,"event":"D","id":"ok","pty_writers":"residual"}"#,
+    )
+    .await;
+
+    let bad = timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .expect("等待事件超时")
+        .expect("应收到非法值降级事件");
+    assert_eq!(bad.kind, ShellEventKind::CommandEnd);
+    assert_eq!(bad.id.as_deref(), Some("bad"));
+    assert_eq!(bad.pty_writers, Some(PtyWriters::Unknown));
+
+    let ok = timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .expect("等待事件超时")
+        .expect("应收到合法事件");
+    assert_eq!(ok.kind, ShellEventKind::CommandEnd);
+    assert_eq!(ok.id.as_deref(), Some("ok"));
+    assert_eq!(ok.pty_writers, Some(PtyWriters::Residual));
 }
 
 /// 握手 → `S` → service 回 ack → client 收到 `K` code=0。

@@ -1247,15 +1247,28 @@ async fn handle_event(
             ended_at_ms,
             data,
             dropped,
+            pty_writers,
         } => {
             let Some(kind) = ShellEventKind::parse(&event) else {
                 tracing::warn!(%event, "helper 返回未知 shell 事件，已忽略");
                 return false;
             };
+            // 非法写者取值显式降级为 unknown 并继续转发，绝不丢帧或降级成 clean。
+            let pty_writers = match pty_writers.as_deref() {
+                Some(raw) => match termx_protocol::shell_events::PtyWriters::parse(raw) {
+                    Some(value) => Some(value),
+                    None => {
+                        tracing::warn!(%raw, "helper 返回非法 pty_writers，按 unknown 转发");
+                        Some(termx_protocol::shell_events::PtyWriters::Unknown)
+                    }
+                },
+                None => None,
+            };
             events
                 .send(ProcEvent::ShellEvent(
                     termx_protocol::shell_events::ShellEvent {
                         kind,
+                        pty_writers,
                         code,
                         id,
                         command,
@@ -1722,6 +1735,7 @@ mod tests {
                 ended_at_ms: Some(1_700_000_001_000),
                 data: Some("aGVsbG8=".to_string()),
                 dropped: true,
+                pty_writers: Some("residual".to_string()),
             },
             &tx,
             &mut tree_waiters,
@@ -1733,6 +1747,7 @@ mod tests {
             Some(ProcEvent::ShellEvent(
                 termx_protocol::shell_events::ShellEvent {
                     kind: ShellEventKind::CommandEnd,
+                    pty_writers: Some(termx_protocol::shell_events::PtyWriters::Residual),
                     code: Some(7),
                     id: Some("cmd-1".to_string()),
                     command: Some("echo hi".to_string()),
@@ -1755,6 +1770,7 @@ mod tests {
                     ended_at_ms: None,
                     data: None,
                     dropped: false,
+                    pty_writers: None,
                 },
                 &tx,
                 &mut tree_waiters,
@@ -1762,5 +1778,41 @@ mod tests {
             .await
         );
         assert!(rx.try_recv().is_err(), "未知事件不应转发");
+
+        // 非法 pty_writers 取值显式降级为 unknown 并继续转发，不得丢帧或默认 clean。
+        assert!(
+            !handle_event(
+                HelperEvent::ShellEvent {
+                    event: "D".to_string(),
+                    code: Some(0),
+                    id: Some("cmd-bad".to_string()),
+                    command: None,
+                    started_at_ms: None,
+                    ended_at_ms: None,
+                    data: None,
+                    dropped: false,
+                    pty_writers: Some("dirty".to_string()),
+                },
+                &tx,
+                &mut tree_waiters,
+            )
+            .await
+        );
+        assert_eq!(
+            rx.recv().await,
+            Some(ProcEvent::ShellEvent(
+                termx_protocol::shell_events::ShellEvent {
+                    kind: ShellEventKind::CommandEnd,
+                    pty_writers: Some(termx_protocol::shell_events::PtyWriters::Unknown),
+                    code: Some(0),
+                    id: Some("cmd-bad".to_string()),
+                    command: None,
+                    started_at_ms: None,
+                    ended_at_ms: None,
+                    data: None,
+                    dropped: false,
+                }
+            ))
+        );
     }
 }

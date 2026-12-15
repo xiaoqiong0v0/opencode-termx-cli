@@ -32,7 +32,7 @@ use tokio::{
     time::timeout,
 };
 
-pub use termx_protocol::shell_events::{ShellEvent, ShellEventKind};
+pub use termx_protocol::shell_events::{PtyWriters, ShellEvent, ShellEventKind};
 
 /// 注入终端的 endpoint 环境变量名。
 pub const EVENT_ENDPOINT_ENV: &str = "TERMX_EVENT_ENDPOINT";
@@ -178,6 +178,9 @@ struct WireEvent {
     /// `D` 表示命令有 `O` 帧因队列满/关闭被丢弃。
     #[serde(default)]
     dropped: bool,
+    /// `B`/`C`/`D` 的 console 写者探测结果（`clean`/`residual`/`unknown`）。
+    #[serde(default)]
+    pty_writers: Option<String>,
 }
 
 /// 监听端：读 host 事件、写回 `sync_ack`。
@@ -217,8 +220,11 @@ where
         let Some(kind) = ShellEventKind::parse(&wire.event) else {
             continue;
         };
+        // 非法 `pty_writers` 显式降级为 `unknown` 并继续投递，绝不丢帧或当成 clean。
+        let pty_writers = parse_pty_writers(wire.pty_writers.as_deref());
         let event = ShellEvent {
             kind,
+            pty_writers,
             code: wire.code,
             id: wire.id,
             command: wire.command,
@@ -243,6 +249,12 @@ where
         }
     }
     Ok(())
+}
+
+/// 解析可选 `pty_writers` 字段；字段缺失为 `None`，非法取值显式降级为
+/// `Some(PtyWriters::Unknown)`（不能丢帧，也不能默认成 clean）。
+fn parse_pty_writers(raw: Option<&str>) -> Option<PtyWriters> {
+    raw.map(|value| PtyWriters::parse(value).unwrap_or(PtyWriters::Unknown))
 }
 
 /// 等待同 id 的 ack；过期/未知 id 的 ack 不伪造成功，继续等待本 id。
@@ -450,5 +462,40 @@ mod tests {
             serde_json::from_str(r#"{"v":1,"event":"D","code":0,"id":"cmd-1","dropped":true}"#)
                 .expect("带 dropped 的 D 事件应可解析");
         assert!(dropped.dropped);
+    }
+
+    /// `pty_writers` 字段：缺省为 None，合法值可解析，非法值降级为 unknown。
+    #[test]
+    fn wire_event_parses_pty_writers_and_degrades_invalid_values() {
+        let absent: WireEvent =
+            serde_json::from_str(r#"{"v":1,"event":"B"}"#).expect("缺省事件应可解析");
+        assert!(absent.pty_writers.is_none());
+        assert_eq!(parse_pty_writers(absent.pty_writers.as_deref()), None);
+
+        for (raw, expected) in [
+            ("clean", PtyWriters::Clean),
+            ("residual", PtyWriters::Residual),
+            ("unknown", PtyWriters::Unknown),
+        ] {
+            let frame = format!(r#"{{"v":1,"event":"D","pty_writers":"{raw}"}}"#);
+            let wire: WireEvent = serde_json::from_str(&frame).expect("合法 pty_writers 应可解析");
+            assert_eq!(
+                parse_pty_writers(wire.pty_writers.as_deref()),
+                Some(expected)
+            );
+        }
+
+        let invalid: WireEvent =
+            serde_json::from_str(r#"{"v":1,"event":"D","pty_writers":"dirty"}"#)
+                .expect("字符串字段可解析但值非法");
+        assert_eq!(
+            parse_pty_writers(invalid.pty_writers.as_deref()),
+            Some(PtyWriters::Unknown)
+        );
+
+        // 非字符串值让整帧反序列化失败。
+        assert!(
+            serde_json::from_str::<WireEvent>(r#"{"v":1,"event":"D","pty_writers":1}"#).is_err()
+        );
     }
 }

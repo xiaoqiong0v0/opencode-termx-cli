@@ -604,6 +604,7 @@ fn translate_shell_event(event: ShellEvent) -> HelperEvent {
         ended_at_ms: event.ended_at_ms,
         data: event.data,
         dropped: event.dropped,
+        pty_writers: event.pty_writers.map(|w| w.as_str().to_string()),
     }
 }
 
@@ -654,6 +655,7 @@ fn translate_event(event: ProcEvent) -> HelperEvent {
             ended_at_ms: event.ended_at_ms,
             data: event.data,
             dropped: event.dropped,
+            pty_writers: event.pty_writers.map(|w| w.as_str().to_string()),
         },
     }
 }
@@ -767,6 +769,7 @@ mod tests {
 
         let event = translate_shell_event(ShellEvent {
             kind: ShellEventKind::CommandOutput,
+            pty_writers: None,
             code: None,
             id: Some("cmd-1".to_string()),
             command: None,
@@ -786,11 +789,13 @@ mod tests {
                 ended_at_ms: None,
                 data: Some("aGVsbG8=".to_string()),
                 dropped: false,
+                pty_writers: None,
             }
         );
 
         let event = translate_shell_event(ShellEvent {
             kind: ShellEventKind::CommandEnd,
+            pty_writers: Some(termx_protocol::shell_events::PtyWriters::Residual),
             code: Some(7),
             id: Some("cmd-1".to_string()),
             command: Some("echo hi".to_string()),
@@ -810,6 +815,7 @@ mod tests {
                 ended_at_ms: Some(1_700_000_001_000),
                 data: None,
                 dropped: true,
+                pty_writers: Some("residual".to_string()),
             }
         );
     }
@@ -856,6 +862,7 @@ mod tests {
         fn shell(kind: ShellEventKind, code: Option<i32>) -> ShellEvent {
             ShellEvent {
                 kind,
+                pty_writers: None,
                 code,
                 id: Some("cmd-1".to_string()),
                 command: None,
