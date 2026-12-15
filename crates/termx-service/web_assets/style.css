@@ -107,13 +107,59 @@ h2 {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
-.session-list button {
-  width: 100%;
+.session-item,
+.session-row,
+.session-children {
+  min-width: 0;
+}
+
+.session-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+/* 折叠按钮与无子节点占位保持等宽，路径列左缘对齐。 */
+.session-toggle,
+.session-toggle-placeholder {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 24px;
+  margin-top: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.session-list .session-toggle {
+  padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.session-list .session-toggle:hover:not(:disabled) {
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.session-list .session-toggle:active {
+  color: var(--accent);
+}
+
+.session-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
   text-align: left;
   padding: 8px 10px;
-  padding-left: calc(10px + var(--session-depth, 0) * 14px);
   border: 1px solid transparent;
   border-left-width: 3px;
   border-radius: 6px;
@@ -123,13 +169,37 @@ h2 {
   font: inherit;
 }
 
-.session-list button:hover {
+.session-list .session-select:hover:not(:disabled) {
   border-color: var(--border);
 }
 
-.session-list button.selected {
+.session-list .session-select.selected,
+.session-list .session-select.selected:hover:not(:disabled) {
   border-color: var(--accent);
   background: rgb(90 169 255 / 12%);
+}
+
+.session-list .session-select:active {
+  background: rgb(90 169 255 / 18%);
+}
+
+.session-children {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0 0 0 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-children[hidden] {
+  display: none;
+}
+
+.session-list .session-select:focus-visible,
+.session-list .session-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .session-head {
@@ -137,6 +207,7 @@ h2 {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .session-path {
@@ -200,20 +271,20 @@ h2 {
   color: var(--state-error);
 }
 
-/* 选中会话按钮左侧状态色条，列表里也能快速扫到。 */
-.session-list button[data-state="running"] {
+/* 会话选择按钮左侧状态色条，列表里也能快速扫到；不作用于折叠按钮。 */
+.session-list .session-select[data-state="running"] {
   border-left-color: var(--state-running);
 }
 
-.session-list button[data-state="waiting_input"] {
+.session-list .session-select[data-state="waiting_input"] {
   border-left-color: var(--state-waiting);
 }
 
-.session-list button[data-state="error"] {
+.session-list .session-select[data-state="error"] {
   border-left-color: var(--state-error);
 }
 
-.session-list button[data-state="interrupted"] {
+.session-list .session-select[data-state="interrupted"] {
   border-left-color: var(--state-interrupted);
 }
 
@@ -421,6 +492,11 @@ button:hover:not(:disabled) {
 button:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 button.danger {

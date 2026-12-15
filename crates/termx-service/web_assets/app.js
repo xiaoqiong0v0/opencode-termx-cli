@@ -93,6 +93,7 @@
   let cell = measureCell();
   let sidebarVisible = true;
   let sessions = [];
+  const collapsedSessions = new Set();
   let selected = null;
   let cursor = 0;
   let generation = 0;
@@ -395,49 +396,184 @@
     }
   }
 
+  /** 按 parent 把扁平列表组装成树；父不在列表或成环的条目当根，同级按 path 排序。 */
+  function buildSessionTree(entries) {
+    const byId = new Map();
+    for (const entry of entries) {
+      if (entry && entry.session_id) {
+        byId.set(entry.session_id, entry);
+      }
+    }
+    const childrenOf = new Map();
+    for (const entry of entries) {
+      if (!entry || !entry.session_id) {
+        continue;
+      }
+      const parentId = entry.parent;
+      if (parentId && parentId !== entry.session_id && byId.has(parentId)) {
+        const siblings = childrenOf.get(parentId) || [];
+        siblings.push(entry);
+        childrenOf.set(parentId, siblings);
+      }
+    }
+    const comparePath = (a, b) =>
+      String(a.path || "").localeCompare(String(b.path || ""));
+    const visited = new Set();
+    const buildNode = (entry, depth) => {
+      visited.add(entry.session_id);
+      const childEntries = (childrenOf.get(entry.session_id) || [])
+        .filter((child) => !visited.has(child.session_id))
+        .sort(comparePath);
+      return {
+        entry,
+        depth,
+        children: childEntries.map((child) => buildNode(child, depth + 1)),
+      };
+    };
+    const isRootEntry = (entry) => {
+      if (!entry || !entry.session_id) {
+        return false;
+      }
+      const parentId = entry.parent;
+      return !(parentId && parentId !== entry.session_id && byId.has(parentId));
+    };
+    const roots = entries
+      .filter(isRootEntry)
+      .sort(comparePath)
+      .map((entry) => buildNode(entry, 0));
+    // 环上的条目无法从根到达，降级为根避免丢失 / cycle fallback.
+    for (const entry of entries) {
+      if (entry && entry.session_id && !visited.has(entry.session_id)) {
+        roots.push(buildNode(entry, 0));
+      }
+    }
+    roots.sort((a, b) => comparePath(a.entry, b.entry));
+    return roots;
+  }
+
+  /** 更新折叠按钮的展开态、图标与中英双语 aria-label。 */
+  function updateSessionToggle(toggle, entry, collapsed) {
+    const glyph = toggle.querySelector(".session-toggle-glyph");
+    if (glyph) {
+      glyph.textContent = collapsed ? "▸" : "▾";
+    }
+    const label = collapsed
+      ? `展开子会话 / Expand children: ${entry.path}`
+      : `折叠子会话 / Collapse children: ${entry.path}`;
+    toggle.setAttribute("aria-expanded", String(!collapsed));
+    toggle.setAttribute("aria-label", label);
+    toggle.title = label;
+  }
+
+  /** 创建折叠/展开按钮；点击只切换折叠，不触发选中。 */
+  function createSessionToggle(entry, childrenList, collapsed) {
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "session-toggle";
+    toggle.setAttribute("aria-controls", childrenList.id);
+    const glyph = document.createElement("span");
+    glyph.className = "session-toggle-glyph";
+    glyph.setAttribute("aria-hidden", "true");
+    toggle.append(glyph);
+    updateSessionToggle(toggle, entry, collapsed);
+    toggle.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const nowCollapsed = !collapsedSessions.has(entry.session_id);
+      if (nowCollapsed) {
+        collapsedSessions.add(entry.session_id);
+      } else {
+        collapsedSessions.delete(entry.session_id);
+      }
+      childrenList.hidden = nowCollapsed;
+      updateSessionToggle(toggle, entry, nowCollapsed);
+    });
+    return toggle;
+  }
+
+  /** 构建会话选择按钮（保留状态徽标、路径段、meta 与选中态）。 */
+  function createSessionSelect(entry, depth) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "session-select";
+    const isSelected = entry.session_id === selected;
+    if (isSelected) {
+      button.classList.add("selected");
+      button.setAttribute("aria-current", "true");
+    }
+    const state = stateKey(entry.state);
+    button.dataset.state = state;
+    button.dataset.depth = String(depth);
+    button.style.setProperty("--session-depth", String(depth));
+    button.title = `${entry.path} · ${state}`;
+    button.setAttribute("aria-level", String(depth + 1));
+
+    // 头部：路径 + 状态徽标（带文字，不仅靠颜色区分）。
+    const head = document.createElement("span");
+    head.className = "session-head";
+    const path = document.createElement("span");
+    path.className = "session-path";
+    const segment = entry.path.split("/").filter(Boolean).pop() || entry.path;
+    path.textContent = depth > 0 ? `↳ ${segment}` : entry.path;
+    path.title = entry.path;
+    const badge = document.createElement("span");
+    badge.className = "state-badge";
+    badge.dataset.state = state;
+    badge.textContent = state;
+    head.append(path, badge);
+
+    const meta = document.createElement("span");
+    meta.className = "session-meta";
+    const runtime = (entry.runtime && entry.runtime.id) || "native";
+    meta.textContent = `tty=${entry.tty} · runtime=${runtime} · depth=${entry.depth}`;
+
+    button.append(head, meta);
+    button.addEventListener("click", () => selectSession(entry.session_id));
+    return button;
+  }
+
+  /** 递归渲染树节点：行 = 折叠按钮/占位 + 选择按钮，子节点用嵌套 <ul>。 */
+  function renderSessionNode(node, nextId) {
+    const { entry, depth, children } = node;
+    const item = document.createElement("li");
+    item.className = "session-item";
+    item.dataset.sessionId = entry.session_id;
+
+    const row = document.createElement("div");
+    row.className = "session-row";
+    const hasChildren = children.length > 0;
+    const collapsed = hasChildren && collapsedSessions.has(entry.session_id);
+    let childrenList = null;
+    if (hasChildren) {
+      childrenList = document.createElement("ul");
+      childrenList.className = "session-children";
+      childrenList.id = `session-children-${nextId.value}`;
+      nextId.value += 1;
+      childrenList.hidden = collapsed;
+      for (const child of children) {
+        childrenList.append(renderSessionNode(child, nextId));
+      }
+      row.append(createSessionToggle(entry, childrenList, collapsed));
+    } else {
+      const placeholder = document.createElement("span");
+      placeholder.className = "session-toggle-placeholder";
+      placeholder.setAttribute("aria-hidden", "true");
+      row.append(placeholder);
+    }
+    row.append(createSessionSelect(entry, depth));
+    item.append(row);
+    if (childrenList) {
+      item.append(childrenList);
+    }
+    return item;
+  }
+
   function renderSessions() {
     els.list.replaceChildren();
     els.treeEmpty.classList.toggle("hidden", sessions.length > 0);
-    for (const entry of sessions) {
-      const item = document.createElement("li");
-      const button = document.createElement("button");
-      button.type = "button";
-      const isSelected = entry.session_id === selected;
-      button.className = isSelected ? "selected" : "";
-      const state = stateKey(entry.state);
-      const depth = Math.max(0, Number(entry.depth) || 0);
-      button.dataset.state = state;
-      button.dataset.depth = String(depth);
-      button.style.setProperty("--session-depth", String(depth));
-      button.title = `${entry.path} · ${state}`;
-      button.setAttribute("aria-level", String(depth + 1));
-      if (isSelected) {
-        button.setAttribute("aria-current", "true");
-      }
-
-      // 头部：路径 + 状态徽标（带文字，不仅靠颜色区分）。
-      const head = document.createElement("span");
-      head.className = "session-head";
-      const path = document.createElement("span");
-      path.className = "session-path";
-      const segment = entry.path.split("/").filter(Boolean).pop() || entry.path;
-      path.textContent = depth > 0 ? `↳ ${segment}` : entry.path;
-      path.title = entry.path;
-      const badge = document.createElement("span");
-      badge.className = "state-badge";
-      badge.dataset.state = state;
-      badge.textContent = state;
-      head.append(path, badge);
-
-      const meta = document.createElement("span");
-      meta.className = "session-meta";
-      const runtime = (entry.runtime && entry.runtime.id) || "native";
-      meta.textContent = `tty=${entry.tty} · runtime=${runtime} · depth=${entry.depth}`;
-
-      button.append(head, meta);
-      button.addEventListener("click", () => selectSession(entry.session_id));
-      item.append(button);
-      els.list.append(item);
+    const roots = buildSessionTree(sessions);
+    const nextId = { value: 0 };
+    for (const root of roots) {
+      els.list.append(renderSessionNode(root, nextId));
     }
     updateControls();
   }
@@ -550,6 +686,14 @@
     try {
       const tree = await request("/api/tree");
       sessions = Array.isArray(tree.sessions) ? tree.sessions : [];
+      const liveIds = new Set(
+        sessions.map((entry) => entry && entry.session_id).filter(Boolean),
+      );
+      for (const id of collapsedSessions) {
+        if (!liveIds.has(id)) {
+          collapsedSessions.delete(id);
+        }
+      }
       const stillExists =
         selected && sessions.some((entry) => entry.session_id === selected);
       if (selected && !stillExists) {
