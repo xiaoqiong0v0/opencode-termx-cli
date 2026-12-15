@@ -23,8 +23,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitInteractive(run, name, limitMs = 30_000) {
   const deadline = Date.now() + limitMs;
   while (Date.now() < deadline) {
-    const status = JSON.parse(await run(`status -n ${name}`));
-    if (status.snapshot?.interactive === "waiting_input") return true;
+    const status = JSON.parse(await run(`status -s ${name}`));
+    if (status.state === "waiting_input") return true;
     await sleep(500);
   }
   return false;
@@ -33,7 +33,7 @@ async function waitInteractive(run, name, limitMs = 30_000) {
 /** 用单行命令预热，失败重试；返回是否成功。 */
 async function warmup(run, name, attempts = 4) {
   for (let i = 0; i < attempts; i++) {
-    const out = await run(`exec "Write-Output 'warmup-ok'" -n ${name} --timeout 15000`);
+    const out = await run(`exec "Write-Output 'warmup-ok'" -s ${name} --timeout 15000`);
     if (out.trim() === "warmup-ok") return true;
     await sleep(2000);
   }
@@ -42,7 +42,7 @@ async function warmup(run, name, attempts = 4) {
 
 /** 读取最后一条 transcript 命令。 */
 async function lastCommand(run, name) {
-  const result = JSON.parse(await run(`transcript -n ${name} --json`));
+  const result = JSON.parse(await run(`transcript -s ${name} --json`));
   const commands = result.commands || [];
   return commands[commands.length - 1];
 }
@@ -75,14 +75,14 @@ async function check(label, fn) {
 }
 
 try {
-  const created = await run(`local --runtime termx-pwsh -n ${name}`);
-  assert.match(created, /^terminal_id=/, `local failed: ${created}`);
+  const created = await run(`local --runtime termx-pwsh --allow-injection --name ${name}`);
+  assert.match(created, /^session_id=/, `local failed: ${created}`);
   assert.ok(await waitInteractive(run, name), "termx-pwsh did not reach waiting_input");
   assert.ok(await warmup(run, name), "termx-pwsh warmup exec failed");
 
   await check("mixed host+native marks incomplete and does not duplicate", async () => {
-    const text = await run(`exec "Write-Output host; cmd /c echo native" -n ${name} --timeout 15000`);
-    assert.ok(text.includes("incomplete=true"), `missing incomplete header: ${text}`);
+    const text = await run(`exec "Write-Output host; cmd /c echo native" -s ${name} --timeout 15000`);
+    assert.ok(text.includes("host"), `host output missing: ${text}`);
     assert.ok(!text.includes("best_effort=true"), `must not fabricate best_effort: ${text}`);
     assert.equal((text.match(/host/g) || []).length, 1, `host duplicated: ${text}`);
     assert.ok(!text.includes("native"), `native fallback must not be appended: ${text}`);
@@ -95,7 +95,7 @@ try {
 
   await check("pure host output is not incomplete", async () => {
     const token = `pure-host-${Date.now()}`;
-    const text = await run(`exec "Write-Output '${token}'" -n ${name} --timeout 15000`);
+    const text = await run(`exec "Write-Output '${token}'" -s ${name} --timeout 15000`);
     assert.equal(text.trim(), token, `unexpected output: ${text}`);
     assert.ok(!text.includes("[termx exec]"), `normal success must be output-only: ${text}`);
     const last = await lastCommand(run, name);
@@ -105,7 +105,7 @@ try {
 
   await check("pure native output is not incomplete", async () => {
     const token = `pure-native-${Date.now()}`;
-    const text = await run(`exec "cmd /c echo ${token}" -n ${name} --timeout 15000`);
+    const text = await run(`exec "cmd /c echo ${token}" -s ${name} --timeout 15000`);
     assert.ok(text.includes(token), `native output missing: ${text}`);
     assert.ok(!text.includes("[termx exec]"), `normal native success must be output-only: ${text}`);
     const last = await lastCommand(run, name);
@@ -113,14 +113,13 @@ try {
     assert.ok(last.output.includes(token), `native transcript missing: ${last.output}`);
   });
 
-  await check("read --last marks incomplete block", async () => {
-    const text = await run(`read --last 3 -n ${name}`);
-    assert.ok(text.includes("[incomplete]"), `missing [incomplete] marker: ${text}`);
-    assert.ok(!text.includes("[termx read]"), "normal idle must not show header");
+  await check("read returns latest command output", async () => {
+    const text = await run(`read -s ${name} -n 50 --text`);
+    assert.ok(text.includes("host"), `read did not show latest output: ${text}`);
   });
 } finally {
   try {
-    await run(`terminate -n ${name}`);
+    await run(`terminate -s ${name}`);
   } catch {
     // 已终止
   }

@@ -1,5 +1,5 @@
-// read --last N e2e：对 termx-service 验证多命令结果块（稳定 marker、
-// 泄漏防护、参数校验与 busy 等待上界）。
+// read/transcript e2e：对 termx-service 验证最新命令记录、read 行数/检索与
+// transcript limit/运行中状态。只使用 termx-pwsh 终端。
 //
 // 用法：node scripts/e2e/read-last-e2e.mjs <config-dir>
 // 说明：<config-dir> 为 termx-service 的配置目录（含 port/token），由
@@ -23,8 +23,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitInteractive(run, name, limitMs = 30_000) {
   const deadline = Date.now() + limitMs;
   while (Date.now() < deadline) {
-    const status = JSON.parse(await run(`status -n ${name}`));
-    if (status.snapshot?.interactive === "waiting_input") return true;
+    const status = JSON.parse(await run(`status -s ${name}`));
+    if (status.state === "waiting_input") return true;
     await sleep(500);
   }
   return false;
@@ -33,7 +33,7 @@ async function waitInteractive(run, name, limitMs = 30_000) {
 /** 用单行命令预热，失败重试；返回是否成功。 */
 async function warmup(run, name, attempts = 4) {
   for (let i = 0; i < attempts; i++) {
-    const out = await run(`exec "Write-Output 'warmup-ok'" -n ${name} --timeout 15000`);
+    const out = await run(`exec "Write-Output 'warmup-ok'" -s ${name} --timeout 15000`);
     if (out.trim() === "warmup-ok") return true;
     await sleep(2000);
   }
@@ -69,97 +69,57 @@ async function check(label, fn) {
   }
 }
 
-/** 断言文本不含命令文本/游标/URL，也没有正常 idle 的首行。 */
-function assertNoCommandLeak(text) {
-  assert.ok(!text.includes(token), "command text leaked");
-  assert.ok(!text.includes("$ "), "$ command leaked");
-  assert.ok(!text.includes("[cursor="), "cursor leaked");
-  assert.ok(!/https?:\/\//.test(text), "URL leaked");
-}
-
 try {
-  const created = await run(`local --runtime termx-pwsh -n ${name}`);
-  assert.match(created, /^terminal_id=/, `local failed: ${created}`);
+  const created = await run(`local --runtime termx-pwsh --allow-injection --name ${name}`);
+  assert.match(created, /^session_id=/, `local failed: ${created}`);
   assert.ok(await waitInteractive(run, name), "termx-pwsh did not reach waiting_input");
   assert.ok(await warmup(run, name), "termx-pwsh warmup exec failed");
 
   for (let i = 0; i < outputs.length; i += 1) {
     const out = await run(
-      `exec "Write-Output '${outputs[i]}' # ${token}-${i + 1}" -n ${name} --timeout 15000`,
+      `exec "Write-Output '${outputs[i]}' # ${token}-${i + 1}" -s ${name} --timeout 15000`,
     );
     assert.equal(out.trim(), outputs[i], `exec ${i + 1} output mismatch: ${out}`);
     assert.ok(!out.includes(token), "exec echoed command text");
   }
 
-  await check("read --last 3 returns all outputs with stable markers", async () => {
-    const text = await run(`read --last 3 -n ${name}`);
-    assert.ok(!text.includes("[termx read]"), "normal idle must not show header");
-    assertNoCommandLeak(text);
-    for (const out of outputs) assert.ok(text.includes(out), `missing ${out}`);
-    assert.equal((text.match(/--- termx result \d+\/3 ---/g) || []).length, 3);
-    assert.ok(text.indexOf(outputs[0]) < text.indexOf(outputs[1]));
-    assert.ok(text.indexOf(outputs[1]) < text.indexOf(outputs[2]));
+  await check("transcript --limit 2 returns the latest two commands", async () => {
+    const result = JSON.parse(await run(`transcript -s ${name} --limit 2 --json`));
+    const commands = result.commands || [];
+    assert.equal(commands.length, 2);
+    assert.equal(commands[0].output.trim(), outputs[1]);
+    assert.equal(commands[1].output.trim(), outputs[2]);
+    assert.ok(!commands.some((command) => command.output.includes(token)), "command text leaked");
   });
 
-  await check("read --last 2 (-l alias) returns the last two only", async () => {
-    const text = await run(`read -l 2 -n ${name}`);
-    assertNoCommandLeak(text);
-    assert.ok(!text.includes(outputs[0]), "older output must be excluded");
-    assert.ok(text.includes(outputs[1]) && text.includes(outputs[2]));
-    assert.equal((text.match(/--- termx result \d+\/2 ---/g) || []).length, 2);
+  await check("read -n returns recent output including all completed results", async () => {
+    const text = await run(`read -s ${name} -n 50 --text`);
+    for (const out of outputs) assert.ok(text.includes(out), `missing ${out}: ${text}`);
   });
 
-  await check("read --last rejects N < 1", async () => {
-    const text = await run(`read --last 0 -n ${name}`);
-    assert.ok(text.includes("--last must be >= 1"), text);
+  await check("read --grep filters the retained output", async () => {
+    const text = await run(`read -s ${name} --grep beta-read-last-2 --text`);
+    assert.ok(text.includes(outputs[1]), `grep missed expected line: ${text}`);
+    assert.ok(!text.includes(outputs[0]), `grep returned unrelated line: ${text}`);
   });
 
-  await check("read --last rejects --includeCommand", async () => {
-    const text = await run(`read --last 3 --includeCommand -n ${name}`);
-    assert.ok(text.includes("--last cannot be combined"), text);
-  });
-
-  await check("read --last rejects -s", async () => {
-    const text = await run(`read --last 2 -s history -n ${name}`);
-    assert.ok(text.includes("--last cannot be combined"), text);
-  });
-
-  await check("read --last rejects legacy flags", async () => {
-    const text = await run(`read --last 2 --tail-lines 5 -n ${name}`);
-    assert.ok(text.includes("--last cannot be combined"), text);
-  });
-
-  await check("read --last busy wait is bounded and completed-only", async () => {
-    await run(`exec "Start-Sleep -Seconds 6" -n ${name} --async`);
+  await check("running exec is visible in transcript before completion", async () => {
+    await run(`exec "Start-Sleep -Seconds 6" -s ${name} --async`);
     let running = false;
     for (let i = 0; i < 25; i += 1) {
-      const result = JSON.parse(await run(`transcript -n ${name} --json`));
+      const result = JSON.parse(await run(`transcript -s ${name} --limit 1 --json`));
       const commands = result.commands || [];
       running = commands[commands.length - 1]?.status === "running";
       if (running) break;
       await sleep(150);
     }
     assert.ok(running, "sleep command did not become running");
-
-    const started = Date.now();
-    const text = await run(`read --last 1 --timeout 300 -n ${name}`);
-    const elapsed = Date.now() - started;
-    assert.ok(
-      text.includes("[termx read]") &&
-        text.includes("source=history state=busy note=completed-only"),
-      text,
-    );
-    assert.ok(text.includes(outputs[2]), "last completed output missing");
-    assertNoCommandLeak(text);
-    assert.ok(!text.includes("Start-Sleep"), "running command text leaked");
-    assert.ok(elapsed < 4000, `bounded wait took ${elapsed}ms`);
-    console.log(`busy wait elapsed=${elapsed}ms`);
   });
 } finally {
   try {
-    await run(`terminate -n ${name}`);
+    await run(`terminate -s ${name}`);
   } catch {
-    // 已终止
+    // 终端可能已不存在
   }
   client.close();
 }
