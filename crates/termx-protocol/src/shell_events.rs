@@ -22,6 +22,8 @@ pub enum ShellEventKind {
     Sync,
     /// 同步确认（`K`）：service 在屏障与应用完成后回写，`code` 0 成功、1 失败。
     SyncAck,
+    /// 输入行开始读取（`I`）：之后的 PTY 回显不属于后台输出。
+    InputStart,
 }
 
 impl ShellEventKind {
@@ -36,6 +38,7 @@ impl ShellEventKind {
             Self::CommandAbort => "X",
             Self::Sync => "S",
             Self::SyncAck => "K",
+            Self::InputStart => "I",
         }
     }
 
@@ -50,6 +53,7 @@ impl ShellEventKind {
             "X" => Some(Self::CommandAbort),
             "S" => Some(Self::Sync),
             "K" => Some(Self::SyncAck),
+            "I" => Some(Self::InputStart),
             _ => None,
         }
     }
@@ -97,6 +101,7 @@ mod tests {
             ShellEventKind::CommandAbort,
             ShellEventKind::Sync,
             ShellEventKind::SyncAck,
+            ShellEventKind::InputStart,
         ] {
             assert_eq!(ShellEventKind::parse(kind.as_str()), Some(kind));
         }

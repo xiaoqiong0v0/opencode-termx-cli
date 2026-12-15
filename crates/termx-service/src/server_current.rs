@@ -2735,7 +2735,14 @@ fn shell_pump(shared: SharedState, id: String, mut events: mpsc::Receiver<ShellE
         let now = now_rfc3339();
         let mut state = lock_shared(&shared);
         match state.tree.managed_apply(&id, &event, &now) {
-            Ok(_) => broadcast_pending(&mut state, &id),
+            Ok(_) => {
+                if state.tree.managed_take_background_output(&id) {
+                    let _ = state
+                        .tree
+                        .push_background_output_warning(&id, &now);
+                }
+                broadcast_pending(&mut state, &id);
+            }
             Err(SessionTreeError::AlreadyTerminal) | Err(SessionTreeError::NotFound) => break,
             Err(error) => {
                 tracing::warn!(

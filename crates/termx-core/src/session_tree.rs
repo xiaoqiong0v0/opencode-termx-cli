@@ -1179,6 +1179,48 @@ impl SessionTree {
         Ok(changed)
     }
 
+    /// 取出并清除上一条命令的“D 后后台输出”检测标志。
+    ///
+    /// 会话不存在/未启用/无该标志返回 false。
+    pub fn managed_take_background_output(&mut self, id: &str) -> bool {
+        self.sessions
+            .get_mut(id)
+            .and_then(|entry| entry.managed.as_mut())
+            .is_some_and(ManagedTranscript::take_background_output)
+    }
+
+    /// 为会话追加一次后台输出警告；同一会话只发一次。
+    ///
+    /// 同时写入 `Session.warnings` 并发出 `resource_warning` 事件，保证
+    /// `status`/`tree` 与 attach 订阅者都能看到。
+    pub fn push_background_output_warning(
+        &mut self,
+        id: &str,
+        ts: &str,
+    ) -> Result<bool, SessionTreeError> {
+        let depth = self
+            .sessions
+            .get(id)
+            .ok_or(SessionTreeError::NotFound)?
+            .session
+            .depth;
+        let warning = Warning {
+            code: "background_output".to_string(),
+            severity: Severity::Warn,
+            session_id: id.to_string(),
+            depth,
+            metrics: serde_json::json!({}),
+            message: "检测到命令结束后的后台输出，命令输出可能不完整 / background output detected after command end; command output may be incomplete".to_string(),
+        };
+        let emitted = self.push_resource_warning(id, &warning, ts)?;
+        if emitted {
+            if let Some(entry) = self.sessions.get_mut(id) {
+                entry.session.warnings.push(warning);
+            }
+        }
+        Ok(emitted)
+    }
+
     /// 把 C/D 窗口内的 PTY 输出交给事件驱动记录，仅在无 `O` 时用于 transcript。
     ///
     /// 会话不存在或已终态返回错误；service 的 PTY 泵可安全忽略。

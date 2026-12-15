@@ -127,7 +127,7 @@
 
 | 阶段 | 内容 |
 |---|---|
-| P0 后台隔离（部分实现） | 识别 `&`/Start-Job/Start-Process/daemon，起独立 child session；无法隔离显式标记；模型可 tree/read/status/terminate。已实现 `Start-Process -NoNewWindow` 及内置 `start`/`saps` 别名改写；`-NoNewWindow -PassThru` 保留原命令但标 `incomplete` 并警告；daemon 兜底仍待做 |
+| P0 后台隔离（部分实现） | 识别 `&`/Start-Job/Start-Process/daemon，起独立 child session；无法隔离显式标记；模型可 tree/read/status/terminate。已实现 `Start-Process -NoNewWindow` 及内置 `start`/`saps` 别名改写；`-NoNewWindow -PassThru` 保留原命令但标 `incomplete` 并警告；daemon 在 prompt 结束（`B`）后检测 `C` 前的 PTY 字节（剔除 `I..C` 本行输入回显），标上一条命令 `incomplete` 并发 `background_output` 警告 |
 | P1 输出完整性 | `Exited` → `exit_pending` → drain/EOF/close → `mark_exited`；不再提前 break 丢尾部输出 |
 | P2 同步协议（已实现） | 事件通道双向 `sync`/`sync_ack`，token 同源；host 在 C/D 前同步，service 侧 barrier + 等待 Output 已应用；超时由 D 的 `dropped` 显式降级。当前 `pty_window` 以同步后的 C/D 窗口文本记录，C/D 字节 cursor 尚未单独暴露到 `CommandRecord` |
 | P3 `pty_window`（已实现） | 无 `O` 时按 `[C_cursor, D_cursor)` 收 PTY 输出并标 `source=pty_window`；有 `O` 时忽略避免双写；混合/截断标 `incomplete` |
@@ -136,7 +136,7 @@
 ## 12. 风险
 
 - **ConPTY / Unix drain 语义不同**：Windows ConPTY 的关闭与刷新时机、Unix `read` 返回 EOF 的时机不一致；屏障与终态判定需按平台分别取证，不能互相假设。
-- **前台命令 fork daemon 并继承 PTY**：窗口会被后台写入污染；必须在启动时隔离或显式拒绝，事后无法拆分。
+- **前台命令 fork daemon 并继承 PTY**：窗口会被后台写入污染；无法事后拆分。当前在 `B` 后捕获 PTY 字节并剔除本行输入回显，标上一条命令 `incomplete` 并发 `background_output` 警告；A..B prompt 窗口内及 `D..A` 缺口内的后台字节仍可能被忽略。
 - **同步阻塞影响交互延迟**：`sync` 往返是有延迟的；drain 必须有限界，超时只能显式降级，不能阻塞整个会话。
 - **进程级 PTY 破坏 job control**：为「精确」给每个进程单独 PTY 会破坏 `isatty`、`/dev/tty`、前后台切换；不做，只按会话边界隔离。
 - **协议未冻结**：`sync`/`sync_ack`、`pty_window`、degraded 标记等字段实现前不写入 `PROTOCOL.md`；本文件与实现同批并入协议。
