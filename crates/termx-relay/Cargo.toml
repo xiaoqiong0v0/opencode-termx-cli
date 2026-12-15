@@ -21,3 +21,7 @@ tokio = { workspace = true }
 [dev-dependencies]
 tempfile = "3"
 termx-service = { path = "../termx-service" }
+
+[target.'cfg(windows)'.dependencies]
+# 直接设置控制台输入模式：crossterm raw mode 不启用 VT input，方向键会变成扫描码。
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }

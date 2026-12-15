@@ -615,11 +615,13 @@ async fn wait_until(deadline: Option<Instant>) {
 }
 
 /// raw mode 守卫：启用成功后在 Drop 时恢复。
+#[cfg(not(windows))]
 struct RawModeGuard {
     /// 是否真正启用过。
     enabled: bool,
 }
 
+#[cfg(not(windows))]
 impl RawModeGuard {
     /// 不启用 raw mode 的守卫（detach 模式下使用）。
     fn disabled() -> Self {
@@ -637,12 +639,78 @@ impl RawModeGuard {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         if self.enabled {
             let _ = crossterm::terminal::disable_raw_mode();
         }
     }
+}
+
+/// Windows raw mode：除清掉行输入/回显/处理 Ctrl-C 外，还必须开启
+/// `ENABLE_VIRTUAL_TERMINAL_INPUT`，否则方向键/功能键以扫描码而不是 VT
+/// 序列写入 stdin，父端会转发错字节给 child。
+#[cfg(windows)]
+struct RawModeGuard {
+    /// 启用前的 `GetConsoleMode` 原型；`None` 表示未接管。
+    original_mode: Option<u32>,
+}
+
+#[cfg(windows)]
+impl RawModeGuard {
+    /// 不启用 raw mode 的守卫（detach 模式下使用）。
+    fn disabled() -> Self {
+        Self { original_mode: None }
+    }
+
+    /// TTY 时启用带 VT input 的 raw mode；非 TTY 直接返回未接管守卫。
+    fn enable() -> Result<Self, RelayError> {
+        use windows::Win32::System::Console::{
+            CONSOLE_MODE, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        };
+
+        if !std::io::stdin().is_terminal() {
+            return Ok(Self {
+                original_mode: None,
+            });
+        }
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) }
+            .map_err(|error| RelayError::RawMode(error.to_string()))?;
+        let mut current = CONSOLE_MODE(0);
+        unsafe { GetConsoleMode(handle, &mut current) }
+            .map_err(|error| RelayError::RawMode(error.to_string()))?;
+        let next = CONSOLE_MODE(windows_vt_raw_mode(current.0));
+        unsafe { SetConsoleMode(handle, next) }
+            .map_err(|error| RelayError::RawMode(error.to_string()))?;
+        Ok(Self {
+            original_mode: Some(current.0),
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Console::{CONSOLE_MODE, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode};
+
+        if let Some(original) = self.original_mode {
+            if let Ok(handle) = unsafe { GetStdHandle(STD_INPUT_HANDLE) } {
+                let _ = unsafe { SetConsoleMode(handle, CONSOLE_MODE(original)) };
+            }
+        }
+    }
+}
+
+/// 由原控制台输入模式计算带 VT input 的 raw mode。
+#[cfg(windows)]
+fn windows_vt_raw_mode(mode: u32) -> u32 {
+    use windows::Win32::System::Console::{
+        ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
+    };
+
+    let clear = ENABLE_LINE_INPUT.0 | ENABLE_ECHO_INPUT.0 | ENABLE_PROCESSED_INPUT.0;
+    (mode & !clear) | ENABLE_VIRTUAL_TERMINAL_INPUT.0
 }
 
 /// 平台退出信号；Unix 同时监听 SIGTERM，其余平台只监听 Ctrl-C。
@@ -694,5 +762,27 @@ mod tests {
         let reference = session_ref("abc");
         assert_eq!(reference.session_id.as_deref(), Some("abc"));
         assert!(reference.path.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_raw_mode_enables_vt_input() {
+        use windows::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
+            ENABLE_VIRTUAL_TERMINAL_INPUT,
+        };
+
+        let extra = 0x80;
+        let original = ENABLE_LINE_INPUT.0
+            | ENABLE_ECHO_INPUT.0
+            | ENABLE_PROCESSED_INPUT.0
+            | extra;
+        let mode = windows_vt_raw_mode(original);
+        assert_eq!(
+            mode & (ENABLE_LINE_INPUT.0 | ENABLE_ECHO_INPUT.0 | ENABLE_PROCESSED_INPUT.0),
+            0
+        );
+        assert_ne!(mode & ENABLE_VIRTUAL_TERMINAL_INPUT.0, 0);
+        assert_ne!(mode & extra, 0, "无关控制台标志必须保留");
     }
 }
