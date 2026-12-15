@@ -105,6 +105,10 @@ const RELAY_SESSION_ID_ENV: &str = "TERMX_SESSION_ID";
 const RELAY_PATH_ENV: &str = "TERMX_RELAY_PATH";
 /// 受管 spawn 注入的 runtime id；relay 据此让 child 继续走受管 runtime。
 const RELAY_RUNTIME_ID_ENV: &str = "TERMX_RUNTIME_ID";
+/// 受管 spawn 注入的自定义 token 文件路径（仅 service 用 `--token-file` 时）。
+const RELAY_TOKEN_FILE_ENV: &str = "TERMX_TOKEN_FILE";
+/// 直接 token 环境变量；自定义 token 文件时从 relay 环境移除，避免优先级冲突。
+const RELAY_TOKEN_ENV: &str = "TERMX_TOKEN";
 
 /// 每会话进程句柄（PTY 或 stdio）。
 pub(crate) type Handle = Arc<Mutex<ProcHandle>>;
@@ -169,6 +173,8 @@ pub(crate) struct Shared {
     dsr_tail: HashMap<String, Vec<u8>>,
     /// service 配置目录；受管 spawn 据此注入 `TERMX_CONFIG_DIR`。
     config_dir: PathBuf,
+    /// 自定义 token 文件绝对路径；`Some` 时注入 `TERMX_TOKEN_FILE`。
+    token_file: Option<PathBuf>,
 }
 
 impl Shared {
@@ -179,6 +185,7 @@ impl Shared {
         run_timeout: u64,
         exec_timeout: u64,
         config_dir: PathBuf,
+        token_file: Option<PathBuf>,
     ) -> Self {
         Self {
             tree: SessionTree::with_read_buffer(limits, read_buffer_bytes),
@@ -191,6 +198,7 @@ impl Shared {
             last_seq: HashMap::new(),
             dsr_tail: HashMap::new(),
             config_dir,
+            token_file,
         }
     }
 }
@@ -356,6 +364,17 @@ impl CurrentService {
         let read_buffer_bytes = config.read_buffer_bytes;
         let run_timeout = config.run_timeout;
         let exec_timeout = config.exec_timeout;
+        // relay 从 child cwd 启动，自定义 token 文件路径必须绝对化后再注入。
+        let token_file = config.token_file.as_ref().map(|path| {
+            let absolute = if path.is_absolute() {
+                path.clone()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(path))
+                    .unwrap_or_else(|_| path.clone())
+            };
+            std::fs::canonicalize(&absolute).unwrap_or(absolute)
+        });
         Ok(Self {
             listener,
             shared: Arc::new(Mutex::new(Shared::new(
@@ -364,6 +383,7 @@ impl CurrentService {
                 run_timeout,
                 exec_timeout,
                 config_dir,
+                token_file,
             ))),
             token,
             local_addr,
@@ -1389,9 +1409,18 @@ impl Conn {
             version,
         } = plan;
         // host 接入 relay 的环境变量由 service 权威注入（覆盖同名值）。
-        let config_dir = { lock_shared(&self.shared).config_dir.clone() };
+        let (config_dir, token_file) = {
+            let state = lock_shared(&self.shared);
+            (state.config_dir.clone(), state.token_file.clone())
+        };
         let mut config = pty_config(&params);
-        if let Err(error) = relay_env(&mut config.env, &config_dir, &id, relay_binary_path()) {
+        if let Err(error) = relay_env(
+            &mut config.env,
+            &config_dir,
+            &id,
+            relay_binary_path(),
+            token_file.as_deref(),
+        ) {
             let mut state = lock_shared(&self.shared);
             let _ = state.tree.mark_error(&id, ErrorCode::Internal, &error, &now);
             return Err(RpcError::new(ErrorCode::Internal, error));
@@ -2300,18 +2329,21 @@ fn pty_config(params: &CreateParams) -> PtyConfig {
 /// 原样保留）：
 /// - `TERMX_CONFIG_DIR`：service 配置目录；
 /// - `TERMX_SESSION_ID`：本次新建的会话 id；
-/// - `TERMX_RELAY_PATH`：`relay` 为 `Some` 时写该绝对路径，否则不写。
+/// - `TERMX_RELAY_PATH`：`relay` 为 `Some` 时写该绝对路径，否则不写；
+/// - `TERMX_TOKEN_FILE`：`token_file` 为 `Some` 时写该绝对路径，并空串覆盖
+///   `TERMX_TOKEN`，避免 relay 读到与 service 不同的 token。
 ///
 /// `env` 为 `None` 时先建表（底层以父环境为基线再覆盖）。
 ///
 /// # 错误
-/// `config_dir` 非法 UTF-8 时返回中英成对的原因说明；调用方必须把它当作
-/// 创建失败上报，不得静默丢弃该变量。
+/// `config_dir` / `token_file` 非法 UTF-8 时返回中英成对的原因说明；调用方必须
+/// 把它当作创建失败上报，不得静默丢弃该变量。
 fn relay_env(
     env: &mut Option<BTreeMap<String, String>>,
     config_dir: &Path,
     session_id: &str,
     relay: Option<PathBuf>,
+    token_file: Option<&Path>,
 ) -> Result<(), String> {
     let config_dir = config_dir.to_str().ok_or_else(|| {
         format!(
@@ -2320,9 +2352,27 @@ fn relay_env(
             config_dir.display()
         )
     })?;
+    let token_file = token_file
+        .map(|path| {
+            path.to_str().map(str::to_string).ok_or_else(|| {
+                format!(
+                    "token 文件路径不是合法 UTF-8，无法注入 {RELAY_TOKEN_FILE_ENV} / \
+                     token file path is not valid UTF-8, cannot inject {RELAY_TOKEN_FILE_ENV}: {}",
+                    path.display()
+                )
+            })
+        })
+        .transpose()?;
     let map = env.get_or_insert_with(BTreeMap::new);
     map.insert(RELAY_CONFIG_DIR_ENV.to_string(), config_dir.to_string());
     map.insert(RELAY_SESSION_ID_ENV.to_string(), session_id.to_string());
+    // 用空串覆盖父环境同名键：PtyConfig.env 是覆盖表，单纯 remove 不会
+    // 阻止子进程继承 service 进程里的旧值（client 对空串视为未设置）。
+    map.insert(RELAY_TOKEN_FILE_ENV.to_string(), String::new());
+    if let Some(path) = token_file {
+        map.insert(RELAY_TOKEN_FILE_ENV.to_string(), path);
+        map.insert(RELAY_TOKEN_ENV.to_string(), String::new());
+    }
     if let Some(path) = relay {
         match path.to_str() {
             Some(utf8) => {
@@ -2999,7 +3049,10 @@ mod relay_env_tests {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
-    use super::{RELAY_CONFIG_DIR_ENV, RELAY_PATH_ENV, RELAY_SESSION_ID_ENV, relay_env};
+    use super::{
+        RELAY_CONFIG_DIR_ENV, RELAY_PATH_ENV, RELAY_SESSION_ID_ENV, RELAY_TOKEN_ENV,
+        RELAY_TOKEN_FILE_ENV, relay_env,
+    };
 
     /// 一个与 service 无关的普通 env 键，注入后必须原样保留。
     const OTHER_KEY: &str = "OTHER_ENV";
@@ -3012,7 +3065,7 @@ mod relay_env_tests {
             (OTHER_KEY.to_string(), "keep".to_string()),
         ]));
         let relay = PathBuf::from("/opt/termx/termx-relay");
-        relay_env(&mut env, Path::new("/cfg/termx"), "01TEST", Some(relay.clone()))
+        relay_env(&mut env, Path::new("/cfg/termx"), "01TEST", Some(relay.clone()), None)
             .expect("合法 UTF-8 目录应注入成功");
 
         let env = env.expect("注入后 env 表应存在");
@@ -3038,11 +3091,61 @@ mod relay_env_tests {
         );
     }
 
+    /// 自定义 token 文件路径进入 relay 环境，并移除可能冲突的直接 token。
+    #[test]
+    fn relay_env_injects_custom_token_file_and_removes_token_env() {
+        let mut env = Some(BTreeMap::from([(
+            RELAY_TOKEN_ENV.to_string(),
+            "inherited-token".to_string(),
+        )]));
+        relay_env(
+            &mut env,
+            Path::new("/cfg/termx"),
+            "01TEST",
+            None,
+            Some(Path::new("/secret/custom-token")),
+        )
+        .expect("合法 UTF-8 token 路径应注入成功");
+
+        let env = env.expect("注入后 env 表应存在");
+        assert_eq!(
+            env.get(RELAY_TOKEN_FILE_ENV).map(String::as_str),
+            Some("/secret/custom-token")
+        );
+        assert_eq!(
+            env.get(RELAY_TOKEN_ENV).map(String::as_str),
+            Some(""),
+            "冲突的 TERMX_TOKEN 必须被空串覆盖"
+        );
+    }
+
+    /// 无自定义 token 文件时清理继承的 `TERMX_TOKEN_FILE`，保留直接 token。
+    #[test]
+    fn relay_env_without_custom_token_file_clears_inherited_path() {
+        let mut env = Some(BTreeMap::from([
+            (RELAY_TOKEN_ENV.to_string(), "keep-token".to_string()),
+            (RELAY_TOKEN_FILE_ENV.to_string(), "/stale/token".to_string()),
+        ]));
+        relay_env(&mut env, Path::new("/cfg/termx"), "01TEST", None, None)
+            .expect("应注入成功");
+
+        let env = env.expect("注入后 env 表应存在");
+        assert_eq!(
+            env.get(RELAY_TOKEN_ENV).map(String::as_str),
+            Some("keep-token")
+        );
+        assert_eq!(
+            env.get(RELAY_TOKEN_FILE_ENV).map(String::as_str),
+            Some(""),
+            "继承的 TERMX_TOKEN_FILE 必须被空串覆盖"
+        );
+    }
+
     /// 无 relay 二进制时不写 `TERMX_RELAY_PATH`，且从 `None` 建表。
     #[test]
     fn relay_env_omits_relay_path_when_binary_absent() {
         let mut env = None;
-        relay_env(&mut env, Path::new("/cfg/termx"), "01TEST", None)
+        relay_env(&mut env, Path::new("/cfg/termx"), "01TEST", None, None)
             .expect("合法 UTF-8 目录应注入成功");
 
         let env = env.expect("注入后 env 表应存在");
@@ -3060,7 +3163,7 @@ mod relay_env_tests {
     #[test]
     fn relay_env_rejects_non_utf8_config_dir() {
         let mut env = None;
-        let error = relay_env(&mut env, &non_utf8_path(), "01TEST", None)
+        let error = relay_env(&mut env, &non_utf8_path(), "01TEST", None, None)
             .expect_err("非 UTF-8 配置目录必须报错");
         assert!(
             error.contains(RELAY_CONFIG_DIR_ENV) && error.contains("UTF-8"),

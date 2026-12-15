@@ -58,7 +58,7 @@
 - 如果连 OS PTY/ConPTY 都不允许：只能支持普通程序的 stdin/stdout 管道模式，无法可靠支持 vim/top/ssh 密码提示等全屏交互程序；这是范围裁剪，不是实现细节。
 
 ## CLI 用法
-`termx` 通过环回 TCP 连接当前 `CurrentService`（`termx/1`）。默认从非空 `TERMX_CONFIG_DIR` 或 `--config-dir <DIR>` 读取 `port`/`token`；也可用 `--port <N>` + `--token <TOKEN>` 显式覆盖。token 优先级：`--token` > `TERMX_TOKEN` > `<config-dir>/token`。
+`termx` 通过环回 TCP 连接当前 `CurrentService`（`termx/1`）。默认从非空 `TERMX_CONFIG_DIR` 或 `--config-dir <DIR>` 读取 `port`/`token`；也可用 `--port <N>` + `--token <TOKEN>` 显式覆盖。token 优先级：`--token` > `TERMX_TOKEN` > `TERMX_TOKEN_FILE` 指定的文件 > `<config-dir>/token`。
 
 定位与命名：**已有会话一律 `-s, --session <id|path>`**（支持 `a/b` 嵌套路径，默认 `default`）；**创建命令的新会话名用 `--name <path段>`**（默认 `default`）；行数用 `-n, --lines <N>`（默认 100）。不设任何别名。
 

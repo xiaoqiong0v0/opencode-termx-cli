@@ -7,7 +7,7 @@ adapter 是**薄层**：只把模型工具调用映射为 `termx-service` 的 RP
 
 ## 1. 连接与鉴权
 - 发现：读取配置目录下 `port` 与 `token`（`TERMX_CONFIG_DIR` 可覆盖），组装 `127.0.0.1:<port>` 的 TCP 行 JSON 连接。
-- 令牌优先级：`--token-file` > `TERMX_TOKEN` > 默认 token 文件；显式 `--endpoint` 只替换地址，不改变 token 优先级。
+- token 优先级（service）：`--token-file` > `TERMX_TOKEN` > 默认 token 文件；客户端/relay：`TERMX_TOKEN` > `TERMX_TOKEN_FILE` > 默认 token 文件；显式 `--endpoint` 只替换地址，不改变 token 优先级。
 - 首帧必须 `hello{proto:"termx/1", token, client}`；`hello` 不携带连接级身份字段。失败错误：`auth_failed` / `version_mismatch`。
 - **访问控制 manager 全局**：持 token 的客户端可对任意 session 执行只读/附着方法（`session.tree` / `session.status` / `session.read` / `session.attach` / `session.transcript`）；**输入**由 lease 控制（`session.claim` → `session.send`）。不存在按 opencode 会话划分的可见性或权限。
 - 连接缓存键为 `endpoint + token`；同一 opencode 会话可复用一条连接，也可多会话共用连接，语义无差别。

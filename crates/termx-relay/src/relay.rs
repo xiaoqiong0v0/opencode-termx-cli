@@ -19,7 +19,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use termx_client::{
-    TERMX_TOKEN_ENV,
+    TERMX_TOKEN_ENV, TERMX_TOKEN_FILE_ENV,
     current::{CurrentClient, CurrentClientConfig, CurrentClientError},
 };
 use termx_protocol::contract::{
@@ -55,8 +55,9 @@ const RESIZE_WARNING: &str = "termx-relay: 初始 resize 失败 / initial resize
 ///
 /// `TERMX_SESSION_ID` 指向父会话，透传会让 child 冒充父身份；
 /// `TERMX_EVENT_*` 是注入 runtime 的事件通道凭据，不属于普通 child。
-const SENSITIVE_ENV_KEYS: [&str; 4] = [
+const SENSITIVE_ENV_KEYS: [&str; 5] = [
     TERMX_TOKEN_ENV,
+    TERMX_TOKEN_FILE_ENV,
     "TERMX_EVENT_ENDPOINT",
     "TERMX_EVENT_TOKEN",
     SESSION_ID_ENV,

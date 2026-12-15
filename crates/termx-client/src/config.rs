@@ -19,6 +19,8 @@ use crate::ClientError;
 pub const TERMX_CONFIG_DIR_ENV: &str = "TERMX_CONFIG_DIR";
 /// token 覆盖变量；非空时优先于 token 文件。
 pub const TERMX_TOKEN_ENV: &str = "TERMX_TOKEN";
+/// 自定义 token 文件路径；非空时优先于配置目录下的默认 token 文件。
+pub const TERMX_TOKEN_FILE_ENV: &str = "TERMX_TOKEN_FILE";
 /// 端口文件名。
 pub const PORT_FILE_NAME: &str = "port";
 /// token 文件名。
@@ -210,7 +212,7 @@ pub(crate) fn read_port(config_dir: &Path) -> Result<u16, ClientError> {
     Ok(port)
 }
 
-/// 读取 token：非空 `TERMX_TOKEN` 覆盖 token 文件。
+/// 读取 token：非空 `TERMX_TOKEN` > 非空 `TERMX_TOKEN_FILE` > 默认 token 文件。
 pub(crate) fn read_token<F>(config_dir: &Path, env: &F) -> Result<String, ClientError>
 where
     F: Fn(&str) -> Option<OsString>,
@@ -221,6 +223,12 @@ where
         .filter(|value| !value.is_empty())
     {
         return Ok(token);
+    }
+    if let Some(path) = env(TERMX_TOKEN_FILE_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        return read_trimmed(&path, "token");
     }
     read_trimmed(&config_dir.join(TOKEN_FILE_NAME), "token")
 }
@@ -278,6 +286,22 @@ mod tests {
 
         let config = ClientConfig::discover_with(env_from(&env)).expect("发现配置");
         assert_eq!(config.token, "env-token");
+    }
+
+    #[test]
+    fn discover_reads_custom_token_file_env() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        fs::write(dir.path().join(PORT_FILE_NAME), "1234").expect("写端口文件");
+        fs::write(dir.path().join(TOKEN_FILE_NAME), "default-token").expect("写默认 token");
+        let custom = dir.path().join("custom-token");
+        fs::write(&custom, " custom-token \n").expect("写自定义 token");
+
+        let mut env = HashMap::new();
+        env.insert(TERMX_CONFIG_DIR_ENV, dir.path().as_os_str().to_owned());
+        env.insert(TERMX_TOKEN_FILE_ENV, custom.as_os_str().to_owned());
+
+        let config = ClientConfig::discover_with(env_from(&env)).expect("发现配置");
+        assert_eq!(config.token, "custom-token");
     }
 
     #[test]
