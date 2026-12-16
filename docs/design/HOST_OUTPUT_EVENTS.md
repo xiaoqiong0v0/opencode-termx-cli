@@ -31,7 +31,7 @@ D  -> 命令结束，使用 C 的 command-id
 - `O` 来源终端的命令**只由宿主 `D` 结束**：1s 静默判定完全不生效，避免 `Start-Sleep 3` 这类长时间无输出的命令在日志里提前变成 `best_effort done` 并返回空输出。
 - native/直接 console 命令没有 `O` 时，service 把 `C..D` 的 PTY 输出收进有界兜底缓冲；`D` 时若没有任何 `O`，并入 transcript。出现 `O` 时兜底不并入输出（避免双写），但缓冲保留作覆盖比对证据。
 - 混合 host + native 的命令（例如先 `Write-Output` 再调 native 程序）一旦同时出现 `O` 与 PTY 兜底，兜底不并入输出，但该命令会标记 `incomplete=true`：native 段文本可能缺失。`incomplete` 只是“文本可能不完整”的显式标记，不改变命令状态/退出码。
-- `D` 后迟到的 PTY 文本在受管事件路径（`ManagedTranscript`）按窗口归因：`D..A` 缺口内字节在 `A` 到达时立即结算为上一条命令的后台证据（不等下一条 `C`）；`A..B` prompt 窗口字节属于 prompt；`B..I` 窗口字节结算为后台证据；`I` 后的输入回显（含空回车/Ctrl-C 的 `I..A` 字节）在 `A` 清空输入窗口、不归因上一条命令。不设固定宽限窗。旧 PTY transcript + `allow_late_output` 路径仍保留 5s 宽限窗归因（超窗暂存 pre-command 缓冲），不是受管事件路径。
+- `D` 后迟到的 PTY 文本在受管事件路径（`ManagedTranscript`）按窗口归因：`D..A` 缺口内字节在 `A` 到达时立即结算为上一条命令的后台证据（不等下一条 `C`）；`A..B` prompt 窗口字节属于 prompt；`B..I` 窗口（`I` 到达前）字节在 `I` 到达时结算为后台证据，无 `I` 的 `B..C` 窗口在 `C` 结算；`I` 之后到 `C` 之间的 PTY 字节（回显/编辑/补全/终端渲染）在 `C` 一律清空、不结算后台证据，不按文本比较；含空回车/Ctrl-C 的 `I..A` 字节在 `A` 清空输入窗口、不归因上一条命令。不设固定宽限窗。旧 PTY transcript + `allow_late_output` 路径仍保留 5s 宽限窗归因（超窗暂存 pre-command 缓冲），不是受管事件路径。
 - 事件通道结束（宿主退出/管道断开）时，service 把该终端切回非事件输出模式（`output_from_events=false`）：不会再有 `O`/`D`，下一次 idle tick 的静默判定可提升已收集的 PTY 兜底。
 - 旧端/显式 `TERMX_PWSH_PTY_TRANSCRIPT=1` 才走旧 PTY transcript + `allow_late_output`，不是新端正常路径；该变量是 **service 进程级**开关，影响该进程后续创建的所有终端，不是单终端参数。
 - TUI/全屏程序仍由 PTY 显示；屏幕重绘不是文本，不进入 transcript，也不伪装成文本输出。
@@ -75,7 +75,7 @@ D  -> 命令结束，使用 C 的 command-id
 - 命令执行中的交互输入（如 `Read-Host` 的提示与按键回显）仍在 active id 内，会作为 `O` 记录；它们属于该命令的可见输出，不是独立 prompt。等待输入判定命中时该命令带 `interactive=true`（弱语义，不做文本过滤）。
 - 远端 helper 事件通道已转发 `O` 的 `data`：远端结构化终端与本地同口径，`O` 为主、PTY 兜底（结束时有 `O` 不并入输出但保留比对证据、无 `O` 并入、必要时标 `incomplete`）。
 - 单条命令 transcript 输出上限 64 KiB；超限时保留前段并追加 `[output truncated]`，`incomplete` 不会因此自动置位（截断标记自身即证据）。
-- 非 Windows 主机的 console 写者探测固定为 `unknown`（显式 `pty_writers_unknown` 警告，不标 `incomplete`）；`B..I`/`I..C` 的终端模式切换字节（如 DECCKM）经 PTY 回显属于既有 Unix 限制，不引入文本猜测处理。
+- 非 Windows 主机的 console 写者探测固定为 `unknown`（显式 `pty_writers_unknown` 警告，不标 `incomplete`）；`B..I` 字节在 `I` 到达时结算为后台证据，`B..I` 的终端模式切换字节（如 DECCKM）经 PTY 回显仍属既有 Unix 假阳性限制、不引入文本猜测；`I..C` 输入阶段字节一律清空、不参与后台判定。
 
 ## 已知残余风险（不伪造状态）
 
