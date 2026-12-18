@@ -1,11 +1,13 @@
 # termx service e2e 统一入口：按套件构建 → 启动 termx-service → 跑对应 e2e → 只停本套件启动的服务。
-# 用法：pwsh -File scripts/run-termx-e2e.ps1 [-Suite payload|read-last|incomplete|all] [-Port 8170] [-TargetDir <dir>] [-RuntimeSource <dir>] [-SkipBuild]
-# -Suite all 时逐套件独立 config 目录并逐个跑；任一套件失败继续跑其余，最后汇总失败数并以非零退出。
+# 用法：pwsh -File scripts/run-termx-e2e.ps1 [-Suite payload|read-last|incomplete|start-process|all] [-Port 8170] [-TargetDir <dir>] [-RuntimeSource <dir>] [-SkipBuild]
+# -Suite all 只跑默认三套件（payload/read-last/incomplete）；start-process 必须显式指定，
+# 且需 -RuntimeSource 指向含 Start-Process 矩阵改写的独立 host 部署（如 .tmp/termx-pwsh-int）。
+# 逐套件独立 config 目录并逐个跑；任一套件失败继续跑其余，最后汇总失败数并以非零退出。
 # runtime catalog（termx-pwsh 等整包 pwsh）不随套件重建：每套件 config/runtimes 以目录 junction
 # 指向共享部署（-RuntimeSource，缺省 .tmp/termx-e2e-runtime；首次使用需把一份 termx-pwsh 部署放进去，
-# 结构为 index.json + termx-pwsh/）。
+# 结构为 index.json + termx-pwsh/）。不要改共享目录 .tmp/termx-e2e-runtime。
 param(
-  [ValidateSet('payload', 'read-last', 'incomplete', 'all')]
+  [ValidateSet('payload', 'read-last', 'incomplete', 'start-process', 'all')]
   [string]$Suite = 'all',
   [int]$Port = 8170,
   [string]$TargetDir = '',
@@ -19,6 +21,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $TargetDir) { $TargetDir = Join-Path $root '.tmp\target-ack' }
 if (-not $RuntimeSource) { $RuntimeSource = Join-Path $root '.tmp\termx-e2e-runtime' }
 $svcPath = Join-Path $TargetDir 'debug\termx-service.exe'
+$relayPath = Join-Path $TargetDir 'debug\termx-relay.exe'
 $pluginDir = Join-Path $root 'opencode-plugin\termx'
 $e2eBase = Join-Path $root '.tmp\termx-e2e'
 $suites = if ($Suite -eq 'all') { @('payload', 'read-last', 'incomplete') } else { @($Suite) }
@@ -66,7 +69,13 @@ function Invoke-Suite {
   if (-not (Test-Path (Join-Path $RuntimeSource 'index.json'))) {
     throw "missing runtime catalog: $RuntimeSource（需含 index.json 与 termx-pwsh/，可用 -RuntimeSource 指向一份已有部署）"
   }
-  New-Item -ItemType Junction -Path (Join-Path $configDir 'runtimes') -Target $RuntimeSource | Out-Null
+  # 只有 start-process 套件依赖 service 同目录的 termx-relay；旧 target 上别的套件 -SkipBuild 不要求它。
+  if ($Name -eq 'start-process' -and -not (Test-Path $relayPath)) {
+    throw "missing termx-relay next to service for start-process: $relayPath"
+  }
+  # junction 目标必须是绝对路径；相对 RuntimeSource 先按当前目录解析。
+  $runtimeSourceFull = (Resolve-Path $RuntimeSource).Path
+  New-Item -ItemType Junction -Path (Join-Path $configDir 'runtimes') -Target $runtimeSourceFull | Out-Null
 
   # 只清理同 target 下旧实例（精确 exe 路径过滤），绝不动其它 target 的常驻服务。
   Get-Process termx-service -ErrorAction SilentlyContinue |
@@ -114,8 +123,8 @@ function Invoke-Suite {
 }
 
 if (-not $SkipBuild) {
-  Write-Output '==> cargo build -p termx-service'
-  cargo build -p termx-service --target-dir $TargetDir
+  Write-Output '==> cargo build -p termx-service -p termx-relay'
+  cargo build -p termx-service -p termx-relay --target-dir $TargetDir
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   Write-Output '==> npm run build (opencode-plugin/termx)'
   Push-Location $pluginDir
