@@ -12,10 +12,10 @@ mod web;
 
 pub use cli::{CliError, Command, ServiceArgs, USAGE};
 pub use config::{
-    ClientIdlePolicy, DEFAULT_CLIENT_IDLE_TIMEOUT, DEFAULT_IDLE_TICK_INTERVAL, DEFAULT_LOG_MAX_DAYS,
-    DEFAULT_MAX_FRAME_BYTES, DEFAULT_REMOTE_INJECTION_ROOT, DEFAULT_SESSION_TTL,
-    DEFAULT_SSH_HISTORY_LIMIT, PORT_FILE_NAME, RemoteInjectionConfig, RemoteInjectionPaths,
-    SERVICE_LOCK_FILE_NAME, ServiceConfig, TOKEN_FILE_NAME,
+    DEFAULT_IDLE_TICK_INTERVAL, DEFAULT_LOG_MAX_DAYS, DEFAULT_MAX_FRAME_BYTES,
+    DEFAULT_REMOTE_INJECTION_ROOT, DEFAULT_SSH_HISTORY_LIMIT, PORT_FILE_NAME,
+    RemoteInjectionConfig, RemoteInjectionPaths, SERVICE_LOCK_FILE_NAME, ServiceConfig,
+    TOKEN_FILE_NAME,
 };
 pub use server_current::{CurrentService, CurrentServiceError};
 pub use web::{AUTH_COOKIE_NAME, AuthState};

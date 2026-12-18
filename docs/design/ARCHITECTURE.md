@@ -15,7 +15,6 @@
                  │ termx-service    │  中心化常驻服务
                  │ 会话/进程/事件    │
                  ├──────────────────┤
-                 │ termx-terminal   │ 自研 VT/ANSI/屏幕/输入
                  │ termx-proc       │ PTY/ConPTY、进程组、wait/exit/signal
                  │ termx-ssh        │ SSH + helper 握手/降级
                  │ termx-protocol   │ schema/版本/背压/鉴权

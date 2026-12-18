@@ -53,7 +53,7 @@
 - **不引入 node-pty**；也不把 `portable-pty` 之类的现成封装当终端实现。
 - Linux/macOS：直接调用 PTY 系统接口（`/dev/ptmx`、`grantpt/unlockpt`、termios/ioctl）管理主从端。
 - Windows：直接绑定 `CreatePseudoConsole` / `ResizePseudoConsole` / `ClosePseudoConsole`，配合 `STARTUPINFOEX` 与 Job Object；ConPTY 只作为字节传输层。
-- **自研**：VT/ANSI 解析、屏幕/滚动缓冲、光标/模式、键盘编码、粘贴/焦点、进程组/前台进程、事件状态机。
+- **终端渲染**：daemon 只维护 PTY 字节通道与会话/事件状态；Web 面板使用 `crates/termx-service/web_assets/xterm.js` 渲染（不再有 `termx-terminal` crate）。
 - 终端核心跑在**独立 daemon 进程**，绝不继承 opencode 的 stdin/stdout/控制终端；CLI/opencode 通过环回 TCP 的按行 JSON + `session.*` 通信。
 - 如果连 OS PTY/ConPTY 都不允许：只能支持普通程序的 stdin/stdout 管道模式，无法可靠支持 vim/top/ssh 密码提示等全屏交互程序；这是范围裁剪，不是实现细节。
 

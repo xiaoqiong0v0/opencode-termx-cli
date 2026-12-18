@@ -35,12 +35,6 @@ const TERMX_STDIO_WRITE_QUEUE_ENV: &str = "TERMX_STDIO_WRITE_QUEUE";
 const TERMX_SSH_HISTORY_LIMIT_ENV: &str = "TERMX_SSH_HISTORY_LIMIT";
 /// Web 登录密码；只从环境变量读取，不进入命令行与日志输出。
 const TERMX_WEB_PASSWORD_ENV: &str = "TERMX_WEB_PASSWORD";
-/// 覆盖「无存活会话」超时的环境变量，单位为毫秒；`0` 表示关闭。
-const TERMX_CLIENT_IDLE_TIMEOUT_MS_ENV: &str = "TERMX_CLIENT_IDLE_TIMEOUT_MS";
-/// 无存活会话到期后的处理策略：`never` / `no_children` / `any`。
-const TERMX_CLIENT_IDLE_POLICY_ENV: &str = "TERMX_CLIENT_IDLE_POLICY";
-/// 覆盖会话心跳 TTL 的环境变量，单位为毫秒。
-const TERMX_SESSION_TTL_MS_ENV: &str = "TERMX_SESSION_TTL_MS";
 /// 远端注入授权模式：`ask` / `allow` / `deny`。
 const TERMX_REMOTE_INJECTION_CONSENT_ENV: &str = "TERMX_REMOTE_INJECTION_CONSENT";
 /// 远端注入根目录（整体覆盖）。
@@ -75,10 +69,6 @@ pub const DEFAULT_SUBSCRIBER_QUEUE_CAPACITY: usize = 1024;
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// 空闲检查后台 ticker 的默认周期。
 pub const DEFAULT_IDLE_TICK_INTERVAL: Duration = Duration::from_secs(1);
-/// 无存活会话的默认超时（5 分钟）；`0` 表示关闭。
-pub const DEFAULT_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-/// 会话心跳 TTL：超过该时间未收到心跳视为会话已结束。
-pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(90);
 /// stdio stdin 有界写队列默认容量。
 pub const DEFAULT_STDIO_WRITE_QUEUE_CAPACITY: usize =
     termx_proc::DEFAULT_STDIO_WRITE_QUEUE_CAPACITY;
@@ -88,39 +78,6 @@ pub const DEFAULT_LOG_MAX_DAYS: u32 = 7;
 pub const DEFAULT_SSH_HISTORY_LIMIT: usize = 64;
 /// `session.exec` 默认有界等待超时（ms）。
 pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 5_000;
-
-/// 无存活会话超过超时后的处理策略。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ClientIdlePolicy {
-    /// 永不因无会话终止。
-    Never,
-    /// 到期时若仍有用户子进程则续期，否则终止（默认）。
-    #[default]
-    NoChildren,
-    /// 到期即终止，不检查子进程。
-    Any,
-}
-
-impl ClientIdlePolicy {
-    /// 解析环境变量/配置字符串；无法识别时返回 `None`。
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "never" => Some(Self::Never),
-            "no_children" | "no-children" | "nochildren" => Some(Self::NoChildren),
-            "any" => Some(Self::Any),
-            _ => None,
-        }
-    }
-
-    /// 配置/日志使用的规范名。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Never => "never",
-            Self::NoChildren => "no_children",
-            Self::Any => "any",
-        }
-    }
-}
 
 /// 远端注入的四个目标路径；缺省由 [`RemoteInjectionConfig::root`] 派生。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -439,17 +396,6 @@ pub struct ServiceConfig {
     pub read_buffer_bytes: u64,
     /// 空闲检查 ticker 周期；缺省 [`DEFAULT_IDLE_TICK_INTERVAL`]。
     pub idle_tick_interval: Duration,
-    /// 无存活会话的超时；`0` 表示关闭。
-    ///
-    /// 「存活」由 `root_session_id` 的会话心跳决定（见 `session_ttl`），
-    /// Web 附着与终端级 `attach`/`subscribe` 均不参与保活。
-    /// 缺省 [`DEFAULT_CLIENT_IDLE_TIMEOUT`]（5 分钟）。
-    pub client_idle_timeout: Duration,
-    /// 无存活会话到期后的处理策略；缺省 [`ClientIdlePolicy::NoChildren`]。
-    pub client_idle_policy: ClientIdlePolicy,
-    /// 会话心跳 TTL；超过该时间未收到 `heartbeat` 视为会话结束。
-    /// 缺省 [`DEFAULT_SESSION_TTL`]（90 秒）。
-    pub session_ttl: Duration,
     /// 运行中终端数量上限；`None` 表示不限制。
     pub max_terminals: Option<usize>,
     /// stdio stdin 有界写队列容量；缺省 [`DEFAULT_STDIO_WRITE_QUEUE_CAPACITY`]。
@@ -486,9 +432,6 @@ impl fmt::Debug for ServiceConfig {
             .field("read_max_wait", &self.read_max_wait)
             .field("read_buffer_bytes", &self.read_buffer_bytes)
             .field("idle_tick_interval", &self.idle_tick_interval)
-            .field("client_idle_timeout", &self.client_idle_timeout)
-            .field("client_idle_policy", &self.client_idle_policy)
-            .field("session_ttl", &self.session_ttl)
             .field("max_terminals", &self.max_terminals)
             .field(
                 "stdio_write_queue_capacity",
@@ -525,9 +468,6 @@ impl ServiceConfig {
             read_max_wait: READ_MAX_WAIT_MS,
             read_buffer_bytes: READ_BUFFER_BYTES,
             idle_tick_interval: DEFAULT_IDLE_TICK_INTERVAL,
-            client_idle_timeout: DEFAULT_CLIENT_IDLE_TIMEOUT,
-            client_idle_policy: ClientIdlePolicy::NoChildren,
-            session_ttl: DEFAULT_SESSION_TTL,
             max_terminals: None,
             stdio_write_queue_capacity: DEFAULT_STDIO_WRITE_QUEUE_CAPACITY,
             log_enabled: false,
@@ -601,27 +541,6 @@ impl ServiceConfig {
         self
     }
 
-    /// 覆盖无存活会话超时；`0` 表示关闭（不会抬升为非零）。
-    #[must_use]
-    pub fn with_client_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.client_idle_timeout = timeout;
-        self
-    }
-
-    /// 覆盖无存活会话到期策略。
-    #[must_use]
-    pub fn with_client_idle_policy(mut self, policy: ClientIdlePolicy) -> Self {
-        self.client_idle_policy = policy;
-        self
-    }
-
-    /// 覆盖会话心跳 TTL；0 会抬到 1ms，避免「立即过期」意外终止终端。
-    #[must_use]
-    pub fn with_session_ttl(mut self, ttl: Duration) -> Self {
-        self.session_ttl = clamp_non_zero(ttl);
-        self
-    }
-
     /// 覆盖运行中终端数量上限；`None` 表示不限制。
     #[must_use]
     pub fn with_max_terminals(mut self, max_terminals: Option<usize>) -> Self {
@@ -670,10 +589,6 @@ impl ServiceConfig {
     ///
     /// 空闲检查周期可由 `TERMX_IDLE_TICK_MS`（毫秒）覆盖；缺省为
     /// [`DEFAULT_IDLE_TICK_INTERVAL`]，非法或 0 值回退默认。
-    /// 无存活会话超时可由 `TERMX_CLIENT_IDLE_TIMEOUT_MS`（毫秒）覆盖；
-    /// 缺省 [`DEFAULT_CLIENT_IDLE_TIMEOUT`]，`0` 表示关闭，非法值回退默认。
-    /// 策略由 `TERMX_CLIENT_IDLE_POLICY`（`never`/`no_children`/`any`）覆盖；
-    /// 会话 TTL 由 `TERMX_SESSION_TTL_MS`（毫秒）覆盖。
     /// `TERMX_MAX_TERMINALS`（0 或缺失 = 不限制）与
     /// `TERMX_STDIO_WRITE_QUEUE`（0 或缺失 = 默认容量）同理。
     /// `TERMX_EXEC_TIMEOUT_MS` 覆盖 `session.exec` 默认超时（毫秒，`0` 有效，
@@ -690,17 +605,6 @@ impl ServiceConfig {
     {
         let mut config = Self::new(config_dir);
         config.idle_tick_interval = idle_tick_interval_from_env(&env);
-        config.client_idle_timeout = duration_allow_zero_from_ms_env(
-            TERMX_CLIENT_IDLE_TIMEOUT_MS_ENV,
-            DEFAULT_CLIENT_IDLE_TIMEOUT,
-            &env,
-        );
-        config.client_idle_policy = env(TERMX_CLIENT_IDLE_POLICY_ENV)
-            .and_then(|value| value.into_string().ok())
-            .and_then(|value| ClientIdlePolicy::parse(&value))
-            .unwrap_or_default();
-        config.session_ttl =
-            duration_from_ms_env(TERMX_SESSION_TTL_MS_ENV, DEFAULT_SESSION_TTL, &env);
         config.max_terminals = positive_usize_from_env(TERMX_MAX_TERMINALS_ENV, &env);
         config.exec_timeout = u64_from_env(TERMX_EXEC_TIMEOUT_MS_ENV, &env)
             .map_or(DEFAULT_EXEC_TIMEOUT_MS, |ms| ms.min(RUN_TIMEOUT_MAX_MS));
@@ -753,17 +657,6 @@ where
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|millis| *millis > 0);
     parsed.map_or(default, Duration::from_millis)
-}
-
-/// 从环境读取毫秒时长；允许 `0`（表示关闭），缺失或非法时回退默认值。
-fn duration_allow_zero_from_ms_env<F>(name: &str, default: Duration, env: F) -> Duration
-where
-    F: Fn(&str) -> Option<OsString>,
-{
-    env(name)
-        .and_then(|value| value.into_string().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map_or(default, Duration::from_millis)
 }
 
 /// 把 0 周期抬到 1ms，避免 `tokio::time::interval` panic。
@@ -1010,62 +903,6 @@ mod tests {
             });
             assert_eq!(fallback, DEFAULT_IDLE_TICK_INTERVAL, "非法值 {invalid:?}");
         }
-    }
-
-    #[test]
-    fn client_idle_timeout_reads_env_and_allows_zero() {
-        let default = ServiceConfig::new(PathBuf::from("/tmp/termx"));
-        assert_eq!(default.client_idle_timeout, DEFAULT_CLIENT_IDLE_TIMEOUT);
-        assert_eq!(default.client_idle_timeout, Duration::from_secs(5 * 60));
-        assert_eq!(default.client_idle_policy, ClientIdlePolicy::NoChildren);
-        assert_eq!(default.session_ttl, DEFAULT_SESSION_TTL);
-
-        let custom = ServiceConfig::from_env_with(PathBuf::from("/tmp/termx"), |key| {
-            (key == TERMX_CLIENT_IDLE_TIMEOUT_MS_ENV).then(|| OsString::from("1200"))
-        });
-        assert_eq!(custom.client_idle_timeout, Duration::from_millis(1200));
-
-        // 0 表示关闭，必须保留为 0 而不是回退默认。
-        let disabled = ServiceConfig::from_env_with(PathBuf::from("/tmp/termx"), |key| {
-            (key == TERMX_CLIENT_IDLE_TIMEOUT_MS_ENV).then(|| OsString::from("0"))
-        });
-        assert!(disabled.client_idle_timeout.is_zero());
-
-        // 非法值回退默认。
-        let invalid = ServiceConfig::from_env_with(PathBuf::from("/tmp/termx"), |key| {
-            (key == TERMX_CLIENT_IDLE_TIMEOUT_MS_ENV).then(|| OsString::from("abc"))
-        });
-        assert_eq!(invalid.client_idle_timeout, DEFAULT_CLIENT_IDLE_TIMEOUT);
-
-        // builder 对 0 不做非零抬升。
-        assert!(
-            ServiceConfig::new(PathBuf::from("/tmp/termx"))
-                .with_client_idle_timeout(Duration::ZERO)
-                .client_idle_timeout
-                .is_zero()
-        );
-
-        // 策略与 TTL 可分别覆盖；非法策略回退默认。
-        let tuned = ServiceConfig::from_env_with(PathBuf::from("/tmp/termx"), |key| match key {
-            TERMX_CLIENT_IDLE_POLICY_ENV => Some(OsString::from("any")),
-            TERMX_SESSION_TTL_MS_ENV => Some(OsString::from("250")),
-            _ => None,
-        });
-        assert_eq!(tuned.client_idle_policy, ClientIdlePolicy::Any);
-        assert_eq!(tuned.session_ttl, Duration::from_millis(250));
-
-        let never = ServiceConfig::from_env_with(PathBuf::from("/tmp/termx"), |key| {
-            (key == TERMX_CLIENT_IDLE_POLICY_ENV).then(|| OsString::from("never"))
-        });
-        assert_eq!(never.client_idle_policy, ClientIdlePolicy::Never);
-
-        let invalid_policy = ServiceConfig::from_env_with(PathBuf::from("/tmp/termx"), |key| {
-            (key == TERMX_CLIENT_IDLE_POLICY_ENV).then(|| OsString::from("bogus"))
-        });
-        assert_eq!(
-            invalid_policy.client_idle_policy,
-            ClientIdlePolicy::NoChildren
-        );
     }
 
     #[test]

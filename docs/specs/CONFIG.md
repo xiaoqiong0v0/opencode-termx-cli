@@ -167,7 +167,7 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 
 ## 3.4 会话树限额、等待上限与注入产物缓存
 
-- **状态**：协议已冻结（`docs/specs/PROTOCOL.md`），M1 已实现 `limits.*` / `run.timeout` / `read.maxWait` / `read.bufferBytes` 的服务端字段（`ServiceConfig`，`CurrentService` 已消费）；无消费者的旧配置（缓冲容量/记录容量等）已从 `ServiceConfig`、插件配置与模板删除；`clientIdle` / `session_ttl` 字段仍保留在 `ServiceConfig`，但已无生产消费者，待后续清理。
+- **状态**：协议已冻结（`docs/specs/PROTOCOL.md`），M1 已实现 `limits.*` / `run.timeout` / `read.maxWait` / `read.bufferBytes` 的服务端字段（`ServiceConfig`，`CurrentService` 已消费）；无消费者的旧配置（缓冲容量/记录容量等）已从 `ServiceConfig`、插件配置与模板删除。
 - **限额**：`limits.maxDepth` / `limits.maxSessions` / `limits.maxProcesses` / `limits.maxSubtreeRssBytes` / `limits.maxFds`（默认见 §1，与 `PROTOCOL.md` §5.3 一致）。超软阈值发 `resource_warning`；超硬上限 `depth_blocked` / `resource_blocked` **默认阻断**，`allow_depth` / `allow_resource` 显式授权且仅本次解除。
 - **等待上限**：`read.maxWait`（默认 900000 ms）约束 `session.read` 的 `delay` / `lag` 与条件等待时长；越界返回 `bad_request` 并给出允许区间。
 - **输出缓冲**：`read.bufferBytes`（默认 4 MiB）为每 session raw 环形缓冲；覆盖时 `session.read` 返回 `dropped:true` + 区间，不伪装连续。
@@ -179,8 +179,8 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
   - 写目标需授权：模型发起需审批（`allow_injection=true` 或 `consent_required`），UI 发起展示警告后执行（见 `PROTOCOL.md` §11.4）。
 
 ## 4. termx-cli / termx-client
-- 必须显式 `--config-dir` 或 `--endpoint`（或非空 `TERMX_CONFIG_DIR`）；无平台默认。
-- token 优先级：`--token` > `TERMX_TOKEN` > `<config-dir>/token`。
+- 必须显式 `--config-dir`（或非空 `TERMX_CONFIG_DIR`）；无平台默认。
+- token 优先级：`--token` > `TERMX_TOKEN` > `TERMX_TOKEN_FILE` 指定的文件 > `<config-dir>/token`。
 - 端口读 `<config-dir>/port`。
 - **访问控制（已定）**：manager 全局——持 token 即可对任意会话 list/attach/read；**输入**由 lease 控制（`claim`/`release`）。CLI 不提供任何身份/作用域参数；`hello` 只带 `{ proto, token, client }`。
 - **内置 runtime**：注入只由 `runtime_id` 是否存在决定（`PROTOCOL.md` §7/§8.2）——CLI 对应 `--runtime <ID>`（给出即注入）+ `--allow-injection`，I/O 形态用 `--tty`/`--no-tty`（默认 tty）。`--runtime` 与自定义 `cmd/args` 互斥。`termx-cli runtime list` 暂未实现（可通过 Web/协议 `runtime.list` 查询）。

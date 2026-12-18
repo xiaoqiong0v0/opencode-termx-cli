@@ -48,7 +48,7 @@
 
 - 服务启动生成随机 token，写入仅当前用户可读的 token 文件（服务启动时显式指定的配置目录下的 `token`；Unix `0600`；Windows 依赖环回绑定 + token，文件 ACL 收紧列为后续项）。
 - 服务端 token 优先级：`--token-file` > 非空 `TERMX_TOKEN` > `<config-dir>/token`（缺失时生成）。
-- 客户端必须显式提供配置目录或 endpoint（`--config-dir` / `--endpoint` / 非空 `TERMX_CONFIG_DIR`），不回退平台默认目录；客户端 token 优先级：`--token` > `TERMX_TOKEN` > `<config-dir>/token`。
+- 客户端必须显式提供配置目录（`--config-dir` / 非空 `TERMX_CONFIG_DIR`），不回退平台默认目录；客户端 token 优先级：`--token` > `TERMX_TOKEN` > `TERMX_TOKEN_FILE` 指定的文件 > `<config-dir>/token`。
 - token 同目录临时文件 + rename 原子写入；轮换 = 删除 token 文件或显式轮换（后续），旧 token 即失效；不写日志。
 - token 经首帧 `hello.token` 校验；当前 TCP 传输不读取 `Authorization` 头。
 - 仅接受环回连接；非环回拒绝。握手失败返回 `auth_failed` 并断开；无匿名访问。
