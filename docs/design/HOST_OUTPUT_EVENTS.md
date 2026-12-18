@@ -73,7 +73,7 @@ D  -> 命令结束，使用 C 的 command-id
 - 命令执行中的交互 Prompt 写入（如 `Read-Host` 提示）与安全/掩码输入（`-AsSecureString`/`-MaskInput`/credential）的 `*` 回显由 host 写入，会作为 `O` 记录并带 host 精确标记 `interactive=true`；提示与掩码回显仍属于该命令的可见输出（不含明文），不删除、不做文本过滤。普通输入回显走 PTY，`Read-Host` 返回值的正常输出按普通 `O` 记录；普通命令输出不带该标记。
 - 远端 helper 事件通道已转发 `O` 的 `data`：远端结构化终端与本地同口径，`O` 为主、PTY 兜底（结束时有 `O` 不并入输出但保留比对证据、无 `O` 并入、必要时标 `incomplete`）。
 - 单条命令 transcript 输出上限 64 KiB；超限时保留前段并追加 `[output truncated]`，`incomplete` 不会因此自动置位（截断标记自身即证据）。
-- 非 Windows 主机的 console 写者探测固定为 `unknown`（显式 `pty_writers_unknown` 警告，不标 `incomplete`）；`B..I` 字节在 `I` 到达时结算为后台证据，`B..I` 的终端模式切换字节（如 DECCKM）经 PTY 回显仍属既有 Unix 假阳性限制、不引入文本猜测；`I..C` 输入阶段字节一律清空、不参与后台判定。
+- 写者探测按 OS 事实：Windows 为 console 进程列表；Linux 读取 `/proc` 各进程的控制终端 `tty_nr`（与 host 控制终端相同且非僵尸/死进程即 `residual`，仅 host 自身为 `clean`，无控制终端、读取/枚举失败或其它 Unix 为 `unknown`）；`unknown` 显式发 `pty_writers_unknown` 警告、不标 `incomplete`。Linux 仅按控制终端 `tty_nr` 匹配，`setsid` 或失去控制终端但保留 tty fd 的 daemon 可能逃逸，不解析文本、不猜测。`DECCKM_ON` 在 `A..B` prompt 窗口内写出并随 `B` 前的同步排空；`DECCKM_OFF` 在 `I..C` 输入阶段写出并在 `C` 清空；`B..I` 字节在 `I` 到达时结算为后台证据，`I..C` 输入阶段字节一律清空、不参与后台判定。
 
 ## 已知残余风险（不伪造状态）
 

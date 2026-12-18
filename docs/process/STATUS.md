@@ -44,7 +44,7 @@
 | 普通 `bash/sh`（本地、SSH、容器） | 无事件源 → 只能是 native：无命令边界/退出码，`exec`/`transcript` 不可用 |
 | `waiting_input` 对非受管程序 | 仅 injected：宿主 `B`（PromptEnd）→ `waiting_input{shell_integration}`，`C` 回到 `running`；native 不产生该事件（无启发式推断） |
 | `termx-pwsh` 的 `Read-Host` | 提示文本及安全/掩码 `*` 回显作为 `O` 记录，host 精确标 `interactive=true`（不含明文）；普通输入回显在 PTY；不删除提示、不做文本过滤 |
-| 非 Windows 写者探测 | 固定 `unknown`（显式 `pty_writers_unknown` 警告、不标 `incomplete`）；`B..I` 字节在 `I` 到达时结算，其中终端模式字节属既有 Unix 假阳性限制；`I..C` 输入阶段清空不参与后台判定 |
+| 写者探测（非 Windows） | Linux 读取 `/proc` 各进程的控制终端 `tty_nr`：仅 host 自身为 `clean`，存在同 `tty_nr` 且非僵尸/死进程为 `residual`，无控制终端/读取或枚举失败/其它 Unix 为 `unknown`（显式 `pty_writers_unknown` 警告、不标 `incomplete`）；`DECCKM_ON` 在 `A..B` prompt 窗口写出，`DECCKM_OFF` 在 `I..C` 输入阶段写出并被清空；`B..I` 字节在 `I` 到达时结算；`I..C` 输入阶段清空不参与后台判定；`setsid`/失去控制终端但保留 tty fd 的 daemon 可能逃逸；不解析文本、不猜测 |
 
 ### 2.3 缺口（不满足完美标准）
 
