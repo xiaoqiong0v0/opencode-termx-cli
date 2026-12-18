@@ -1,8 +1,8 @@
 //! 原生后端适配层：把 `termx-proc` 的 PTY / stdio 会话与 `termx-ssh` 的远端
 //! 会话包装成统一句柄。
 //!
-//! 本模块只负责进程句柄封装与 spawn 适配，供后续 service 使用；不接入
-//! registry、会话状态机或事件摄取，也不反向依赖 `service`。
+//! 本模块只负责进程句柄封装与 spawn 适配，供 service 使用；不接入
+//! 会话树或事件摄取，也不反向依赖 `service`。
 //!
 //! 依赖方向仍是 `core -> proc` / `core -> ssh`。`termx-proc` / `termx-ssh`
 //! 的事件通道都是 [`tokio::sync::mpsc`]，这里通过一条转发线程桥接成

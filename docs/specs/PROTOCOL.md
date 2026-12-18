@@ -1,6 +1,6 @@
 # 协议规格：termx protocol
 
-> **协议（设计冻结；M1 已实现 native manager 主体，旧 `terminal.*` 路径待删除）**
+> **协议（设计冻结；M1 已实现 native manager 主体）**
 > 自 M0 起本文件为唯一权威；M1 起按本文实现。旧实现的字段/RPC/配置**不留兼容层、不留别名**。
 
 - 状态：**设计冻结**（M0）；破坏式演进。
@@ -39,11 +39,10 @@
 - 单帧上限可配置；超限视为 `bad_request`。
 - 不提供 Unix socket / named pipe 客户端传输（后续如需再评估）。
 
-### 2.1 Web 网关（后置）
+### 2.1 Web 面板
 
-- 当前 `CurrentService` 不提供 HTTP/WebSocket 网关；Web 适配为后续里程碑。
-- 需要时网关仍以 `hello{proto:"termx/1", token, client:"termx-web"}` 代持 token 连接内部 TCP，并双向转发行 JSON。
-- 浏览器不接触 manager token；远程访问须另行设计登录与 Origin 校验。
+- 当前 `CurrentService` 在 `web.port > 0` 时直接提供本机 HTTP 面板（静态页 + `/api/*` JSON，无 WebSocket/SSE）；浏览器不接触 manager token，只通过 Web 服务端复用同一 `session.*` 语义。
+- 默认绑定 `127.0.0.1:web.port`（回环免登录）；`allow_remote=true` 时绑定 `0.0.0.0` 且必须配置 `TERMX_WEB_PASSWORD`，非回环请求需经 `/login` 登录 Cookie 鉴权（详见 `docs/specs/CONFIG.md`）。
 
 ## 3. 鉴权
 
@@ -252,7 +251,7 @@ native 调用一律返回 `unsupported_in_native`，不静默降级（见 §7.1�
 | `session.exec` | `session_id`, `command`, `timeout?`（0–900000，默认取配置） | `{ command_id, status, output, exit_code?, incomplete?, interactive?, timed_out }` |
 | `session.transcript` | `session_id`, `limit?`, `command_id?` | `{ commands: [CommandRecord] }` |
 
-- `session.exec`：服务端完成「发送 + 有界等待 + 返回记录」，边界由事件决定；`status` 取值与 `TranscriptStatus` 一致（`running` / `done` / `error` / `interrupted`）；`timed_out=true` 时返回 `command_id` 与 `status=running`，客户端可继续用 `transcript`/`read` 查询；**不得伪造 `exit_code`，精确路径不得带降级标记**。
+- `session.exec`：服务端完成「发送 + 有界等待 + 返回记录」，边界由事件决定；`status` 与 `CommandRecord.status` 一致（`running` / `done` / `error` / `interrupted`）；`timed_out=true` 时返回 `command_id` 与 `status=running`，客户端可继续用 `transcript`/`read` 查询；**不得伪造 `exit_code`，精确路径不得带降级标记**。
 - `session.exec` / `CommandRecord` 的 `interactive`: `true` 表示该命令输出包含 host 标记的交互 Prompt 写入（如 `Read-Host` 提示，及 `-AsSecureString`/`-MaskInput`/credential 的掩码 `*` 回显，不含明文）；精确标记来自 host 的 `O.interactive`，不是文本/静默启发式；提示与掩码回显仍属于该命令可见输出（不删除、不做文本过滤），普通输入回显走 PTY，返回值的正常输出按普通 `O` 记录；未出现时缺省。
 - `session.transcript`：按命令读取记录（`command_id` / `command` / `started_at` / `ended_at` / `status` / 清洗后 `output` / `exit_code` / `source` / `incomplete?` / `interactive?`）；`limit` 缺省返回最近 N 条（N 由配置）。
 

@@ -1,6 +1,6 @@
-# 输出精准化（设计，待实现）
+# 输出精准化
 
-- 状态：**设计，待实现**（P0–P4 分阶段，见 §11；尚未冻结协议字段）
+- 状态：P0–P4 分阶段见 §11；`sync`/`sync_ack`（`S`/`K`）与 `pty_window` 来源已实现并写入 `PROTOCOL.md`。
 - 依据：`AGENTS.md`（完美优先、禁止猜、降级显式、所有权唯一）
 - 关联：[HOST_OUTPUT_EVENTS](HOST_OUTPUT_EVENTS.md)（现有 `C/O/D` 实现）、[MODES](MODES.md)（native/injected 模式契约）、[SESSION_TREE](SESSION_TREE.md)（嵌套与独立会话）、`../specs/PROTOCOL.md` §8.3/§9/§10
 - 范围：只约定**命令级输出是否可信、来源如何声明、边界如何同步、降级如何显式**；不引入新 UI 概念，不恢复已撤回的 Raw 区块。
@@ -111,7 +111,7 @@
 | `pty_writers` 字段值非法（本地帧 / helper） | 显式降级为 `unknown` 并继续投递事件（不丢帧、不默认 clean），按上一行处理 |
 | 输出截断 / 队列丢弃 | 标 `incomplete=true`；来源仍精确，文本可能不全 |
 
-- `incomplete` 只表示**文本可能缺失**，不改变命令状态与退出码，也不写 `best_effort`。
+- `incomplete` 只表示**文本可能缺失**，不改变命令状态与退出码。
 - 通道级降级（如无 helper barrier）另用显式标记表达（字段名随协议实现确定），不与 `incomplete` 混为一谈。
 - 任何降级都必须进入模型可见的工具输出与 UI，不得只弹 UI。
 
@@ -144,4 +144,3 @@
 - **前台命令 fork daemon 并继承 PTY**：窗口会被后台写入污染；无法事后拆分。当前用 `B`/`C`/`D` 的 OS 写者探测、`D..A` 迟到字节在 `A` 结算、`B..I` 字节在 `I` 到达时结算、无 `I` 的 `B..C` 窗口在 `C` 结算，字节证据标上一条命令 `incomplete` 并发 `background_output` 警告；`I..C` 输入阶段字节一律清空、不参与后台判定，不靠文本匹配。残余限制：若写者在两次探测之间启动并在下一次探测前退出（例如 `A..B` 之前或输入阶段短命 daemon），OS 快照无法看到且不得用文本猜测；非 Windows 探测结果为 `unknown`，按显式降级（`pty_writers_unknown` 警告，不标 `incomplete`）处理；`B`/`C`/`D` 的 OS 探测仍是判据；`B..I` 的终端模式切换字节（如 DECCKM）经 PTY 回显并在 `I` 到达时按窗口结算，属于既有 Unix 假阳性限制，方向保守、不引入文本猜测。
 - **同步阻塞影响交互延迟**：`sync` 往返是有延迟的；drain 必须有限界，超时只能显式降级，不能阻塞整个会话。
 - **进程级 PTY 破坏 job control**：为「精确」给每个进程单独 PTY 会破坏 `isatty`、`/dev/tty`、前后台切换；不做，只按会话边界隔离。
-- **协议未冻结**：`sync`/`sync_ack`、`pty_window`、degraded 标记等字段实现前不写入 `PROTOCOL.md`；本文件与实现同批并入协议。

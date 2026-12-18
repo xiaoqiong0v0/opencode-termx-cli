@@ -1,6 +1,6 @@
 [package]
 name = "termx-core"
-description = "会话状态机、registry、事件总线与背压（M0 占位）"
+description = "会话树、受管命令记录与后端适配"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,8 +15,6 @@ termx-runtime = { path = "../termx-runtime" }
 termx-shell-events = { path = "../termx-shell-events" }
 # M6b-1：SSH fallback 后端（russh 客户端）。
 termx-ssh = { path = "../termx-ssh" }
-# 交互识别复用 terminal 的 OSC 133/633 增量扫描器。
-termx-terminal = { path = "../termx-terminal" }
 base64 = { workspace = true }
 serde_json = { workspace = true }
 # M1-S2a：`session.read --grep` 的正则检索。

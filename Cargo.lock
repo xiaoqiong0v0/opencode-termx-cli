@@ -2237,7 +2237,6 @@ dependencies = [
  "termx-runtime",
  "termx-shell-events",
  "termx-ssh",
- "termx-terminal",
  "thiserror",
  "time",
  "tokio",

@@ -8,9 +8,6 @@
 //! 对应 `Output` 后通过 [`ShellEventAck`] 回写 `K`（`sync_ack`，code 0 成功、
 //! 1 失败）。`sync` 只走带外通道，绝不写 stdin/history。
 //!
-//! 本 crate 只负责传输与帧解析；`C`/`D`/`O` 的 command-id + transcript 代次语义
-//! 由 service 的 `ShellEventTracker` 实现。
-//!
 //! `O` 携带命令输出（`id` + base64 `data`），与 `C`/`D` 走同一条 FIFO 队列，
 //! 因此输出先于命令结束事件到达；prompt 与命令行回显不属于命令输出。
 //!
@@ -18,7 +15,7 @@
 //! - token 使用常量时间比较，日志不输出 token 或 endpoint 中的随机名；
 //! - 只 accept 一次，握手/连接有短超时；
 //! - 单帧上限 [`MAX_FRAME_BYTES`]，超限即断开；
-//! - 通道失败/断开只让调用方退化为静默判定，不伪造退出码；
+//! - 通道失败/断开时调用方显式降级（丢弃边界事件/保持 running），不静默结算、不伪造退出码；
 //! - Unix socket 位于 0700 私有目录内（socket 0600），任务结束或取消时清理。
 
 use std::{fmt::Write as _, io, sync::Arc, time::Duration};

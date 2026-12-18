@@ -197,8 +197,6 @@ function buildServiceEnv(config: TermxConfig): NodeJS.ProcessEnv {
     ...process.env,
     TERMX_MAX_TERMINALS: String(config.limits.maxTerminals),
     TERMX_SSH_HISTORY_LIMIT: String(config.limits.sshHistoryLimit),
-    TERMX_INTERACTION_TICK_MS: String(config.interaction.tickMs),
-    TERMX_INTERACTION_NO_OUTPUT_MS: String(config.interaction.noOutputMs),
     TERMX_REMOTE_INJECTION_CONSENT: injection.consent,
     TERMX_REMOTE_INJECTION_ROOT: injection.root,
   };

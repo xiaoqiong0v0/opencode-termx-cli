@@ -32,7 +32,7 @@
 ## 2. 核心原则
 1. **服务拥有终端**：会话、PTY、进程树、buffer、事件全部在 `termx-service`；opencode/Web/CLI 只是客户端。
 2. **opencode 只与服务交互**：模型通过 opencode 工具 adapter 发 RPC；不直接持有终端对象，不依赖插件进程生命周期。
-3. **opencode 会话重启不杀终端**：客户端断开只是 detach；终端继续运行，重连后按 terminal ID re-attach。
+3. **opencode 会话重启不杀终端**：客户端断开只是 detach；终端继续运行，重连后按 `session_id`/`path` re-attach。
 4. **默认永不超时**：`idle_timeout = 0`（默认）表示永不因空闲断开；用户可配置正数超时。超时只 detach/回收会话，必须显式定义是“仅断开客户端”还是“终止进程”。
 5. **显式生命周期**：`detach`（仅断连）/ `terminate`（杀进程树）/ `prune`（清理终态）分开；不能用 opencode `session.deleted` 隐式杀终端。
 6. **控制终端隔离**：service 不继承 opencode 的 stdin/stdout/控制终端；所有 I/O 走协议，避免 node-pty 式 TUI 污染。
@@ -49,7 +49,7 @@
 idle_timeout > 0：按配置仅 detach 或 terminate
 ```
 - `detach` 只是客户端动作；终端继续运行，re-attach 按 `session_id` + `cursor` 恢复。
-- terminal ID 由 service 生成并持久；opencode/root/child 会话不参与 ownership。
+- `session_id` 由 service 生成并持久；`path` 全局唯一、不可变；opencode/root/child 会话不参与 ownership。
 - 客户端连接只建立 attachment：`attach(session_id)` / `detach`。
 - `opencode` 会话关闭/重启：只 detach；默认不杀终端。
 - `idle_timeout` 默认 0（永不）；配置为正数时，达到阈值后的行为必须在配置中明确：

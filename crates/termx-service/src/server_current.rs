@@ -1,14 +1,13 @@
 //! M1-S3a 生产路径：TCP + 一行 JSON 帧的 `termx/1` manager。
 //!
-//! 与旧 `server.rs` 并存：旧模块继续由旧 `Service` 使用，本模块实现新的
-//! [`CurrentService`]，只依赖 `SessionTree` 与 `native_backend`，不复用旧
-//! `Service` 的任何类型或状态。传输为 TCP，首帧必须是 `hello`，之后每条
-//! 请求 / 响应 / 事件都是一行 JSON。
+//! 本模块实现 [`CurrentService`]，依赖 `SessionTree`、`ManagedTranscript`、
+//! `native_backend` / `managed_backend` 与 `termx-shell-events`；传输为 TCP，
+//! 首帧必须是 `hello`，之后每条请求 / 响应 / 事件都是一行 JSON。
 //!
-//! 目前接入原生（native）会话、受管（injected）会话、SSH 受管会话与一次性
-//! `session.run`（§8.6）；不实现 web / relay / docker 直连。`session.exec` /
-//! `session.transcript` 只在受管（含 SSH helper）会话可用，原生会话返回
-//! `unsupported_in_native`。
+//! 接入原生（native）会话、受管（injected）会话、SSH 受管会话与一次性
+//! `session.run`（§8.6）；`web.port > 0` 时由 [`crate::web`] 提供本机 HTTP
+//! 面板；docker 直连未实现。`session.exec` / `session.transcript` 只在受管
+//! （含 SSH helper）会话可用，原生会话返回 `unsupported_in_native`。
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -95,7 +94,7 @@ const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SHELL_SYNC_BARRIER_TIMEOUT: Duration = Duration::from_millis(1000);
 /// `S` 屏障后等待对应 `Output` 已真正应用到 transcript 的上限。
 const SHELL_SYNC_APPLIED_TIMEOUT: Duration = Duration::from_millis(500);
-/// 命令记录运行中状态字符串（与 §8.3 的 `TranscriptStatus` 一致）。
+/// 命令记录运行中状态字符串（与 §8.3 的状态字符串一致）。
 const STATUS_RUNNING: &str = "running";
 /// 受管 spawn 注入的配置目录变量（host 接入 relay 用，service 权威）。
 const RELAY_CONFIG_DIR_ENV: &str = "TERMX_CONFIG_DIR";

@@ -82,7 +82,7 @@ pub enum ProcError {
     /// stdio 写入队列已满；调用方应映射为 `limit_exceeded`。
     #[error("stdio 写入队列已满")]
     WriteQueueFull,
-    /// 等待输出屏障确认超时；调用方应退化为静默判定。
+    /// 等待输出屏障确认超时；调用方据此显式降级（丢弃边界事件/保持 `running`），不得伪造完成。
     #[error("等待输出屏障超时")]
     BarrierTimeout,
 }

@@ -911,7 +911,7 @@ impl BarrierHandle {
     /// 请求读线程排空当前可读输出并等待确认。
     ///
     /// 等待有 [`crate::DEFAULT_BARRIER_TIMEOUT`] 之类的上限由调用方传入；
-    /// 超时返回 [`ProcError::BarrierTimeout`]，调用方应退化为静默判定。
+    /// 超时返回 [`ProcError::BarrierTimeout`]，调用方显式降级（不伪造完成/不静默结算）。
     pub fn barrier(&self, timeout: Duration) -> Result<BarrierReport, ProcError> {
         self.inner.barrier(timeout)
     }

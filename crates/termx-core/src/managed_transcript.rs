@@ -1,9 +1,9 @@
 //! M2-S1 事件驱动命令记录：只由 `A/B/C/D/O/X` 带外事件驱动，供受管 shell 的
 //! `session.exec` / `session.transcript` 使用。
 //!
-//! 与旧 `transcript` 的差异（契约见 `docs/specs/PROTOCOL.md` §8.3/§9 与
-//! `docs/design/HOST_OUTPUT_EVENTS.md`）：
-//! - 不依赖静默 / 文本标记 / prompt 字符，也不做 `best_effort` 推断；
+//! 契约见 `docs/specs/PROTOCOL.md` §8.3/§9 与
+//! `docs/design/HOST_OUTPUT_EVENTS.md`：
+//! - 不依赖静默 / 文本标记 / prompt 字符，也不做降级推断；
 //! - 命令结束只由 `D` 决定，退出码原样透传，不伪造；
 //! - 记录状态只有 `running` / `done`，失败退出码仍是 `done` + `exit_code`；
 //! - `O` 输出以 base64 承载 UTF-8 文本，读取时剥离 ANSI；单条超限截断并标记

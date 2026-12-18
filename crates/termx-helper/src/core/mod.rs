@@ -45,7 +45,7 @@ const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
 /// 默认日志过滤：helper 自身输出 info，依赖库只保留告警。
 const DEFAULT_LOG_FILTER: &str = "termx_helper=info,termx_proc=warn";
-/// 命令结束事件前的输出屏障上限；超时则丢弃该 `D`，让 service 退化为静默判定。
+/// 命令结束事件前的输出屏障上限；仅超时或等待已转发输出超时时丢弃该 `D`（命令保持 `running`，不静默结算）。
 const OUTPUT_BARRIER_TIMEOUT: Duration = termx_proc::DEFAULT_BARRIER_TIMEOUT;
 
 /// PTY 输出转发进度：`forwarded` 为已写入 `out_tx` 的 `Output` 事件数。
@@ -512,7 +512,7 @@ fn spawn_shell_event_forwarder(
             if event.kind == ShellEventKind::CommandEnd
                 && !drain_output_before_boundary(&barrier, &mut progress).await
             {
-                // 屏障超时：不转发该 D，让 service 侧退化为静默判定（不伪造退出码）。
+                // 屏障超时或等待转发超时：不转发该 D，命令保持 running（不伪造完成、不静默结算）。
                 continue;
             }
             let _ = out_tx.send(translate_shell_event(event));
@@ -523,7 +523,8 @@ fn spawn_shell_event_forwarder(
 /// 在转发边界事件（`S` / `D`）之前排空 PTY 输出，并等待转发任务把这些
 /// 输出写入协议输出端。
 ///
-/// 返回 `false` 仅表示屏障超时；调用方据此丢弃 `D` 或回失败 `K`。
+/// 返回 `false` 仅表示屏障超时或等待已转发输出超时；调用方据此丢弃 `D` 或回失败 `K`，
+/// 命令保持 `running`（不静默结算）。其它屏障错误只记录警告并继续转发边界事件。
 async fn drain_output_before_boundary(
     barrier: &Arc<dyn OutputBarrier>,
     progress: &mut watch::Receiver<OutputProgress>,
@@ -554,8 +555,8 @@ async fn drain_output_before_boundary(
     if wait_forwarded(progress, output_seq, OUTPUT_BARRIER_TIMEOUT).await {
         return true;
     }
-    // 转发任务已结束或超时：无法保证边界事件在 Output 之后，按失败处理，
-    // 与 service 侧一致退化为静默判定，不伪造顺序。
+    // 转发任务已结束或超时：无法保证边界事件在 Output 之后，按超时失败处理，
+    // 调用方丢弃 `D`（命令保持 running，不伪造顺序/完成）。
     warn!(
         output_seq,
         forwarded = progress.borrow().forwarded,

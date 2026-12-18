@@ -1,6 +1,6 @@
 # 项目状态与能力矩阵
 
-- 更新：2026-11-18（协议冻结；旧 docker 纯 PTY 原型已丢弃，备份在 `.tmp/patches/`）
+- 更新：2026-12-18（协议冻结）
 - 用途：一眼看清「什么算完美、哪些已达到、哪些还有问题」，作为逐项分析的基线。
 
 ## 1. 完美判定标准（不可含糊）
@@ -28,12 +28,11 @@
 | 本地 `termx-pwsh` 命令边界/退出码 | 宿主源码补丁发 `A/B/C/D/O`（`terminals/termx-pwsh`、`ConsoleHostShellEvents.cs`） |
 | `O` 权威输出、PTY 仅显示 | `CurrentService` + `ManagedTranscript`；M2 代码路径已接，真实 patched 产物待验 |
 | 混合 host+native 的 `incomplete` | settle 覆盖比对 + 证据保留（`cb5bc11`） |
-| 迟到输出归因 | `last_ended` + 5s 本地时钟宽限窗 + pre-command 暂存（`cb5bc11`，旧 PTY transcript 路径） |
+| 迟到输出归因 | `ManagedTranscript`：`D..A` 字节在 `A` 立即结算、`B..I` 字节在 `I` 到达时结算、`I..C` 输入阶段字节清空不结算；不设固定宽限窗 |
 | 后台写者探测（OS 事实） | `B`/`C`/`D` 的 `pty_writers`：`residual` 标 `incomplete` + `background_output` 警告；`unknown`/缺失/非法降级为 `unknown`，不标 `incomplete`，发 `pty_writers_unknown` 警告；`D..A` 在 `A` 立即结算，`I..A` 输入窗口在 `A` 清空，`B..I` 字节在 `I` 到达时结算，`I..C` 输入阶段字节一律清空、不结算后台；无文本猜测 |
 | 进程监督（组/前台 pgrp/树/信号/中断/终态） | `termx-proc`，OS 级 |
 | 生命周期/attach/detach、事件唯一终态 | `session_tree.rs` / `CurrentService` / `PROTOCOL.md` |
 | SSH + helper + `termx-pwsh`（M3） | `SshSession` + `/usr/local/bin/termx-helper` + patched pwsh；`exec/transcript` 通过 `ProcEvent::ShellEvent`；DSR 由 `-NonInteractive` 规避 |
-| SSH + helper 旧 `O` 事件参考 | `1509daa`（旧实现） |
 | exec/read 契约、payload、`transcript --limit` 总预算 | 已提交（`407f56f` 等） |
 
 ### 2.2 部分（有真实状态，但边界或语义不完美）
@@ -43,9 +42,8 @@
 | 本机 Web xterm 面板 | `CurrentService` 在 `web.port>0` 时提供 `127.0.0.1` HTTP 面板：xterm.js + diff 轮询 + send/resize/terminate + 信息 Tab + 新建会话（local/runtime/SSH）+ 远程密码登录；无 WS |
 | Windows 受管 `termx-pwsh`（M2） | 代码路径已接：`managed_backend` + `shell_events` + `ManagedTranscript` + service/`CurrentClient`/`termx` CLI 的 `exec/transcript`；真实 patched `termx-pwsh` 已构建并通过 `exec "exit 7"` e2e（`TERMX_TEST_PWSH` 指向 publish/pwsh.exe）；`.tmp` 的原版 7.6.9 不发事件 |
 | 普通 `bash/sh`（本地、SSH、容器） | 无事件源 → 只能是 native：无命令边界/退出码，`exec`/`transcript` 不可用 |
-| `waiting_input` 对非受管程序 | 启发式（前台 pgrp/静默），带 confidence，不是精确事件（本契约：native 不产生该事件，仅 injected 有） |
+| `waiting_input` 对非受管程序 | 仅 injected：宿主 `B`（PromptEnd）→ `waiting_input{shell_integration}`，`C` 回到 `running`；native 不产生该事件（无启发式推断） |
 | `termx-pwsh` 的 `Read-Host` | 提示文本及安全/掩码 `*` 回显作为 `O` 记录，host 精确标 `interactive=true`（不含明文）；普通输入回显在 PTY；不删除提示、不做文本过滤 |
-| 旧 PTY transcript 路径宽限窗内交互回显 | 可能被计入上一条命令（有界，方向保守；受管事件路径 `I..A` 在 `A` 清空不归因） |
 | 非 Windows 写者探测 | 固定 `unknown`（显式 `pty_writers_unknown` 警告、不标 `incomplete`）；`B..I` 字节在 `I` 到达时结算，其中终端模式字节属既有 Unix 假阳性限制；`I..C` 输入阶段清空不参与后台判定 |
 
 ### 2.3 缺口（不满足完美标准）
@@ -55,9 +53,9 @@
 | 受管 Linux shell | `termx-bash` 只有 ID 识别与 runtime catalog 占位，**无实现**；Linux 侧没有事件源 |
 | docker exec 直连 | 未实现；当前可 `ssh` 到带 sshd 的容器（`termx-sshd`）复用 SSH+helper 链路 |
 | 容器内 helper 注入 | 未实现（helper 的容器内 PTY 重定向内核已具备） |
-| 无超时路径 | raw 路径仍用 1s/5s；只有切到受管 shell/自有循环才能移除 |
+| 无事件源的 native 路径 | 不提供命令边界/完成判定；`exec`/`transcript` 需 injected（native 返回 `unsupported_in_native`） |
 | 受管 shell 的许可/构建/分发方案 | 未决策（bash=GPLv3，需评估 zsh/dash 或自研） |
-| `session.run`（新增一次性 native 执行） | **已实现（CurrentService）**：等待 `exited`、stdout/stderr 各 64 KiB `truncated`、结束默认自动删除、`--keep` 保留、超时杀树、并发 3；旧 `Service` 路径已删除 |
+| `session.run`（新增一次性 native 执行） | **已实现（CurrentService）**：等待 `exited`、stdout/stderr 各 64 KiB `truncated`、结束默认自动删除、`--keep` 保留、超时杀树、并发 3 |
 
 ## 3. `termx-pwsh` 专项分析（逐项）
 
@@ -70,20 +68,19 @@
 ### 3.2 已达到完美
 
 - 命令边界与退出码：事件 + wait 语义，不靠文本。
-- 输出归属：`O` 文本 + A→D 兜底比对，无双写（`late_event_output_not_duplicated_with_fallback`）。
-- 迟到事件：`last_ended` 归因、5s 本地时钟宽限窗、pre-command 暂存（e2e 5/5；旧 PTY transcript 路径）。
+- 输出归属：`O` 文本 + `C..D` PTY 兜底比对，无双写（`mixed_o_and_pty_window_is_not_duplicated_but_incomplete`）。
+- 迟到事件：`ManagedTranscript` 按窗口结算（`D..A` 在 `A` 立即结算、`B..I` 在 `I` 到达时结算、`I..C` 输入阶段一律清空）；`incomplete` 只由混合 `O`+PTY、`D{dropped:true}`、PTY 缓存截断/非法与 `residual` 写者追加置位，不因迟到事件清除；`D` 后没有运行记录时迟到的 `O` 被忽略。
 - 后台写者：`B`/`C`/`D` 的 OS console 探测 `pty_writers`；`residual` 标 `incomplete` + `background_output`，`unknown`/缺失显式降级为 `pty_writers_unknown` 警告（不标 `incomplete`）；`D..A` 在 `A` 立即结算，`I..A` 输入窗口在 `A` 清空、不把空回车/Ctrl-C 误归上一条；`B..I` 字节在 `I` 到达时结算为后台证据；`I..C` 输入阶段字节一律清空，不按文本比较、不参与后台判定。
-- 竞态：C# drain 在锁内；settle 保留证据，迟到 prompt 块不能撤销 `incomplete`。
+- 竞态：C# drain 在锁内；`ManagedTranscript` 结算保留 PTY 兜底证据，迟到事件只追加 `incomplete`、不清除已置标记。
 
 ### 3.3 仍不完美
 
 | 项 | 现状 | 影响 |
 |---|---|---|
 | `Read-Host` 提示/输入回显 | 提示文本与安全/掩码 `*` 回显作为 `O` 记录，带 host 精确 `interactive=true`（不是弱启发式；掩码不含明文）；普通输入回显在 PTY | 输出仍含交互提示文本（模型可识别 `interactive` 但不做文本过滤）；不声称噪声被删除 |
-| 旧 PTY transcript 路径宽限窗内回显 | 可能多标 `incomplete`（无 O 时可能落入上一条 output） | 有界、方向保守（受管事件路径 `I..A` 在 `A` 清空、`B..I` 在 `I` 结算、`I..C` 一律清空不结算） |
 | `pty_writers` 为 `unknown`/缺失 | 不标 `incomplete`，仅 `pty_writers_unknown` 警告 | 输出精确性未验证（方向保守由调用方判断） |
 | TUI/脱离 console | 不承诺文本 | 设计边界（`HOST_OUTPUT_EVENTS.md`） |
-| 远端 pwsh 的 native 尾段 | 屏障失败且已有 O 时可能静默缺失 | 保守取舍，已在 `ASYNC.md #35` 标注 |
+| 远端 pwsh 的屏障失败 | helper 侧 `D` 前仅 `BarrierTimeout` 或等待已转发输出超时时丢弃该 `D`（不转发、不伪造完成，命令保持 `running`），其它屏障错误记录警告并继续转发 `D`；service 侧失败只记警告并仍应用 `D` | 保守取舍，已在 `ASYNC.md #6/#12/#15` 标注 |
 
 ### 3.4 结论
 
@@ -91,11 +88,11 @@
 
 ## 4. 下一步（M1）
 
-> **协议已冻结（`docs/specs/PROTOCOL.md`），全部细节已定（无「待实现确认」残留）；M1 已实现 native manager 主体：`contract` / `session_tree` / `native_backend` / `CurrentService` / `session.run` / 当前契约 client 与 `termx` CLI。旧 `Service`/`terminal.*`/旧 CLI 已删除；旧 `termx-cli` 二进制不再提供，当前 CLI 为 `termx`。**原协议草案已删除（内容并入 `PROTOCOL.md`）。
+> **协议已冻结（`docs/specs/PROTOCOL.md`），全部细节已定（无「待实现确认」残留）；M1 已实现 native manager 主体：`contract` / `session_tree` / `native_backend` / `CurrentService` / `session.run` / 当前契约 client 与 `termx` CLI。**
 
 1. ~~两种模式契约~~ **已定稿**：`docs/design/MODES.md`，已并入 `PROTOCOL.md` §7。
 2. ~~会话树/嵌套方案~~ **已定稿**：`docs/design/SESSION_TREE.md`，已并入 `PROTOCOL.md` §10。
 3. **M1 按本契约实现**：`session` 对象（含 `tty`）与 `session.*` RPC、`tty`/`runtime_id` 决定的 I/O 形态与注入边界、`session.run` 一次性 native 执行、`session.read` 语义、错误码（含 `unsupported_in_native` / `depth_blocked` / `resource_blocked` / `runtime_unavailable` / `injection_denied` / `injection_failed`）。
 4. 受管 Linux shell 底座：fork bash（GPLv3）/ fork zsh-dash（许可友好）/ 自研执行循环。
 5. 容器：helper（容器内 PTY 重定向）+ 受管 shell 注入；注入默认策略 A（拒绝）/ B（允许）。
-6. 旧 docker 纯 PTY 原型已丢弃（备份 `.tmp/patches/`）；按本契约重做，不保留旧实现。
+6. 容器：按本契约实现，不保留旧原型。

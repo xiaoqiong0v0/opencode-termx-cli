@@ -83,12 +83,12 @@ try {
   await check("mixed host+native marks incomplete and does not duplicate", async () => {
     const text = await run(`exec "Write-Output host; cmd /c echo native" -s ${name} --timeout 15000`);
     assert.ok(text.includes("host"), `host output missing: ${text}`);
-    assert.ok(!text.includes("best_effort=true"), `must not fabricate best_effort: ${text}`);
+    assert.ok(!text.includes("best_effort"), `must not fabricate best_effort: ${text}`);
     assert.equal((text.match(/host/g) || []).length, 1, `host duplicated: ${text}`);
     assert.ok(!text.includes("native"), `native fallback must not be appended: ${text}`);
     const last = await lastCommand(run, name);
     assert.equal(last.incomplete, true, "transcript incomplete flag missing");
-    assert.notEqual(last.best_effort, true, "incomplete must not set best_effort");
+    assert.ok(!Object.hasOwn(last, "best_effort"), "CommandRecord must not expose best_effort");
     assert.equal(typeof last.exit_code, "number", "real exit code expected");
     assert.equal(last.exit_code, 0);
   });

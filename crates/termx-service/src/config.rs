@@ -25,22 +25,12 @@ use termx_protocol::{
 const TERMX_TOKEN_ENV: &str = "TERMX_TOKEN";
 /// 覆盖空闲检查 ticker 周期的环境变量，单位为毫秒。
 const TERMX_IDLE_TICK_MS_ENV: &str = "TERMX_IDLE_TICK_MS";
-/// 覆盖交互识别 ticker 周期的环境变量，单位为毫秒。
-const TERMX_INTERACTION_TICK_MS_ENV: &str = "TERMX_INTERACTION_TICK_MS";
-/// 覆盖交互识别无输出阈值的环境变量，单位为毫秒。
-const TERMX_INTERACTION_NO_OUTPUT_MS_ENV: &str = "TERMX_INTERACTION_NO_OUTPUT_MS";
-/// 覆盖交互识别同一等待信号重复投递间隔的环境变量，单位为毫秒。
-const TERMX_INTERACTION_REPEAT_MS_ENV: &str = "TERMX_INTERACTION_REPEAT_MS";
-/// 关闭/开启交互识别的环境变量；`0`/`false`/`off`/`no` 视为关闭。
-const TERMX_INTERACTION_ENABLED_ENV: &str = "TERMX_INTERACTION_ENABLED";
 /// 覆盖运行中终端数量上限的环境变量；缺失或 0 表示不限制。
 const TERMX_MAX_TERMINALS_ENV: &str = "TERMX_MAX_TERMINALS";
 /// 覆盖 `session.exec` 默认超时的环境变量，单位为毫秒。
 const TERMX_EXEC_TIMEOUT_MS_ENV: &str = "TERMX_EXEC_TIMEOUT_MS";
 /// 覆盖 stdio 写队列容量的环境变量。
 const TERMX_STDIO_WRITE_QUEUE_ENV: &str = "TERMX_STDIO_WRITE_QUEUE";
-/// 覆盖每终端命令记录容量的环境变量。
-const TERMX_TRANSCRIPT_CAPACITY_ENV: &str = "TERMX_TRANSCRIPT_CAPACITY";
 /// 覆盖 SSH 连接历史条数上限的环境变量；`0` 表示禁用历史。
 const TERMX_SSH_HISTORY_LIMIT_ENV: &str = "TERMX_SSH_HISTORY_LIMIT";
 /// Web 登录密码；只从环境变量读取，不进入命令行与日志输出。
@@ -79,12 +69,8 @@ pub const SERVICE_LOCK_FILE_NAME: &str = "service.lock";
 /// 默认监听地址：仅环回，端口由 OS 分配。
 pub const DEFAULT_BIND_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
-/// 每个终端的事件缓冲默认容量。
-pub const DEFAULT_EVENT_BUFFER_CAPACITY: usize = termx_core::DEFAULT_EVENT_BUFFER_CAPACITY;
-/// 每个终端的命令记录默认容量（条）。
-pub const DEFAULT_TRANSCRIPT_CAPACITY: usize = termx_core::DEFAULT_TRANSCRIPT_CAPACITY;
 /// 每个订阅者的有界事件队列默认容量。
-pub const DEFAULT_SUBSCRIBER_QUEUE_CAPACITY: usize = termx_core::DEFAULT_SUBSCRIBER_QUEUE_CAPACITY;
+pub const DEFAULT_SUBSCRIBER_QUEUE_CAPACITY: usize = 1024;
 /// 入站单帧默认上限（1 MiB）。
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// 空闲检查后台 ticker 的默认周期。
@@ -93,13 +79,6 @@ pub const DEFAULT_IDLE_TICK_INTERVAL: Duration = Duration::from_secs(1);
 pub const DEFAULT_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// 会话心跳 TTL：超过该时间未收到心跳视为会话已结束。
 pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(90);
-/// 交互识别后台 ticker 的默认周期。
-pub const DEFAULT_INTERACTION_TICK_INTERVAL: Duration = Duration::from_millis(250);
-/// 交互识别默认无输出阈值（与 core 分析器共用同一来源）。
-pub const DEFAULT_INTERACTION_NO_OUTPUT_THRESHOLD: Duration =
-    termx_core::DEFAULT_NO_OUTPUT_THRESHOLD;
-/// 同一等待信号默认的最小重复投递间隔（与 core 分析器共用同一来源）。
-pub const DEFAULT_INTERACTION_REPEAT_INTERVAL: Duration = termx_core::DEFAULT_REPEAT_INTERVAL;
 /// stdio stdin 有界写队列默认容量。
 pub const DEFAULT_STDIO_WRITE_QUEUE_CAPACITY: usize =
     termx_proc::DEFAULT_STDIO_WRITE_QUEUE_CAPACITY;
@@ -439,10 +418,6 @@ pub struct ServiceConfig {
     pub runtime_dir: Option<PathBuf>,
     /// 监听地址；缺省为 `127.0.0.1:0`。
     pub bind_addr: SocketAddr,
-    /// 每个终端的事件缓冲容量；缺省 4096。
-    pub event_buffer_capacity: usize,
-    /// 每个终端的命令记录容量（条）；缺省 200。
-    pub transcript_capacity: usize,
     /// SSH 连接历史条数上限；`0` 表示禁用历史。
     pub ssh_history_limit: usize,
     /// 每个订阅者的有界事件队列容量；缺省 1024。
@@ -475,14 +450,6 @@ pub struct ServiceConfig {
     /// 会话心跳 TTL；超过该时间未收到 `heartbeat` 视为会话结束。
     /// 缺省 [`DEFAULT_SESSION_TTL`]（90 秒）。
     pub session_ttl: Duration,
-    /// 交互识别 ticker 周期；缺省 [`DEFAULT_INTERACTION_TICK_INTERVAL`]。
-    pub interaction_tick_interval: Duration,
-    /// 交互识别无输出阈值；缺省 [`DEFAULT_INTERACTION_NO_OUTPUT_THRESHOLD`]。
-    pub interaction_no_output_threshold: Duration,
-    /// 同一等待信号的最小重复投递间隔；缺省 [`DEFAULT_INTERACTION_REPEAT_INTERVAL`]。
-    pub interaction_repeat_interval: Duration,
-    /// 是否启用交互识别。
-    pub interaction_enabled: bool,
     /// 运行中终端数量上限；`None` 表示不限制。
     pub max_terminals: Option<usize>,
     /// stdio stdin 有界写队列容量；缺省 [`DEFAULT_STDIO_WRITE_QUEUE_CAPACITY`]。
@@ -509,8 +476,6 @@ impl fmt::Debug for ServiceConfig {
             .field("config_dir", &self.config_dir)
             .field("runtime_dir", &self.runtime_dir)
             .field("bind_addr", &self.bind_addr)
-            .field("event_buffer_capacity", &self.event_buffer_capacity)
-            .field("transcript_capacity", &self.transcript_capacity)
             .field("ssh_history_limit", &self.ssh_history_limit)
             .field("subscriber_queue_capacity", &self.subscriber_queue_capacity)
             .field("token_file", &self.token_file)
@@ -524,16 +489,6 @@ impl fmt::Debug for ServiceConfig {
             .field("client_idle_timeout", &self.client_idle_timeout)
             .field("client_idle_policy", &self.client_idle_policy)
             .field("session_ttl", &self.session_ttl)
-            .field("interaction_tick_interval", &self.interaction_tick_interval)
-            .field(
-                "interaction_no_output_threshold",
-                &self.interaction_no_output_threshold,
-            )
-            .field(
-                "interaction_repeat_interval",
-                &self.interaction_repeat_interval,
-            )
-            .field("interaction_enabled", &self.interaction_enabled)
             .field("max_terminals", &self.max_terminals)
             .field(
                 "stdio_write_queue_capacity",
@@ -560,8 +515,6 @@ impl ServiceConfig {
             config_dir,
             runtime_dir: None,
             bind_addr: DEFAULT_BIND_ADDR,
-            event_buffer_capacity: DEFAULT_EVENT_BUFFER_CAPACITY,
-            transcript_capacity: DEFAULT_TRANSCRIPT_CAPACITY,
             ssh_history_limit: DEFAULT_SSH_HISTORY_LIMIT,
             subscriber_queue_capacity: DEFAULT_SUBSCRIBER_QUEUE_CAPACITY,
             token_file: None,
@@ -575,10 +528,6 @@ impl ServiceConfig {
             client_idle_timeout: DEFAULT_CLIENT_IDLE_TIMEOUT,
             client_idle_policy: ClientIdlePolicy::NoChildren,
             session_ttl: DEFAULT_SESSION_TTL,
-            interaction_tick_interval: DEFAULT_INTERACTION_TICK_INTERVAL,
-            interaction_no_output_threshold: DEFAULT_INTERACTION_NO_OUTPUT_THRESHOLD,
-            interaction_repeat_interval: DEFAULT_INTERACTION_REPEAT_INTERVAL,
-            interaction_enabled: true,
             max_terminals: None,
             stdio_write_queue_capacity: DEFAULT_STDIO_WRITE_QUEUE_CAPACITY,
             log_enabled: false,
@@ -614,20 +563,6 @@ impl ServiceConfig {
     #[must_use]
     pub fn with_bind_addr(mut self, bind_addr: SocketAddr) -> Self {
         self.bind_addr = bind_addr;
-        self
-    }
-
-    /// 覆盖每个终端的事件缓冲容量。
-    #[must_use]
-    pub fn with_event_buffer_capacity(mut self, event_buffer_capacity: usize) -> Self {
-        self.event_buffer_capacity = event_buffer_capacity;
-        self
-    }
-
-    /// 覆盖每个终端的命令记录容量；0 会抬到 1。
-    #[must_use]
-    pub fn with_transcript_capacity(mut self, transcript_capacity: usize) -> Self {
-        self.transcript_capacity = transcript_capacity.max(1);
         self
     }
 
@@ -684,34 +619,6 @@ impl ServiceConfig {
     #[must_use]
     pub fn with_session_ttl(mut self, ttl: Duration) -> Self {
         self.session_ttl = clamp_non_zero(ttl);
-        self
-    }
-
-    /// 覆盖交互识别 ticker 周期；0 会抬到 1ms。
-    #[must_use]
-    pub fn with_interaction_tick_interval(mut self, interval: Duration) -> Self {
-        self.interaction_tick_interval = clamp_non_zero(interval);
-        self
-    }
-
-    /// 覆盖交互识别无输出阈值；0 会抬到 1ms。
-    #[must_use]
-    pub fn with_interaction_no_output_threshold(mut self, threshold: Duration) -> Self {
-        self.interaction_no_output_threshold = clamp_non_zero(threshold);
-        self
-    }
-
-    /// 覆盖同一等待信号的重复投递间隔；0 会抬到 1ms。
-    #[must_use]
-    pub fn with_interaction_repeat_interval(mut self, interval: Duration) -> Self {
-        self.interaction_repeat_interval = clamp_non_zero(interval);
-        self
-    }
-
-    /// 开启/关闭交互识别。
-    #[must_use]
-    pub fn with_interaction_enabled(mut self, enabled: bool) -> Self {
-        self.interaction_enabled = enabled;
         self
     }
 
@@ -794,27 +701,9 @@ impl ServiceConfig {
             .unwrap_or_default();
         config.session_ttl =
             duration_from_ms_env(TERMX_SESSION_TTL_MS_ENV, DEFAULT_SESSION_TTL, &env);
-        config.interaction_tick_interval = duration_from_ms_env(
-            TERMX_INTERACTION_TICK_MS_ENV,
-            DEFAULT_INTERACTION_TICK_INTERVAL,
-            &env,
-        );
-        config.interaction_no_output_threshold = duration_from_ms_env(
-            TERMX_INTERACTION_NO_OUTPUT_MS_ENV,
-            DEFAULT_INTERACTION_NO_OUTPUT_THRESHOLD,
-            &env,
-        );
-        config.interaction_repeat_interval = duration_from_ms_env(
-            TERMX_INTERACTION_REPEAT_MS_ENV,
-            DEFAULT_INTERACTION_REPEAT_INTERVAL,
-            &env,
-        );
-        config.interaction_enabled = bool_from_env(TERMX_INTERACTION_ENABLED_ENV, true, &env);
         config.max_terminals = positive_usize_from_env(TERMX_MAX_TERMINALS_ENV, &env);
         config.exec_timeout = u64_from_env(TERMX_EXEC_TIMEOUT_MS_ENV, &env)
             .map_or(DEFAULT_EXEC_TIMEOUT_MS, |ms| ms.min(RUN_TIMEOUT_MAX_MS));
-        config.transcript_capacity = positive_usize_from_env(TERMX_TRANSCRIPT_CAPACITY_ENV, &env)
-            .unwrap_or(DEFAULT_TRANSCRIPT_CAPACITY);
         config.ssh_history_limit =
             usize_from_env(TERMX_SSH_HISTORY_LIMIT_ENV, &env).unwrap_or(DEFAULT_SSH_HISTORY_LIMIT);
         config.stdio_write_queue_capacity =
@@ -875,21 +764,6 @@ where
         .and_then(|value| value.into_string().ok())
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map_or(default, Duration::from_millis)
-}
-
-/// 从环境读取布尔开关；无法识别时回退默认值。
-fn bool_from_env<F>(name: &str, default: bool, env: F) -> bool
-where
-    F: Fn(&str) -> Option<OsString>,
-{
-    let Some(value) = env(name).and_then(|value| value.into_string().ok()) else {
-        return default;
-    };
-    match value.trim().to_ascii_lowercase().as_str() {
-        "0" | "false" | "off" | "no" => false,
-        "1" | "true" | "on" | "yes" => true,
-        _ => default,
-    }
 }
 
 /// 把 0 周期抬到 1ms，避免 `tokio::time::interval` panic。
@@ -1252,101 +1126,6 @@ mod tests {
     }
 
     #[test]
-    fn interaction_settings_read_env_with_defaults() {
-        let defaults = ServiceConfig::new(PathBuf::from("/tmp/termx"));
-        assert_eq!(
-            defaults.interaction_tick_interval,
-            DEFAULT_INTERACTION_TICK_INTERVAL
-        );
-        assert_eq!(
-            defaults.interaction_no_output_threshold,
-            DEFAULT_INTERACTION_NO_OUTPUT_THRESHOLD
-        );
-        assert_eq!(
-            defaults.interaction_repeat_interval,
-            DEFAULT_INTERACTION_REPEAT_INTERVAL
-        );
-        assert!(defaults.interaction_enabled);
-
-        let table = [
-            (TERMX_INTERACTION_TICK_MS_ENV, "40"),
-            (TERMX_INTERACTION_NO_OUTPUT_MS_ENV, "1500"),
-            (TERMX_INTERACTION_REPEAT_MS_ENV, "9000"),
-            (TERMX_INTERACTION_ENABLED_ENV, "off"),
-        ];
-        let env = |key: &str| {
-            table
-                .iter()
-                .find(|(name, _)| *name == key)
-                .map(|(_, value)| OsString::from(*value))
-        };
-        assert_eq!(
-            duration_from_ms_env(
-                TERMX_INTERACTION_TICK_MS_ENV,
-                DEFAULT_INTERACTION_TICK_INTERVAL,
-                env,
-            ),
-            Duration::from_millis(40)
-        );
-        assert_eq!(
-            duration_from_ms_env(
-                TERMX_INTERACTION_NO_OUTPUT_MS_ENV,
-                DEFAULT_INTERACTION_NO_OUTPUT_THRESHOLD,
-                env,
-            ),
-            Duration::from_millis(1500)
-        );
-        assert_eq!(
-            duration_from_ms_env(
-                TERMX_INTERACTION_REPEAT_MS_ENV,
-                DEFAULT_INTERACTION_REPEAT_INTERVAL,
-                env,
-            ),
-            Duration::from_millis(9000)
-        );
-        assert!(!bool_from_env(TERMX_INTERACTION_ENABLED_ENV, true, env));
-        assert!(bool_from_env("TERMX_UNKNOWN", true, env));
-        for invalid in ["0", "abc", "  "] {
-            assert_eq!(
-                duration_from_ms_env(
-                    TERMX_INTERACTION_TICK_MS_ENV,
-                    DEFAULT_INTERACTION_TICK_INTERVAL,
-                    |key| (key == TERMX_INTERACTION_TICK_MS_ENV).then(|| OsString::from(invalid)),
-                ),
-                DEFAULT_INTERACTION_TICK_INTERVAL,
-                "非法值 {invalid:?}"
-            );
-        }
-
-        let configured = defaults
-            .clone()
-            .with_interaction_tick_interval(Duration::from_millis(10))
-            .with_interaction_no_output_threshold(Duration::from_millis(20))
-            .with_interaction_repeat_interval(Duration::from_millis(30))
-            .with_interaction_enabled(false);
-        assert_eq!(
-            configured.interaction_tick_interval,
-            Duration::from_millis(10)
-        );
-        assert_eq!(
-            configured.interaction_no_output_threshold,
-            Duration::from_millis(20)
-        );
-        assert_eq!(
-            configured.interaction_repeat_interval,
-            Duration::from_millis(30)
-        );
-        assert!(!configured.interaction_enabled);
-        assert_eq!(
-            defaults
-                .clone()
-                .with_interaction_tick_interval(Duration::ZERO)
-                .interaction_tick_interval,
-            Duration::from_millis(1)
-        );
-    }
-
-    #[test]
     fn default_config_uses_ephemeral_loopback_address() {
         let config = ServiceConfig::new(PathBuf::from("/tmp/termx"));
         assert_eq!(config.bind_addr, DEFAULT_BIND_ADDR);
@@ -1360,19 +1139,11 @@ mod tests {
             config.port_path(),
             PathBuf::from("/tmp/termx").join(PORT_FILE_NAME)
         );
-        assert_eq!(config.event_buffer_capacity, DEFAULT_EVENT_BUFFER_CAPACITY);
         assert_eq!(config.ssh_history_limit, DEFAULT_SSH_HISTORY_LIMIT);
         assert_eq!(config.ssh_history_limit, 64);
         assert_eq!(
             config.clone().with_ssh_history_limit(4).ssh_history_limit,
             4
-        );
-        assert_eq!(
-            config
-                .clone()
-                .with_event_buffer_capacity(8)
-                .event_buffer_capacity,
-            8
         );
         assert_eq!(
             config.subscriber_queue_capacity,

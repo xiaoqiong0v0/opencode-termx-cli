@@ -7,7 +7,7 @@
 //! 原样保留。
 //!
 //! 依赖方向仍是 `core -> proc` / `core -> runtime` / `core -> shell-events`；
-//! 本模块不接入 registry、会话状态机或 service。
+//! 本模块不接入会话树或 service。
 //!
 //! 注意：[`ShellEventChannel::open`] 内部使用 [`tokio::spawn`]，因此
 //! [`spawn_managed`] 必须在 tokio 运行时上下文内调用（service 的 async 上下文）。

@@ -15,7 +15,7 @@
 | `service.configDir` | 空 | token/port 目录；空 = `<插件缓存>/config` |
 | `service.port` | `0` | 监听端口；0 = OS 分配 |
 | `service.tokenFile` | 空 | token 文件；空 = `<configDir>/token` |
-| `service.endpoint` | 空 | 显式 `ws://...`；非空时优先且不自动启动 |
+| `service.endpoint` | 空 | 显式环回 `host:port`（如 `127.0.0.1:7878` / `[::1]:7878`）；非空时优先且不自动启动；只接受环回主机，拒绝 `ws://` 等非 `host:port` 形式 |
 | `web.port` | `0` | Web 服务端口；`0` = 不启动 |
 | `web.allowRemote` | `false` | 是否允许远程访问；`false` 只绑定 `127.0.0.1`（回环免登录） |
 | `web.password` | 空 | Web 登录密码；启动方通过环境变量 `TERMX_WEB_PASSWORD` 传给 service，不进命令行/日志 |
@@ -24,8 +24,6 @@
 | `limits.maxTerminals` | `16` | 同时运行终端上限（传给 service env） |
 | `limits.sshHistoryLimit` | `64` | SSH 连接历史条数上限；`0` 关闭（传给 `TERMX_SSH_HISTORY_LIMIT`） |
 | `idle_timeout` | `0` | 会话空闲超时（ms），按会话配置（`session.create.idle_timeout`）；`0` = 永不；到期由 service 终止该会话 |
-| `interaction.tick` | `250` | 交互识别 ticker 周期 |
-| `interaction.noOutput` | `5000` | 无输出判定阈值 |
 | `run.timeout` | `120000` | `session.run` 默认超时（ms）；禁止 `0`，上限 `900000`；CLI `--timeout` 可按调用覆盖 |
 | `limits.maxOneshotChildren` | `3` | 每个父会话并发 `session.run` 上限；超限 `limit_exceeded` |
 | `limits.maxDepth` | `8` | 会话树深度硬上限 `max_depth`（超限 `depth_blocked`，`allow_depth` 仅本次解除） |
@@ -52,7 +50,7 @@
 - `TERMX_TOKEN`：覆盖 token 文件。
 - `TERMX_TOOL_LANG` / `TERMX_WEB_LANG`：语言。
 - `TERMX_WEB_PASSWORD`：覆盖 `web.password`（测试/临时用；插件仅在非空时转传给 service）。
-- 其余 service 调参（`TERMX_MAX_TERMINALS`、`TERMX_SSH_HISTORY_LIMIT`、`TERMX_INTERACTION_*`）由插件按配置转成 env 传给子进程。
+- 其余 service 调参（`TERMX_MAX_TERMINALS`、`TERMX_SSH_HISTORY_LIMIT`）由插件按配置转成 env 传给子进程。
 - `TERMX_SSH_HISTORY_LIMIT`：SSH 连接历史条数上限，默认 `64`；`0` 表示禁用历史记录与列表。
 - 插件先合并顶层 `injection` 与 `local.injection` / `remote.injection`，再把远端生效值转成下面的 env。
 - `TERMX_REMOTE_INJECTION_CONSENT`：`ask`/`allow`/`deny`，默认 `ask`；非法值保留默认并 warn。
@@ -84,30 +82,32 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 ### Web 绑定与鉴权
 - `web.port = 0`：不启动 Web 服务（默认）。
 - `web-allow-remote=false`（默认）：绑定 `127.0.0.1:<web-port>`，回环请求免登录。
-- `web-allow-remote=true`：绑定 `0.0.0.0:<web-port>`；非回环请求必须登录。
-- `/ws` 升级前校验 Host/Origin：仅本机模式要求 Host 为回环主机且 Origin（若有）同源；远程模式要求 Origin 存在且同源；失败返回 403。
-- 访问方式：本机 `http://127.0.0.1:<web.port>`；开启远程后从其他机器访问 `http://<主机>:<web.port>`，未登录会跳转登录页 `/login`。
-- 登录：`POST /login`（form `password`）成功后写入 Cookie `termx_web=<随机>; HttpOnly; SameSite=Strict; Path=/`，会话仅存内存。
-- 未配置 `TERMX_WEB_PASSWORD`（即 `web.password` 为空）时远程登录必失败并返回明确提示。
-- 登录会话在内存中保留 12 小时，过期后需重新登录；没有登出与登录限速。远程 Web 为明文 HTTP，仅建议在可信内网使用，或置于 HTTPS 反代之后。
+- `web-allow-remote=true`：绑定 `0.0.0.0:<web-port>`，且必须配置非空 `TERMX_WEB_PASSWORD`（否则启动返回 `WebRemotePasswordRequired`）；非回环请求必须登录。
+- 访问方式：本机 `http://127.0.0.1:<web.port>`；开启远程后从其他机器访问 `http://<主机>:<web.port>`，未登录页面请求重定向 `/login`，未登录 `/api/*` 返回 JSON 401（`auth_failed`）。
+- 登录：`GET /login` 登录页；`POST /login`（form `password`）成功后写入 Cookie `termx_web=<随机>; HttpOnly; SameSite=Strict; Path=/`；`GET|POST /logout` 删除会话并清 Cookie；登录会话仅存内存 12 小时，惰性清理过期项；密码常量时间比较，不写日志。
+- 未配置 `TERMX_WEB_PASSWORD`（即 `web.password` 为空）时，仅本机回环可访问；远程登录必失败并给出明确错误。
+- 远程 Web 为明文 HTTP，仅建议在可信内网使用，或置于 HTTPS 反代之后。
 - 插件连接前校验 endpoint 主机必须是 `127.0.0.1` 或 `[::1]`；外部地址直接拒绝，避免 token 发往非环回主机。
-- 路由：`GET /`（首页）、`GET /login`、`POST /login`、`GET /static/*`、`GET /ws`（代理到内部 service，注入 `hello`，浏览器不接触 token）。
-- 页面默认「信息」Tab（每条命令+输出为一组：命令行左侧开始时间，输出末行左侧 `+耗时` 与退出状态，无输出补空白行；轮询 `session.transcript`）。有 `exit_code` 时显示 `✓ 0`/`✗ N`；无退出码的静默降级显示 `~`。可切到「原始控制台」Tab 使用现有 xterm；切换不销毁终端。
-- 所有状态/错误消息写入**底部状态栏**，在「信息」和「原始控制台」两个 Tab 下都可见；`info`/`success`/`warning`/`error` 四色，点击关闭，同一消息关闭后重复上报不再自动弹回；WebSocket 重连成功清除。**不使用 toast**；高频进度/等待态不刷屏；标题栏不显示状态文本。
+- 路由（HTTP，无 WebSocket/SSE，无外部 CDN）：
+  - 页面：`GET /`（首页）、`GET /login`、`POST /login`、`GET|POST /logout`、`GET /app.js`、`GET /style.css`、`GET /xterm.js`、`GET /xterm.css`、`GET /favicon.ico`。
+  - JSON API：`GET /api/tree`、`GET /api/status?session=`、`GET /api/read?session=&diff=1&cursor=`（或 `lines=&text=1`）、`GET /api/resources?session=&subtree=1`、`GET /api/transcript?session=&limit=`、`POST /api/create`、`POST /api/claim`、`POST /api/send`、`POST /api/resize`、`POST /api/terminate`。
+  - 浏览器不接触 manager token；Web 服务端直接读取共享状态并复用同一 `session.*` 语义。
+- 页面默认「信息」Tab（显示命令、`status`/`exit_code`/`incomplete` 与清洗后输出，2s 轮询 `/api/resources` 与 `/api/transcript`；native 会话显示无命令记录提示）。「原始控制台」Tab 使用 xterm.js，150ms 轮询 `/api/read?diff=1` 绘制字节；切换只切可见性、不销毁终端。
+- 所有状态/错误消息写入**底部状态栏**，在「信息」和「原始控制台」两个 Tab 下都可见；`info`/`success`/`warning`/`error` 四色，点击关闭，同一消息关闭后重复上报不再自动弹回。**不使用 toast**；高频进度/等待态不刷屏；标题栏不显示状态文本。
 - **树视图选择**：header 用 `session.tree`（见 `docs/specs/PROTOCOL.md` §8.2）展示全部会话，按 `depth`/`path` 分层，显示名称/状态/pid；刷新与新建后自动刷新并保留/选中当前会话。无按客户端的两级绑定选择。
 - **信息页顶部**：显示当前 session 的 `state`、`pid`、`tty`、启动命令（`command` + `args`）与 `cwd`（来自 `session.status` 快照）。
-- **新建终端**：header「新建终端」打开表单，名称（默认 `default`，作为 `path` 的一段）、类型 `local`/`ssh`。
+- **新建终端**：header「新建终端」打开表单，名称（默认 `default`，作为 `path` 的一段）、类型 `local` / `runtime` / `ssh`。
   - `local`：程序、参数（空格分隔，支持单/双引号）、cwd、环境变量（每行 `KEY=VALUE`）、cols/rows。
-  - `ssh`：host/port/user、密码或私钥路径/口令（私钥路径可留空：service 依次探测本机 `~/.ssh/id_ed25519`、`~/.ssh/id_rsa`，显式路径优先）、固定结构化程序 `termx-pwsh` 或 `termx-bash`（普通 ssh 请用 `local` 自定义程序，raw-only）、cols/rows；helper 路径/上传/摘要由 service 按注入配置自动处理。主机密钥默认 `ask`：未知主机弹出指纹确认，匹配 known_hosts 直接连接，指纹变化硬失败；`accept_any` 仅在高级/不安全选项中显式开启，且不写 known_hosts。回环地址不再默认静默接受。
-  - **最近连接**：SSH 区块顶部提供下拉（`ssh.history.list`），选择后只填充 host/port/user/auth_type，**不填充**密码、私钥口令或私钥路径，并清空表单里已有的秘密输入；空历史或读取失败时隐藏下拉，不阻塞创建。
+  - `runtime`：`runtime_id`（如 `termx-pwsh`）与 `allow_injection` 勾选；由 service 按 runtime catalog 启动受管会话。
+  - `ssh`：host/port/user、密码或私钥路径/口令、helper 路径、固定结构化程序 `termx-pwsh` 或 `termx-bash`、`accept_any_host_key` 与本次注入授权、cols/rows；helper 上传/摘要由 service 按注入配置自动处理。主机密钥默认 `ask`：未知主机弹出指纹确认，匹配 known_hosts 直接连接，指纹变化硬失败；`accept_any` 仅在高级/不安全选项中显式开启，且不写 known_hosts。回环地址不再默认静默接受。
   - `local` 自定义 cmd/args 不接入 shell 事件：只显示原始控制台，不生成信息页/transcript；模型用 `read`（默认最后 100 行（`-n, --lines N`），或 `--diff` / `--grep`，见 `docs/specs/PROTOCOL.md` §8.4）获取输出。
   - 提交 `session.create`（`tty:true`，`name` 只作为 `path` 一段；注入由 `runtime_id` 是否存在决定并带 `allow_injection`）。成功后刷新树视图并选中新会话，失败在弹窗内显示错误。
-  - **密码/口令只随本次创建请求发送**（内存表单 → WebSocket），不写页面文本、日志或 localStorage；关闭弹窗时清空。
+  - **密码/口令只随本次创建请求发送**（内存表单 → HTTP `POST /api/create`），不写页面文本、日志或 localStorage；关闭弹窗时清空。
 - **生命周期**：所有会话一视同仁——存活到 `terminate` / `prune` / `idle_timeout` / 资源上限，不因客户端离开而终止，不因来源不同而有可见性差异。
 
 ## 3.1 单实例锁与 port/token 一致性
-- 每个 `config_dir` 只允许一个 termx-service：启动时先对 `<config-dir>/service.lock` 取**排他文件锁**，再写 token、绑定主监听/Web，最后原子写 `port`。
-- 锁被占用时启动失败（`ServiceError::AlreadyRunning`），**不覆盖**已有 `port`/`token`；锁由进程持有的文件句柄维持，进程退出（含崩溃）由操作系统自动释放，无需手工清理。
+- 每个 `config_dir` 只允许一个 termx-service：启动时先对 `<config-dir>/service.lock` 取**排他文件锁**，再读/建 token、绑定主监听、原子写 `port`、最后绑定 Web（若启用）。
+- 锁被占用时启动失败（`LockContended`），**不覆盖**已有 `port`/`token`；锁由进程持有的文件句柄维持，进程退出（含崩溃）由操作系统自动释放，无需手工清理。
 - `port` 使用“同目录临时文件 + rename”原子替换：绑定中途失败不会留下半写文件，也不会破坏上一次成功写入的内容。
 - 插件 autostart 的并发容错：子进程若因单实例锁立即退出，插件会在宽限期内重新读取 `port`/`token` 并握手一次；成功则复用已运行实例，不再报“connection refused”。
 
@@ -167,7 +167,7 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 
 ## 3.4 会话树限额、等待上限与注入产物缓存
 
-- **状态**：协议已冻结（`docs/specs/PROTOCOL.md`），M1 已实现 `limits.*` / `run.timeout` / `read.maxWait` / `read.bufferBytes` 的服务端字段（`ServiceConfig`，`CurrentService` 已消费）；旧 `clientIdle` / `session_ttl` / `interaction.*` 字段仍保留在 `ServiceConfig`，但已无生产消费者，待后续清理。
+- **状态**：协议已冻结（`docs/specs/PROTOCOL.md`），M1 已实现 `limits.*` / `run.timeout` / `read.maxWait` / `read.bufferBytes` 的服务端字段（`ServiceConfig`，`CurrentService` 已消费）；无消费者的旧配置（缓冲容量/记录容量等）已从 `ServiceConfig`、插件配置与模板删除；`clientIdle` / `session_ttl` 字段仍保留在 `ServiceConfig`，但已无生产消费者，待后续清理。
 - **限额**：`limits.maxDepth` / `limits.maxSessions` / `limits.maxProcesses` / `limits.maxSubtreeRssBytes` / `limits.maxFds`（默认见 §1，与 `PROTOCOL.md` §5.3 一致）。超软阈值发 `resource_warning`；超硬上限 `depth_blocked` / `resource_blocked` **默认阻断**，`allow_depth` / `allow_resource` 显式授权且仅本次解除。
 - **等待上限**：`read.maxWait`（默认 900000 ms）约束 `session.read` 的 `delay` / `lag` 与条件等待时长；越界返回 `bad_request` 并给出允许区间。
 - **输出缓冲**：`read.bufferBytes`（默认 4 MiB）为每 session raw 环形缓冲；覆盖时 `session.read` 返回 `dropped:true` + 区间，不伪装连续。
