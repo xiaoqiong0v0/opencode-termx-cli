@@ -89,6 +89,8 @@ struct ManagedCommand {
     dropped: bool,
     /// 是否收到过任何 `O` 输出。
     seen_output: bool,
+    /// 是否收到过 host 标记为交互 Prompt 的 `O` 输出（`interactive=true`）。
+    interactive: bool,
 }
 
 impl ManagedCommand {
@@ -104,7 +106,7 @@ impl ManagedCommand {
             exit_code: self.exit_code,
             source: self.source.clone(),
             incomplete: Some(self.incomplete),
-            interactive: None,
+            interactive: self.interactive.then_some(true),
         }
     }
 }
@@ -322,6 +324,7 @@ impl ManagedTranscript {
             incomplete: writer_residual,
             dropped: false,
             seen_output: false,
+            interactive: false,
         };
         self.clear_pty_window();
         self.current = Some(self.push_record(record));
@@ -386,6 +389,9 @@ impl ManagedTranscript {
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok());
         let record = &mut self.records[index];
+        if event.interactive {
+            record.interactive = true;
+        }
         match decoded {
             Some(text) => {
                 if append_bounded(&mut record.output, &text, limit) {
@@ -474,6 +480,7 @@ impl ManagedTranscript {
             output: strip_ansi(&record.output),
             exit_code: record.exit_code,
             incomplete: Some(record.incomplete),
+            interactive: record.interactive.then_some(true),
             timed_out: false,
         })
     }
@@ -696,6 +703,7 @@ mod tests {
             ended_at_ms: None,
             data: None,
             dropped: false,
+            interactive: false,
         }
     }
 
@@ -1294,5 +1302,60 @@ mod tests {
         let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
         assert_eq!(executed.output, "");
         assert_eq!(executed.incomplete, Some(true));
+    }
+
+    #[test]
+    fn interactive_output_marks_record_and_exec_result() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("Read-Host 'Name'", 9_000);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("Read-Host 'Name'".to_string());
+        transcript.apply(&start);
+
+        let mut prompt = output_event("Name:");
+        prompt.interactive = true;
+        transcript.apply(&prompt);
+        // 普通 O 不自行置 interactive，也不清除已置标记。
+        transcript.apply(&output_event("GOT=Alice\n"));
+        transcript.apply(&end_event(0));
+
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.status, "done");
+        assert_eq!(executed.exit_code, Some(0));
+        assert_eq!(executed.output, "Name:GOT=Alice\n");
+        assert_eq!(executed.incomplete, Some(false));
+        assert_eq!(executed.interactive, Some(true));
+
+        let record = &transcript.read(None, Some(&id)).commands[0];
+        assert_eq!(record.interactive, Some(true));
+        assert_eq!(record.source, SOURCE_SHELL_INTEGRATION);
+        assert_eq!(record.incomplete, Some(false));
+    }
+
+    #[test]
+    fn ordinary_output_and_non_output_events_do_not_set_interactive() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("Write-Output 'warm'", 9_100);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("Write-Output 'warm'".to_string());
+        transcript.apply(&start);
+        transcript.apply(&output_event("warm\n"));
+
+        // 非 O 事件的 interactive 字段不得影响记录。
+        let mut end = end_event(0);
+        end.interactive = true;
+        transcript.apply(&end);
+
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.status, "done");
+        assert_eq!(executed.exit_code, Some(0));
+        assert_eq!(executed.output, "warm\n");
+        assert_eq!(executed.incomplete, Some(false));
+        assert_eq!(executed.interactive, None);
+
+        let record = &transcript.read(None, Some(&id)).commands[0];
+        assert_eq!(record.interactive, None);
     }
 }

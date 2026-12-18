@@ -249,10 +249,11 @@ native 调用一律返回 `unsupported_in_native`，不静默降级（见 §7.1�
 
 | 方法 | 参数 | 返回 |
 | --- | --- | --- |
-| `session.exec` | `session_id`, `command`, `timeout?`（0–900000，默认取配置） | `{ command_id, status, output, exit_code?, incomplete?, timed_out }` |
+| `session.exec` | `session_id`, `command`, `timeout?`（0–900000，默认取配置） | `{ command_id, status, output, exit_code?, incomplete?, interactive?, timed_out }` |
 | `session.transcript` | `session_id`, `limit?`, `command_id?` | `{ commands: [CommandRecord] }` |
 
 - `session.exec`：服务端完成「发送 + 有界等待 + 返回记录」，边界由事件决定；`status` 取值与 `TranscriptStatus` 一致（`running` / `done` / `error` / `interrupted`）；`timed_out=true` 时返回 `command_id` 与 `status=running`，客户端可继续用 `transcript`/`read` 查询；**不得伪造 `exit_code`，精确路径不得带降级标记**。
+- `session.exec` / `CommandRecord` 的 `interactive`: `true` 表示该命令输出包含 host 标记的交互 Prompt 写入（如 `Read-Host` 提示，及 `-AsSecureString`/`-MaskInput`/credential 的掩码 `*` 回显，不含明文）；精确标记来自 host 的 `O.interactive`，不是文本/静默启发式；提示与掩码回显仍属于该命令可见输出（不删除、不做文本过滤），普通输入回显走 PTY，返回值的正常输出按普通 `O` 记录；未出现时缺省。
 - `session.transcript`：按命令读取记录（`command_id` / `command` / `started_at` / `ended_at` / `status` / 清洗后 `output` / `exit_code` / `source` / `incomplete?` / `interactive?`）；`limit` 缺省返回最近 N 条（N 由配置）。
 
 ### 8.4 `session.read` 语义
@@ -449,6 +450,7 @@ manager（每台目标机一个）
 - helper 本地 stdio 传输：stdin/stdout 各一行一个 UTF-8 JSON 对象（JSON Lines）；**stdout 只承载协议帧**，日志一律 stderr；首帧必须是 `hello` 且 `proto` 匹配，否则回 `error` 后退出；字段 snake_case；`input`/`resize`/`signal`/`terminate` 成功不回 ack、失败才回 `error`；终态由 `exited` / `signaled` 唯一表达；同一 session 同一时刻只允许一个 PTY 会话，活动会话未结束时同 `session_id` 再 `spawn` → `bad_request`；stdin EOF / helper 退出 → 终止该 manager 的全部会话与进程树并释放 PTY，不留孤儿；`error.code` 复用 §14 错误码表，避免两套词表漂移。
 - **能力协商**（不改协议标识）：`hello_ok.capabilities` 含 `shell_events` 表示支持带外事件通道；通道建立失败只降级（`started.events=false`）不阻塞 `spawn`，降级必须显式可见。
 - 事件格式：子进程按 JSON Lines 发 `A/B/C/D/O/X`（`O` 携带 base64 UTF-8 输出、`I` 标记输入行开始）；通道端点经 `TERMX_EVENT_ENDPOINT` / `TERMX_EVENT_TOKEN` 注入——只写专用缓存目录，**不写用户 rc、不抢 `PROMPT_COMMAND`/`DEBUG`、不注入 shell 全局变量**。通道可双向：host 在 C/D 前发 `S{id}`，service 排空 PTY 并确认 Output 已应用后回 `K{id,code}`；`S/K` 只走该通道，不写 stdin、不产生可见字节。`B..I` 窗口字节在 `I` 到达时结算为后台证据；`I..C` 输入阶段字节一律清空、不参与后台判定（不按文本比较）；无 `I` 的 `B..C` 窗口字节仍按窗口证据结算。
+- **交互 Prompt 标记**：`O` 可携带 `interactive=true`（缺省 false）：仅 host 在交互 Prompt 作用域（如 `Read-Host` 的 `Prompt`/`ReadLineAsSecureString`、`PromptForChoice`、`PromptForCredential`）写入提示或安全/掩码 `*` 回显时标注；提示与掩码回显仍属于该命令的可见输出（不含明文），不删除、不做文本过滤；普通输入回显走 PTY，`Read-Host` 返回值的正常输出按普通 `O` 记录；其他事件不带该标记，普通命令输出不标注。`session.exec` / `CommandRecord` 的 `interactive=true` 由该标记聚合而来（仅 injected）；helper 的 `shell_event` 转发保留该字段。
 - **写者探测字段**：`B`/`C`/`D` 携带 `pty_writers`，取值为 `clean`（console 上除 host 自身外无其它进程）、`residual`（存在其它进程）或 `unknown`（无法探测/平台不支持）；字段缺失按 `unknown` 处理，消费方不得视为 `clean`。该值来自 host 的 OS/平台探测（Windows 为 console 进程列表，非 Windows 为 `unknown`），不是文本/prompt 推断；其他事件不带该字段。`residual` 是已发生的后台写者证据：对应命令（`C` 新建记录、`D` 当前记录）或上一条已结束记录（`B`）标 `incomplete=true` 并发 `background_output` 警告；`unknown`/缺失是探测降级：不标 `incomplete`，置 `writer_unverified` 并发 `pty_writers_unknown` 警告。本地事件帧字段值非法时显式降级为 `unknown` 并继续投递（不丢帧、不默认 `clean`）；helper 的 `shell_event` 帧转发 `pty_writers`（非法字符串记 warn 并按 `unknown` 转发）。`D..A` 缺口在 `A` 立即结算，`I..A` 输入阶段字节在 `A` 清空输入窗口、不归因上一条，`I` 到达时结算 `B..I` 字节证据，`I..C` 输入阶段字节一律清空、不参与后台判定；`A..B` prompt 窗口的活跃写者由 `B` 的探测判定；不解析命令或 prompt 文本，不按文本内容比较输入回显。
 - in-band OSC / 文本 marker 只能作为**受控降级**且必须显式标注，不得作为主事件源；静默超时不得作为完成判定主路径。
 - 同一标识内新增字段向后兼容；破坏式变更直接改契约，不为旧实现留兼容字段。

@@ -605,6 +605,7 @@ fn translate_shell_event(event: ShellEvent) -> HelperEvent {
         data: event.data,
         dropped: event.dropped,
         pty_writers: event.pty_writers.map(|w| w.as_str().to_string()),
+        interactive: event.interactive,
     }
 }
 
@@ -656,6 +657,7 @@ fn translate_event(event: ProcEvent) -> HelperEvent {
             data: event.data,
             dropped: event.dropped,
             pty_writers: event.pty_writers.map(|w| w.as_str().to_string()),
+            interactive: event.interactive,
         },
     }
 }
@@ -777,6 +779,7 @@ mod tests {
             ended_at_ms: None,
             data: Some("aGVsbG8=".to_string()),
             dropped: false,
+            interactive: true,
         });
         assert_eq!(
             event,
@@ -790,6 +793,7 @@ mod tests {
                 data: Some("aGVsbG8=".to_string()),
                 dropped: false,
                 pty_writers: None,
+                interactive: true,
             }
         );
 
@@ -803,6 +807,7 @@ mod tests {
             ended_at_ms: Some(1_700_000_001_000),
             data: None,
             dropped: true,
+            interactive: false,
         });
         assert_eq!(
             event,
@@ -816,6 +821,7 @@ mod tests {
                 data: None,
                 dropped: true,
                 pty_writers: Some("residual".to_string()),
+                interactive: false,
             }
         );
     }
@@ -870,6 +876,7 @@ mod tests {
                 ended_at_ms: None,
                 data: None,
                 dropped: false,
+                interactive: false,
             }
         }
 

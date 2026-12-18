@@ -1051,6 +1051,23 @@ fn unsupported_in_native(method: &str) -> RpcError {
     )
 }
 
+/// 构造 `session.exec` 超时结果：保留当前记录的已产生输出与标记，不伪造退出码。
+fn exec_timeout_result(command_id: String, current: Option<ExecResult>) -> ExecResult {
+    let (output, incomplete, interactive) = match current {
+        Some(result) => (result.output, result.incomplete, result.interactive),
+        None => (String::new(), None, None),
+    };
+    ExecResult {
+        command_id,
+        status: STATUS_RUNNING.to_string(),
+        output,
+        exit_code: None,
+        incomplete,
+        interactive,
+        timed_out: true,
+    }
+}
+
 /// 单条已鉴权连接的可变状态。
 struct Conn {
     /// 连接级唯一 id；同时作为输入 lease owner。
@@ -1874,18 +1891,7 @@ impl Conn {
                 other => other,
             };
             if Instant::now() >= deadline {
-                let (output, incomplete) = match current {
-                    Some(result) => (result.output, result.incomplete),
-                    None => (String::new(), None),
-                };
-                return ok(ExecResult {
-                    command_id,
-                    status: STATUS_RUNNING.to_string(),
-                    output,
-                    exit_code: None,
-                    incomplete,
-                    timed_out: true,
-                });
+                return ok(exec_timeout_result(command_id, current));
             }
             sleep(EXEC_POLL_INTERVAL).await;
         }
@@ -3063,11 +3069,11 @@ mod remote_shell_event_tests {
         sync::{Arc, Mutex},
     };
 
-    use super::{Shared, apply_event};
+    use super::{Shared, apply_event, exec_timeout_result};
     use termx_core::now_rfc3339;
     use termx_proc::ProcEvent;
     use termx_protocol::{
-        contract::{CreateParams, Limits},
+        contract::{CreateParams, ExecResult, Limits},
         shell_events::{PtyWriters, ShellEvent, ShellEventKind},
     };
 
@@ -3095,6 +3101,35 @@ mod remote_shell_event_tests {
         (Arc::new(Mutex::new(shared)), id)
     }
 
+    /// 超时结果保留当前记录的 interactive/incomplete/output，不伪造退出码。
+    #[test]
+    fn exec_timeout_result_preserves_current_record_marks() {
+        let current = ExecResult {
+            command_id: "cmd-1".to_string(),
+            status: "running".to_string(),
+            output: "Name:".to_string(),
+            exit_code: None,
+            incomplete: Some(false),
+            interactive: Some(true),
+            timed_out: false,
+        };
+        let timed = exec_timeout_result("cmd-1".to_string(), Some(current));
+        assert_eq!(timed.command_id, "cmd-1");
+        assert_eq!(timed.status, "running");
+        assert_eq!(timed.output, "Name:");
+        assert_eq!(timed.exit_code, None);
+        assert_eq!(timed.incomplete, Some(false));
+        assert_eq!(timed.interactive, Some(true));
+        assert!(timed.timed_out);
+
+        let pending = exec_timeout_result("cmd-2".to_string(), None);
+        assert_eq!(pending.status, "running");
+        assert_eq!(pending.output, "");
+        assert_eq!(pending.incomplete, None);
+        assert_eq!(pending.interactive, None);
+        assert!(pending.timed_out);
+    }
+
     /// 远端 `ProcEvent::ShellEvent` 路径同样按写者状态标 incomplete 并发警告。
     #[test]
     fn remote_shell_event_residual_writer_marks_incomplete_and_warns() {
@@ -3117,6 +3152,7 @@ mod remote_shell_event_tests {
             ended_at_ms: None,
             data: None,
             dropped: false,
+            interactive: false,
         };
         assert!(!apply_event(&shared, &id, ProcEvent::ShellEvent(start)));
 
@@ -3130,6 +3166,7 @@ mod remote_shell_event_tests {
             ended_at_ms: Some(1_100),
             data: None,
             dropped: false,
+            interactive: false,
         };
         assert!(!apply_event(&shared, &id, ProcEvent::ShellEvent(end)));
 
@@ -3182,6 +3219,7 @@ mod remote_shell_event_tests {
             ended_at_ms: None,
             data: None,
             dropped: false,
+            interactive: false,
         };
         assert!(!apply_event(&shared, &id, ProcEvent::ShellEvent(start)));
 
@@ -3195,6 +3233,7 @@ mod remote_shell_event_tests {
             ended_at_ms: Some(2_100),
             data: None,
             dropped: false,
+            interactive: false,
         };
         assert!(!apply_event(&shared, &id, ProcEvent::ShellEvent(end)));
 

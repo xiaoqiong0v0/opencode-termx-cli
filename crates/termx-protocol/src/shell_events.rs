@@ -122,6 +122,10 @@ pub struct ShellEvent {
     ///
     /// 只用于把 transcript 标记为 `incomplete`，不伪造退出码、不改变结束状态。
     pub dropped: bool,
+    /// `O` 表示该帧是 host 交互 Prompt 写入（如 `Read-Host` 提示）；其他事件为 `false`。
+    ///
+    /// host 是唯一知道“这是交互 Prompt 写入”的一方；提示文本仍属于命令可见输出。
+    pub interactive: bool,
 }
 
 #[cfg(test)]

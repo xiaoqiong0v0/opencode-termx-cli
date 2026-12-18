@@ -1016,6 +1016,9 @@ pub struct ExecResult {
     /// 记录是否可能缺失。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<bool>,
+    /// 命令输出是否包含 host 交互 Prompt 标记（`O` 帧 `interactive=true`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<bool>,
     /// 是否等待超时（此时 `status=running`）。
     pub timed_out: bool,
 }
@@ -1058,9 +1061,9 @@ pub struct CommandRecord {
     /// 记录是否可能缺失。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<bool>,
-    /// 交互信息（类型层占位，形状待 S3 使用方确定）。
+    /// host 交互 Prompt 写入过输出时为 `true`；未出现时缺省。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interactive: Option<serde_json::Value>,
+    pub interactive: Option<bool>,
 }
 
 /// `session.transcript` 结果。
@@ -1492,6 +1495,49 @@ mod tests {
         assert_eq!(value["max_subtree_rss"], json!(2_147_483_648u64));
         assert!(value.get("max_subtree_rss_bytes").is_none());
         assert_eq!(value["max_fds"], json!(4096));
+    }
+
+    #[test]
+    fn exec_result_and_command_record_interactive_serialization() {
+        let exec = |interactive| ExecResult {
+            command_id: "cmd-1".to_string(),
+            status: "done".to_string(),
+            output: "Name:GOT=Alice\n".to_string(),
+            exit_code: Some(0),
+            incomplete: Some(false),
+            interactive,
+            timed_out: false,
+        };
+        let absent = serde_json::to_value(exec(None)).unwrap();
+        assert!(absent.get("interactive").is_none(), "缺省不应出现 interactive");
+        assert_eq!(absent["exit_code"], json!(0));
+        let false_value = serde_json::to_value(exec(Some(false))).unwrap();
+        assert_eq!(false_value["interactive"], json!(false));
+        let true_value = serde_json::to_value(exec(Some(true))).unwrap();
+        assert_eq!(true_value["interactive"], json!(true));
+        let roundtrip: ExecResult = serde_json::from_value(true_value).unwrap();
+        assert_eq!(roundtrip.interactive, Some(true));
+
+        let record = |interactive| CommandRecord {
+            command_id: "cmd-1".to_string(),
+            command: "Read-Host 'Name'".to_string(),
+            started_at: "2026-11-02T09:00:00Z".to_string(),
+            ended_at: Some("2026-11-02T09:00:01Z".to_string()),
+            status: "done".to_string(),
+            output: "Name:GOT=Alice\n".to_string(),
+            exit_code: Some(0),
+            source: "shell_integration".to_string(),
+            incomplete: Some(false),
+            interactive,
+        };
+        let absent = serde_json::to_value(record(None)).unwrap();
+        assert!(absent.get("interactive").is_none(), "缺省不应出现 interactive");
+        let false_value = serde_json::to_value(record(Some(false))).unwrap();
+        assert_eq!(false_value["interactive"], json!(false));
+        let true_value = serde_json::to_value(record(Some(true))).unwrap();
+        assert_eq!(true_value["interactive"], json!(true));
+        let roundtrip: CommandRecord = serde_json::from_value(true_value).unwrap();
+        assert_eq!(roundtrip.interactive, Some(true));
     }
 
     #[test]

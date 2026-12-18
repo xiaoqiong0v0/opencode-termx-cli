@@ -181,6 +181,9 @@ struct WireEvent {
     /// `B`/`C`/`D` 的 console 写者探测结果（`clean`/`residual`/`unknown`）。
     #[serde(default)]
     pty_writers: Option<String>,
+    /// `O` 表示该帧是 host 交互 Prompt 写入；缺省为 `false`。
+    #[serde(default)]
+    interactive: bool,
 }
 
 /// 监听端：读 host 事件、写回 `sync_ack`。
@@ -232,6 +235,7 @@ where
             ended_at_ms: wire.ended_at_ms,
             data: wire.data,
             dropped: wire.dropped,
+            interactive: wire.interactive,
         };
         if kind == ShellEventKind::Sync {
             // 先让 service 看到 S（它据此做 barrier），再等它回 ack；
@@ -450,6 +454,13 @@ mod tests {
         assert_eq!(output.event, "O");
         assert_eq!(output.id.as_deref(), Some("cmd-1"));
         assert_eq!(output.data.as_deref(), Some("aGVsbG8="));
+        assert!(!output.interactive, "缺省 interactive 应为 false");
+
+        let interactive: WireEvent = serde_json::from_str(
+            r#"{"v":1,"event":"O","id":"cmd-1","data":"aGVsbG8=","interactive":true}"#,
+        )
+        .expect("带 interactive 的 O 应可解析");
+        assert!(interactive.interactive);
 
         let legacy: WireEvent =
             serde_json::from_str(r#"{"v":1,"event":"D","code":0,"id":"cmd-1"}"#)

@@ -1248,6 +1248,7 @@ async fn handle_event(
             data,
             dropped,
             pty_writers,
+            interactive,
         } => {
             let Some(kind) = ShellEventKind::parse(&event) else {
                 tracing::warn!(%event, "helper 返回未知 shell 事件，已忽略");
@@ -1277,6 +1278,7 @@ async fn handle_event(
                         // `O` 的 base64 输出直接透传，service 按代次与 command-id 追加。
                         data,
                         dropped,
+                        interactive,
                     },
                 ))
                 .await
@@ -1736,6 +1738,7 @@ mod tests {
                 data: Some("aGVsbG8=".to_string()),
                 dropped: true,
                 pty_writers: Some("residual".to_string()),
+                interactive: false,
             },
             &tx,
             &mut tree_waiters,
@@ -1755,6 +1758,45 @@ mod tests {
                     ended_at_ms: Some(1_700_000_001_000),
                     data: Some("aGVsbG8=".to_string()),
                     dropped: true,
+                    interactive: false,
+                }
+            ))
+        );
+
+        // `O` 的 interactive=true 必须经 handle_event 原样转发。
+        assert!(
+            !handle_event(
+                HelperEvent::ShellEvent {
+                    event: "O".to_string(),
+                    code: None,
+                    id: Some("cmd-1".to_string()),
+                    command: None,
+                    started_at_ms: None,
+                    ended_at_ms: None,
+                    data: Some("TmFtZTo=".to_string()),
+                    dropped: false,
+                    pty_writers: None,
+                    interactive: true,
+                },
+                &tx,
+                &mut tree_waiters,
+            )
+            .await
+        );
+        assert_eq!(
+            rx.recv().await,
+            Some(ProcEvent::ShellEvent(
+                termx_protocol::shell_events::ShellEvent {
+                    kind: ShellEventKind::CommandOutput,
+                    pty_writers: None,
+                    code: None,
+                    id: Some("cmd-1".to_string()),
+                    command: None,
+                    started_at_ms: None,
+                    ended_at_ms: None,
+                    data: Some("TmFtZTo=".to_string()),
+                    dropped: false,
+                    interactive: true,
                 }
             ))
         );
@@ -1771,6 +1813,7 @@ mod tests {
                     data: None,
                     dropped: false,
                     pty_writers: None,
+                    interactive: false,
                 },
                 &tx,
                 &mut tree_waiters,
@@ -1792,6 +1835,7 @@ mod tests {
                     data: None,
                     dropped: false,
                     pty_writers: Some("dirty".to_string()),
+                    interactive: false,
                 },
                 &tx,
                 &mut tree_waiters,
@@ -1811,6 +1855,7 @@ mod tests {
                     ended_at_ms: None,
                     data: None,
                     dropped: false,
+                    interactive: false,
                 }
             ))
         );

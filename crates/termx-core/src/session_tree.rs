@@ -2724,6 +2724,7 @@ mod tests {
             ended_at_ms: None,
             data: None,
             dropped: false,
+            interactive: false,
         }
     }
 

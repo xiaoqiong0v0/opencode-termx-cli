@@ -44,7 +44,7 @@
 | Windows 受管 `termx-pwsh`（M2） | 代码路径已接：`managed_backend` + `shell_events` + `ManagedTranscript` + service/`CurrentClient`/`termx` CLI 的 `exec/transcript`；真实 patched `termx-pwsh` 已构建并通过 `exec "exit 7"` e2e（`TERMX_TEST_PWSH` 指向 publish/pwsh.exe）；`.tmp` 的原版 7.6.9 不发事件 |
 | 普通 `bash/sh`（本地、SSH、容器） | 无事件源 → 只能是 native：无命令边界/退出码，`exec`/`transcript` 不可用 |
 | `waiting_input` 对非受管程序 | 启发式（前台 pgrp/静默），带 confidence，不是精确事件（本契约：native 不产生该事件，仅 injected 有） |
-| `termx-pwsh` 的 `Read-Host` | 提示/输入回显计入 `O`；只有 `interactive` 弱标记，无文本过滤 |
+| `termx-pwsh` 的 `Read-Host` | 提示文本及安全/掩码 `*` 回显作为 `O` 记录，host 精确标 `interactive=true`（不含明文）；普通输入回显在 PTY；不删除提示、不做文本过滤 |
 | 旧 PTY transcript 路径宽限窗内交互回显 | 可能被计入上一条命令（有界，方向保守；受管事件路径 `I..A` 在 `A` 清空不归因） |
 | 非 Windows 写者探测 | 固定 `unknown`（显式 `pty_writers_unknown` 警告、不标 `incomplete`）；`B..I` 字节在 `I` 到达时结算，其中终端模式字节属既有 Unix 假阳性限制；`I..C` 输入阶段清空不参与后台判定 |
 
@@ -63,7 +63,7 @@
 
 ### 3.1 事件链路
 
-- 宿主：`C`（开始）/`O`（host 输出）/`D`（结束+exit code）在同一 `_commandLock` 内入队，`D` 前等 O 队列 drain（2s 上限）；队列满丢弃并置 `dropped`。
+- 宿主：`C`（开始）/`O`（host 输出）/`D`（结束+exit code）在同一 `_commandLock` 内入队，`D` 前等 O 队列 drain（2s 上限）；队列满丢弃并置 `dropped`。host 交互 Prompt 作用域（`Prompt`/`ReadLineAsSecureString`/`PromptForChoice`/`PromptForCredential`）内写入的 `O` 帧带 `interactive=true`（精确标记，线程静态作用域；普通输出不带）。
 - service：`apply_event` 按 command-id+代次绑定；`O` 追加输出；`D` 结束并写真实 exit code；`dropped` → 不可逆 `incomplete`。本地 `shell_pump` 与远端 `ProcEvent::ShellEvent` 应用后分别消费 `background_output` / `writer_unverified` 并推送 `background_output` / `pty_writers_unknown` 警告。
 - transcript：`O` 为权威，PTY 只做兜底比对；混合/native 未覆盖行 → `incomplete`。写者探测：`residual` 标 `incomplete=true` + `background_output`；`unknown`/缺失不标 `incomplete`，发 `pty_writers_unknown`；`D..A` 在 `A` 立即结算，`I..A` 输入窗口在 `A` 清空，`B..I` 字节在 `I` 到达时结算，`I..C` 输入阶段字节一律清空、不结算后台（无 `I` 的 `B..C` 字节仍在 `C` 按证据结算）。
 
@@ -79,7 +79,7 @@
 
 | 项 | 现状 | 影响 |
 |---|---|---|
-| `Read-Host` 提示/输入回显 | 作为 `O` 记录，仅带 `interactive=true` | 输出含交互噪声；模型需自行忽略 |
+| `Read-Host` 提示/输入回显 | 提示文本与安全/掩码 `*` 回显作为 `O` 记录，带 host 精确 `interactive=true`（不是弱启发式；掩码不含明文）；普通输入回显在 PTY | 输出仍含交互提示文本（模型可识别 `interactive` 但不做文本过滤）；不声称噪声被删除 |
 | 旧 PTY transcript 路径宽限窗内回显 | 可能多标 `incomplete`（无 O 时可能落入上一条 output） | 有界、方向保守（受管事件路径 `I..A` 在 `A` 清空、`B..I` 在 `I` 结算、`I..C` 一律清空不结算） |
 | `pty_writers` 为 `unknown`/缺失 | 不标 `incomplete`，仅 `pty_writers_unknown` 警告 | 输出精确性未验证（方向保守由调用方判断） |
 | TUI/脱离 console | 不承诺文本 | 设计边界（`HOST_OUTPUT_EVENTS.md`） |
@@ -87,7 +87,7 @@
 
 ### 3.4 结论
 
-`termx-pwsh` 的「边界/退出码/输出归属」达到完美标准；「交互提示文本语义」属于部分。它的可靠性来自**源码补丁 + 带外事件**，这正是 Linux/容器要达到同级所必须复制的模式（受管 shell），而不是 rc 钩子或 in-band 猜测。
+`termx-pwsh` 的「边界/退出码/输出归属」达到完美标准；交互提示文本由 host 精确标 `interactive=true`（提示文本仍作为可见输出保留，不做文本过滤）。它的可靠性来自**源码补丁 + 带外事件**，这正是 Linux/容器要达到同级所必须复制的模式（受管 shell），而不是 rc 钩子或 in-band 猜测。
 
 ## 4. 下一步（M1）
 

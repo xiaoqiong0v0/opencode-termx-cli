@@ -139,6 +139,7 @@ interface ExecResult {
   output: string;
   exit_code?: number | null;
   incomplete?: boolean;
+  interactive?: boolean;
   timed_out: boolean;
 }
 
@@ -153,7 +154,7 @@ interface TranscriptCommand {
   exit_code?: number | null;
   source: string;
   incomplete?: boolean;
-  interactive?: unknown;
+  interactive?: boolean;
 }
 interface TranscriptResult {
   commands: TranscriptCommand[];
@@ -599,9 +600,12 @@ function formatExec(t: Translator, result: ExecResult, timeoutMs: number): strin
   }
   const output = stripTrailingNewline(result.output ?? "");
   const body = output || t("exec.noOutput");
-  if (result.status !== "error" && result.status !== "interrupted") return body;
+  const hasHeader =
+    result.status === "error" || result.status === "interrupted" || Boolean(result.interactive);
+  if (!hasHeader) return body;
   const incomplete = result.incomplete ? " incomplete=true" : "";
-  return `${EXEC_HEADER} status=${result.status} exit_code=${result.exit_code ?? "unknown"}${incomplete}\n\n${body}`;
+  const interactive = result.interactive ? " interactive=true" : "";
+  return `${EXEC_HEADER} status=${result.status} exit_code=${result.exit_code ?? "unknown"}${incomplete}${interactive}\n\n${body}`;
 }
 
 /** run：一次性 native 执行，等待 OS 退出码。 */
@@ -747,7 +751,11 @@ function formatTranscript(t: Translator, result: TranscriptResult): string {
     .map((command) => {
       const started = clockOf(command.started_at);
       const ended = command.ended_at ? clockOf(command.ended_at) : "…";
-      const flags = [command.status || "unknown", command.incomplete ? "incomplete" : ""]
+      const flags = [
+        command.status || "unknown",
+        command.incomplete ? "incomplete" : "",
+        command.interactive ? "interactive" : "",
+      ]
         .filter(Boolean)
         .join(" ");
       const output = command.output ? `\n${command.output}` : "";

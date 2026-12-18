@@ -143,6 +143,9 @@ pub enum HelperEvent {
         /// `B`/`C`/`D` 的 console 写者探测结果（`clean`/`residual`/`unknown`）；helper 转发保留。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pty_writers: Option<String>,
+        /// `O` 表示该帧是 host 交互 Prompt 写入；helper 转发保留。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interactive: bool,
     },
     /// 进程树快照，对应一次 `tree` 请求。
     ///
@@ -253,6 +256,7 @@ mod tests {
                 data: Some("aGVsbG8=".to_string()),
                 dropped: true,
                 pty_writers: Some("residual".to_string()),
+                interactive: false,
             },
             HelperEvent::Tree {
                 processes: vec![crate::ProcNode {
@@ -330,6 +334,7 @@ mod tests {
             data: None,
             dropped: false,
             pty_writers: None,
+            interactive: false,
         };
         let value: JsonValue =
             serde_json::from_str(&serde_json::to_string(&shell_event).expect("序列化失败"))
@@ -343,6 +348,7 @@ mod tests {
             "data",
             "dropped",
             "pty_writers",
+            "interactive",
         ] {
             assert!(value.get(key).is_none(), "{key} 不应出现");
         }
@@ -363,6 +369,7 @@ mod tests {
                 data: None,
                 dropped: false,
                 pty_writers: None,
+                interactive: false,
             }
         );
 
@@ -382,12 +389,25 @@ mod tests {
                 data: None,
                 dropped: false,
                 pty_writers: Some("residual".to_string()),
+                interactive: false,
             }
         );
         let value: JsonValue =
             serde_json::from_str(&serde_json::to_string(&with_writers).expect("序列化失败"))
                 .expect("JSON 解析失败");
         assert_eq!(value["pty_writers"], "residual");
+
+        // `interactive` 缺省按 false，出现时按 true 透传。
+        let interactive: HelperEvent =
+            serde_json::from_str(r#"{"type":"shell_event","event":"O","interactive":true}"#)
+                .expect("带 interactive 的 shell_event 应可解析");
+        assert!(matches!(
+            interactive,
+            HelperEvent::ShellEvent {
+                interactive: true,
+                ..
+            }
+        ));
 
         let event = HelperEvent::Output {
             data: "aGk=".to_string(),

@@ -1267,6 +1267,9 @@ async fn run_exec(global: &GlobalArgs, args: ExecArgs, json: bool) -> Result<i32
         if result.incomplete.unwrap_or(false) {
             println!("incomplete: true");
         }
+        if result.interactive.unwrap_or(false) {
+            println!("interactive: true");
+        }
         print!("{}", result.output);
     }
     Ok(result.exit_code.unwrap_or(0).clamp(0, 255))
@@ -1291,9 +1294,18 @@ async fn run_transcript(
         print_json(&result)?;
     } else {
         for command in &result.commands {
+            let mut flags = vec![command.status.as_str()];
+            if command.incomplete.unwrap_or(false) {
+                flags.push("incomplete");
+            }
+            if command.interactive.unwrap_or(false) {
+                flags.push("interactive");
+            }
             println!(
-                "{} {} {}",
-                command.started_at, command.command, command.status
+                "{} {} [{}]",
+                command.started_at,
+                command.command,
+                flags.join(" ")
             );
         }
     }
