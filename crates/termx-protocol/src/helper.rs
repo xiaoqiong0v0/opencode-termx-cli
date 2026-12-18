@@ -137,7 +137,7 @@ pub enum HelperEvent {
         /// `O` 命令输出的 base64 编码 UTF-8 文本；旧 helper 不填。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<String>,
-        /// `D` 表示有 `O` 帧被丢弃；旧 helper 不填。
+        /// `D` 表示输出可能不完整（`O` 帧被丢弃，或 helper 屏障/转发等待超时显式降级）；旧 helper 不填。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         dropped: bool,
         /// `B`/`C`/`D` 的 console 写者探测结果（`clean`/`residual`/`unknown`）；helper 转发保留。

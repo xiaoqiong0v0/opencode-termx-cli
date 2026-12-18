@@ -80,7 +80,7 @@
 | `Read-Host` 提示/输入回显 | 提示文本与安全/掩码 `*` 回显作为 `O` 记录，带 host 精确 `interactive=true`（不是弱启发式；掩码不含明文）；普通输入回显在 PTY | 输出仍含交互提示文本（模型可识别 `interactive` 但不做文本过滤）；不声称噪声被删除 |
 | `pty_writers` 为 `unknown`/缺失 | 不标 `incomplete`，仅 `pty_writers_unknown` 警告 | 输出精确性未验证（方向保守由调用方判断） |
 | TUI/脱离 console | 不承诺文本 | 设计边界（`HOST_OUTPUT_EVENTS.md`） |
-| 远端 pwsh 的屏障失败 | helper 侧 `D` 前仅 `BarrierTimeout` 或等待已转发输出超时时丢弃该 `D`（不转发、不伪造完成，命令保持 `running`），其它屏障错误记录警告并继续转发 `D`；service 侧失败只记警告并仍应用 `D` | 保守取舍，已在 `ASYNC.md #6/#12/#15` 标注 |
+| 远端 pwsh 的屏障失败 | helper 侧 `D` 前仅 `BarrierTimeout` 或等待已转发输出超时时把该 `D` 置 `dropped=true` 继续转发（保留退出码，service 标 `incomplete`、结束记录，不悬空 `running`），`S` 仍回 `K ok=false`，其它屏障错误记录警告并继续转发 `D`；service 侧失败只记警告并仍应用 `D` | 显式降级，已在 `ASYNC.md #6/#12/#15` 标注 |
 
 ### 3.4 结论
 

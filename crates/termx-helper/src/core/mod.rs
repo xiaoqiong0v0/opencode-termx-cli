@@ -45,7 +45,8 @@ const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
 /// 默认日志过滤：helper 自身输出 info，依赖库只保留告警。
 const DEFAULT_LOG_FILTER: &str = "termx_helper=info,termx_proc=warn";
-/// 命令结束事件前的输出屏障上限；仅超时或等待已转发输出超时时丢弃该 `D`（命令保持 `running`，不静默结算）。
+/// 命令结束事件前的输出屏障上限；超时或等待已转发输出超时时把 `D` 标为
+/// `dropped=true` 后照常转发，由 service 显式降级（保留退出码、标 incomplete）。
 const OUTPUT_BARRIER_TIMEOUT: Duration = termx_proc::DEFAULT_BARRIER_TIMEOUT;
 
 /// PTY 输出转发进度：`forwarded` 为已写入 `out_tx` 的 `Output` 事件数。
@@ -499,7 +500,7 @@ fn spawn_shell_event_forwarder(
     ack: Option<ShellEventAck>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
+        while let Some(mut event) = events.recv().await {
             if event.kind == ShellEventKind::Sync {
                 // SSH/helper 拓扑下由 helper 自己拥有 PTY 与事件通道，屏障
                 // 在此完成；成功与否都显式回 `K`，让 host 决定是否降级。
@@ -512,8 +513,9 @@ fn spawn_shell_event_forwarder(
             if event.kind == ShellEventKind::CommandEnd
                 && !drain_output_before_boundary(&barrier, &mut progress).await
             {
-                // 屏障超时或等待转发超时：不转发该 D，命令保持 running（不伪造完成、不静默结算）。
-                continue;
+                // 屏障超时或等待转发超时：显式降级为 D{dropped:true} 照常转发，
+                // 保留真实退出码/命令 id，由 service 结束记录并标记 incomplete。
+                event.dropped = true;
             }
             let _ = out_tx.send(translate_shell_event(event));
         }
@@ -523,8 +525,8 @@ fn spawn_shell_event_forwarder(
 /// 在转发边界事件（`S` / `D`）之前排空 PTY 输出，并等待转发任务把这些
 /// 输出写入协议输出端。
 ///
-/// 返回 `false` 仅表示屏障超时或等待已转发输出超时；调用方据此丢弃 `D` 或回失败 `K`，
-/// 命令保持 `running`（不静默结算）。其它屏障错误只记录警告并继续转发边界事件。
+/// 返回 `false` 仅表示屏障超时或等待已转发输出超时；调用方据此把 `D` 标为
+/// `dropped=true` 继续转发或回失败 `K`。其它屏障错误只记录警告并继续转发边界事件。
 async fn drain_output_before_boundary(
     barrier: &Arc<dyn OutputBarrier>,
     progress: &mut watch::Receiver<OutputProgress>,
@@ -556,7 +558,7 @@ async fn drain_output_before_boundary(
         return true;
     }
     // 转发任务已结束或超时：无法保证边界事件在 Output 之后，按超时失败处理，
-    // 调用方丢弃 `D`（命令保持 running，不伪造顺序/完成）。
+    // 调用方把 `D` 标为 `dropped=true` 继续转发（不伪造顺序，由 service 标 incomplete）。
     warn!(
         output_seq,
         forwarded = progress.borrow().forwarded,
@@ -946,7 +948,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn barrier_timeout_drops_command_end() {
+    async fn barrier_timeout_forwards_dropped_command_end() {
+        use tokio::sync::mpsc;
+
         /// 始终报告超时的假屏障。
         struct TimeoutBarrier;
 
@@ -956,11 +960,55 @@ mod tests {
             }
         }
 
-        let (_tx, mut rx) = watch::channel(OutputProgress::default());
+        let (progress_tx, mut rx) = watch::channel(OutputProgress::default());
         let barrier: Arc<dyn OutputBarrier> = Arc::new(TimeoutBarrier);
         assert!(
             !drain_output_before_boundary(&barrier, &mut rx).await,
-            "屏障超时应返回 false，让调用方丢弃 D"
+            "屏障超时应返回 false，让调用方降级 D"
         );
+
+        let (out_tx, mut out_rx) = unbounded_channel::<HelperEvent>();
+        let (shell_tx, shell_rx) = mpsc::channel::<ShellEvent>(4);
+        let shell_forwarder =
+            spawn_shell_event_forwarder(shell_rx, out_tx, barrier, progress_tx.subscribe(), None);
+        shell_tx
+            .send(ShellEvent {
+                kind: ShellEventKind::CommandEnd,
+                pty_writers: None,
+                code: Some(7),
+                id: Some("cmd-1".to_string()),
+                command: Some("echo hi".to_string()),
+                started_at_ms: Some(1_700_000_000_000),
+                ended_at_ms: Some(1_700_000_001_000),
+                data: None,
+                dropped: false,
+                interactive: false,
+            })
+            .await
+            .expect("发送 D");
+        drop(shell_tx);
+
+        match out_rx.recv().await.expect("超时后仍应转发 D") {
+            HelperEvent::ShellEvent {
+                event,
+                code,
+                id,
+                command,
+                started_at_ms,
+                ended_at_ms,
+                dropped,
+                ..
+            } => {
+                assert_eq!(event, "D");
+                assert!(dropped, "屏障超时的 D 必须标记 dropped=true");
+                assert_eq!(code, Some(7), "应保留真实退出码");
+                assert_eq!(id.as_deref(), Some("cmd-1"));
+                assert_eq!(command.as_deref(), Some("echo hi"));
+                assert_eq!(started_at_ms, Some(1_700_000_000_000));
+                assert_eq!(ended_at_ms, Some(1_700_000_001_000));
+            }
+            other => panic!("期望 D，实际 {other:?}"),
+        }
+        let _ = shell_forwarder.await;
     }
 }

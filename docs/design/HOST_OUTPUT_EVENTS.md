@@ -20,7 +20,7 @@ D  -> 命令结束，使用 C 的 command-id
 - 命令执行期间的交互输入（如 `Read-Host` 的提示）仍在 active id 内，**会作为 `O` 被记录**：它属于该命令的可见输出，不是独立的 prompt。host 是唯一知道“这是 host 交互 Prompt 写入”的一方：交互 Prompt 作用域内发出的 `O` 帧带 `interactive=true`（精确标记，不是等待输入启发式或文本/prompt 猜测）；提示文本仍保留，不删除、不做文本过滤。普通输入回显走 PTY；`Read-Host -AsSecureString`/`-MaskInput` 与 credential 的掩码 `*` 回显由 host 写入，作为 `interactive=true` 的 `O` 记录（不含明文）；`Read-Host` 返回值的正常输出按普通 `O` 记录；普通命令输出不带该标记。
 - `C/O/D` 共用同一条 JSON Lines FIFO；service 按 command-id/代次追加，D 结束命令。
 - `O` 不产生 xterm output 事件；xterm 继续消费 PTY 流。
-- `D` 可携带 `dropped=true`：宿主事件队列满/关闭导致至少一个 `O` 帧被丢弃。
+- `D` 可携带 `dropped=true`：宿主事件队列满/关闭导致至少一个 `O` 帧被丢弃，或 helper 侧屏障/等待已转发输出超时（含转发任务已结束）而显式降级。
   service 只在 `D` 与当前 `C`（command-id + 代次）匹配时把它落到该命令上，
   标记 `incomplete=true`；不伪造退出码。
 - `B`/`C`/`D` 携带 `pty_writers`（`clean`/`residual`/`unknown`）：host 在帧前探测当前 console 上除自身外的进程，缺失按 `unknown`。`residual` 表示已探测到污染主 PTY 的后台写者，对应命令（或上一条已结束记录）标 `incomplete=true` 并发 `background_output` 警告；`unknown`/缺失是探测降级，不标 `incomplete`，置 `writer_unverified` 并发 `pty_writers_unknown` 警告（输出精确性未验证）。`D..A` 的 PTY 字节在 `A` 立即结算，`A..B` 窗口由 `B` 的探测判定，不解析命令/prompt 文本；`I..A` 输入阶段字节在 `A` 清空输入窗口、不归因上一条命令。
@@ -69,7 +69,7 @@ D  -> 命令结束，使用 C 的 command-id
 
 - 宿主事件队列是有界的（`BlockingCollection` 容量 1024）。队列满时 `TryAdd` 失败并丢弃该帧（含 O 文本），不阻塞提示符、也不无限增长；宿主在下一条 `D` 上带 `dropped=true`，service 把该命令标记为 `incomplete=true`。极端突发输出仍可能缺少尾部文本，可通过 `session.read` 的 PTY raw 流补看。事件管道断开后 `_pendingOutput` 在 `Run()` 退出时清零并唤醒 drain 等待者，后续命令不再空等满 2s。
 - `D` 的 O 队列 drain 最多等 2s，并且与入队 `D` 一起在 `_commandLock` 内完成：其他线程不能在 drain 后、D 前再入队 O；超时只影响顺序保证，D 仍会入队，个别 O 帧可能晚于 D 到达。没有运行中记录时迟到的 `O` 被 `ManagedTranscript` 忽略，不写入已结束的命令，也不重估已置的 `incomplete`；下一条 `C`/`X` 后归因边界按当前运行记录确定。
-- service 侧 PTY 顺序屏障失败/超时只记录警告并仍然应用 `D`：命令边界与退出码不丢，不因此伪造状态；`incomplete` 只来自混合 `O`+PTY、`D{dropped:true}`、PTY 缓存截断/非法与 `residual` 写者，且只追加置位、不因迟到事件清除。helper 侧 `D` 前仅屏障返回 `BarrierTimeout` 或等待已转发输出超时（`wait_forwarded`）时丢弃该 `D`（不转发、不伪造完成，命令保持 `running`）；其它屏障错误记录警告并继续转发 `D`。
+- service 侧 PTY 顺序屏障失败/超时只记录警告并仍然应用 `D`：命令边界与退出码不丢，不因此伪造状态；`incomplete` 只来自混合 `O`+PTY、`D{dropped:true}`、PTY 缓存截断/非法与 `residual` 写者，且只追加置位、不因迟到事件清除。helper 侧 `D` 前仅屏障返回 `BarrierTimeout` 或等待已转发输出超时（`wait_forwarded`，含转发任务已结束）时把该 `D` 标为 `dropped=true` 后继续转发（保留原 `code`/`id`/`ended_at`，service 据此结束记录、标 `incomplete` 并保留退出码）；`S` 屏障失败仍回 `K ok=false`；其它屏障错误记录警告并继续转发 `D`。
 - 命令执行中的交互 Prompt 写入（如 `Read-Host` 提示）与安全/掩码输入（`-AsSecureString`/`-MaskInput`/credential）的 `*` 回显由 host 写入，会作为 `O` 记录并带 host 精确标记 `interactive=true`；提示与掩码回显仍属于该命令的可见输出（不含明文），不删除、不做文本过滤。普通输入回显走 PTY，`Read-Host` 返回值的正常输出按普通 `O` 记录；普通命令输出不带该标记。
 - 远端 helper 事件通道已转发 `O` 的 `data`：远端结构化终端与本地同口径，`O` 为主、PTY 兜底（结束时有 `O` 不并入输出但保留比对证据、无 `O` 并入、必要时标 `incomplete`）。
 - 单条命令 transcript 输出上限 64 KiB；超限时保留前段并追加 `[output truncated]`，`incomplete` 不会因此自动置位（截断标记自身即证据）。

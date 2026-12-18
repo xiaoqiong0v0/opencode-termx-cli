@@ -15,7 +15,7 @@
 //! - token 使用常量时间比较，日志不输出 token 或 endpoint 中的随机名；
 //! - 只 accept 一次，握手/连接有短超时；
 //! - 单帧上限 [`MAX_FRAME_BYTES`]，超限即断开；
-//! - 通道失败/断开时调用方显式降级（丢弃边界事件/保持 running），不静默结算、不伪造退出码；
+//! - 通道失败/断开时调用方显式降级（不静默结算、不伪造退出码）；
 //! - Unix socket 位于 0700 私有目录内（socket 0600），任务结束或取消时清理。
 
 use std::{fmt::Write as _, io, sync::Arc, time::Duration};
