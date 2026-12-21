@@ -2332,6 +2332,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "ulid",
+ "windows 0.61.3",
 ]
 
 [[package]]

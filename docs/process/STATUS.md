@@ -1,6 +1,6 @@
 # 项目状态与能力矩阵
 
-- 更新：2026-12-18（协议冻结）
+- 更新：2026-12-21（协议冻结）
 - 用途：一眼看清「什么算完美、哪些已达到、哪些还有问题」，作为逐项分析的基线。
 
 ## 1. 完美判定标准（不可含糊）
@@ -32,6 +32,7 @@
 | 后台写者探测（OS 事实） | `B`/`C`/`D` 的 `pty_writers`：`residual` 标 `incomplete` + `background_output` 警告；`unknown`/缺失/非法降级为 `unknown`，不标 `incomplete`，发 `pty_writers_unknown` 警告；`D..A` 在 `A` 立即结算，`A..B` 由 `B` 探测，`B..I`/`I..C` 清空不结算后台；无文本猜测 |
 | 进程监督（组/前台 pgrp/树/信号/中断/终态） | `termx-proc`，OS 级 |
 | 生命周期/attach/detach、事件唯一终态 | `session_tree.rs` / `CurrentService` / `PROTOCOL.md` |
+| Windows token 文件 ACL | protected owner-only DACL（仅当前用户 SID 完全控制、去掉继承，等价 SDDL `O:<sid>D:P(A;;FA;;;<sid>)`）；默认与 `--token-file` 自定义路径、新建与复用已有非空文件一致（复用先收紧再读）；Windows 临时文件随机后缀 + `CREATE_NEW`，创建时通过安全描述符原子应用 DACL、同一句柄写入并 sync 后 rename；仅收紧 token 文件本身，不改父目录 ACL，支持长路径/UNC；失败显式且清理结果并入错误、不破坏已有 token、不泄露明文；不额外授予 SYSTEM/Administrators，管理员可经接管/备份恢复 |
 | SSH + helper + `termx-pwsh`（M3） | `SshSession` + `/usr/local/bin/termx-helper` + patched pwsh；`exec/transcript` 通过 `ProcEvent::ShellEvent`；DSR 由 service 恒代答（`termx-cli` 远端默认 `-NonInteractive` 规避） |
 | exec/read 契约、payload、`transcript --limit` 总预算 | 已提交（`407f56f` 等） |
 

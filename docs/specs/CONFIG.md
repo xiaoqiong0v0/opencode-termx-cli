@@ -74,6 +74,7 @@ termx-service --config-dir <DIR> [--port <u16>] [--token-file <FILE>]
 ```
 - `--config-dir` 必填（或显式 `TERMX_CONFIG_DIR`）；**无平台默认目录**。
 - token 缺省 `<config-dir>/token`；port 文件 `<config-dir>/port`；runtime catalog 缺省 `<config-dir>/runtimes/index.json`。
+- **token 文件权限**：默认路径与 `--token-file` 自定义路径一致，父目录不存在时创建；仅收紧 token 文件本身，不修改父目录 ACL。新建与复用已有非空 token 文件都会收紧为仅当前用户可访问——Unix `0600`；Windows 使用 protected owner-only DACL（仅当前用户 SID 的完全控制 ACE，等价 SDDL `O:<sid>D:P(A;;FA;;;<sid>)`；不额外授予 SYSTEM/Administrators，具备接管/备份权限的管理员仍可恢复访问）。Windows 在创建同目录随机后缀临时文件时通过创建安全描述符原子应用该 DACL（`CREATE_NEW`、仅写访问、创建到关闭不共享），并在同一句柄写入 token、`sync_all` 后关闭再 `rename` 替换；复用已有非空文件时先收紧 ACL 再读取，内容不变。长路径/UNC 与非 ASCII 路径按 verbatim UTF-16 处理。ACL 收紧/创建/写入/替换任一步失败均显式报错，清理临时文件失败并入错误，不破坏已有 token，不改变 token 解析优先级；错误信息与日志不包含 token 明文。
 - `--log-enabled true` 时必须给 `--log-dir`；`--log-max-days` 默认 7。
 - `--web-port` 缺省 `0`（不启动 Web）；`--web-allow-remote` 缺省 `false`。
 - Web 登录密码**只**从环境变量 `TERMX_WEB_PASSWORD` 读取，不进命令行与日志。

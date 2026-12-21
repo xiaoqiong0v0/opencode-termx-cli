@@ -713,7 +713,9 @@ where
 /// 读取已有 token；不存在或为空时生成新 token 并写盘。
 ///
 /// 发现优先级：`--token-file` 覆盖 > `TERMX_TOKEN` 环境变量 > 默认 token 文件。
-/// Unix 上同时把 token 文件权限收紧到 `0600`；Windows 的 ACL 收紧留待后续。
+/// 新建与复用已有非空 token 文件都会收紧文件权限：Unix 收紧到 `0600`；
+/// Windows 设置 protected owner-only DACL（仅当前用户 SID，去掉继承）。
+/// 权限收紧失败显式返回错误。
 pub(crate) fn load_or_create_token(config: &ServiceConfig) -> std::io::Result<String> {
     load_token_with_env(config, |key| std::env::var_os(key))
 }
@@ -743,6 +745,9 @@ where
 }
 
 /// 从指定路径读取 token；不存在或为空时生成并原子写入。
+///
+/// 已存在的普通文件先收紧权限再读取（复用宽 ACL 存量文件时避免先读后收紧）；
+/// 非普通文件不预先改权限，交由读取返回原有错误。
 fn load_or_create_token_at(path: &Path) -> std::io::Result<String> {
     if let Some(parent) = path
         .parent()
@@ -751,12 +756,15 @@ fn load_or_create_token_at(path: &Path) -> std::io::Result<String> {
         std::fs::create_dir_all(parent)?;
     }
 
+    #[cfg(any(unix, windows))]
+    if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        tighten_token_permissions(path)?;
+    }
+
     match std::fs::read_to_string(path) {
         Ok(contents) => {
             let token = contents.trim();
             if !token.is_empty() {
-                #[cfg(unix)]
-                set_token_permissions(path)?;
                 tracing::debug!(path = %path.display(), "复用已有 token");
                 return Ok(token.to_string());
             }
@@ -801,32 +809,94 @@ pub(crate) fn generate_token() -> String {
     token
 }
 
-/// 原子化写入 token 文件：同目录临时文件写完 `rename` 覆盖。
+/// 原子化写入 token 文件：先写同目录临时文件再 `rename` 覆盖。
+///
+/// 临时文件在写入 token 内容前已具备最终权限（Unix `0600` / Windows
+/// 创建时原子应用 protected owner-only DACL）；任一步失败清理临时文件并
+/// 返回显式错误（含清理结果），不破坏已有 token，也不在错误信息中包含 token 明文。
+#[cfg(not(windows))]
 fn write_token_file(path: &Path, token: &str) -> std::io::Result<()> {
     let temp_path = temp_file_path(path);
-    let write_result = write_temp_token_file(&temp_path, token);
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(error);
+    if let Err(error) = write_temp_token_file(&temp_path, token) {
+        return Err(temp_write_error(&temp_path, error));
     }
-
-    if let Err(error) = std::fs::rename(&temp_path, path) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(error);
-    }
-    Ok(())
+    finish_token_rename(&temp_path, path)
 }
 
-/// 同目录临时文件名；避免跨设备 rename 失败。
+/// 原子化写入 token 文件（Windows：创建临时文件时原子应用 owner-only DACL）。
+#[cfg(windows)]
+fn write_token_file(path: &Path, token: &str) -> std::io::Result<()> {
+    let temp_path = token_acl::write_new_temp_token_file(path, token)?;
+    finish_token_rename(&temp_path, path)
+}
+
+/// 关闭临时文件后原子替换目标；失败时清理临时文件并把清理结果并入错误。
+fn finish_token_rename(temp_path: &Path, path: &Path) -> std::io::Result<()> {
+    match std::fs::rename(temp_path, path) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(with_cleanup_error(
+            error,
+            format!(
+                "替换 token 文件失败（{} -> {}）",
+                temp_path.display(),
+                path.display()
+            ),
+            cleanup_temp_file(temp_path),
+        )),
+    }
+}
+
+/// 写入临时文件失败时清理并组合错误（不包含 token 明文）。
+#[cfg(not(windows))]
+fn temp_write_error(temp_path: &Path, error: std::io::Error) -> std::io::Error {
+    with_cleanup_error(
+        error,
+        format!("写入临时 token 文件失败（{}）", temp_path.display()),
+        cleanup_temp_file(temp_path),
+    )
+}
+
+/// 组合主错误与临时文件清理结果；清理失败不静默吞掉。
+fn with_cleanup_error(
+    error: std::io::Error,
+    context: String,
+    cleanup: std::io::Result<()>,
+) -> std::io::Error {
+    let cleanup_detail = match cleanup {
+        Ok(()) => "临时文件无残留".to_string(),
+        Err(cleanup_error) => format!("清理临时文件失败：{cleanup_error}"),
+    };
+    std::io::Error::new(
+        error.kind(),
+        format!("{context}：{error}；{cleanup_detail}"),
+    )
+}
+
+/// 删除临时文件；文件本就不存在（未创建或已清理）视为成功。
+fn cleanup_temp_file(temp_path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(temp_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// 同目录临时文件名（PID + 随机 u64）；避免可预测路径被预置/替换，且避免跨设备 rename。
 fn temp_file_path(path: &Path) -> PathBuf {
+    use rand::RngExt as _;
+
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(TOKEN_FILE_NAME);
-    path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()))
+    let nonce: u64 = rand::rng().random();
+    path.with_file_name(format!(
+        ".{file_name}.{}.{nonce:016x}.tmp",
+        std::process::id()
+    ))
 }
 
-/// 写入临时 token 文件。
+/// 写入临时 token 文件（Unix：创建时即 `0600`）。
 #[cfg(unix)]
 fn write_temp_token_file(path: &Path, token: &str) -> std::io::Result<()> {
     use std::io::Write as _;
@@ -842,8 +912,8 @@ fn write_temp_token_file(path: &Path, token: &str) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// 写入临时 token 文件（Windows 继承目录 ACL，显式 ACL 收紧留待后续）。
-#[cfg(not(unix))]
+/// 写入临时 token 文件（其它目标保持原有写入行为，不定义额外权限模型）。
+#[cfg(not(any(unix, windows)))]
 fn write_temp_token_file(path: &Path, token: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
@@ -856,12 +926,659 @@ fn write_temp_token_file(path: &Path, token: &str) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// 收紧 token 文件权限并把失败原因带上路径（不打印 token 内容）。
+#[cfg(any(unix, windows))]
+fn tighten_token_permissions(path: &Path) -> std::io::Result<()> {
+    set_token_permissions(path).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("收紧 token 文件权限失败（{}）：{error}", path.display()),
+        )
+    })
+}
+
 /// 收紧 token 文件权限到 `0600`。
 #[cfg(unix)]
 fn set_token_permissions(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+/// 收紧 token 文件 ACL 为仅当前用户可访问（protected owner-only DACL）。
+#[cfg(windows)]
+fn set_token_permissions(path: &Path) -> std::io::Result<()> {
+    token_acl::tighten_file_acl(path)
+}
+
+/// Windows token 文件 ACL：owner-only 且去掉继承。
+///
+/// - 新建临时文件：`CreateFileW` + `SECURITY_ATTRIBUTES` 在创建时原子应用等价
+///   SDDL `O:<sid>D:P(A;;FA;;;<sid>)`（当前用户 SID、owner-only、protected）
+///   的安全描述符，随后在同一句柄写入 token 并 `sync_all`。
+/// - 复用已有 token 文件：经 `SetSecurityInfo` 重新设置 DACL。
+/// - 临时文件使用随机后缀 + `CREATE_NEW`、仅写访问、独占共享模式，避免可预测
+///   路径被预置/在创建与收紧 ACL 之间被其它进程打开。
+/// - 仅收紧 token 文件本身，不修改父目录 ACL；长路径/UNC 使用 `\\?\` verbatim
+///   宽字符路径。不额外授予 SYSTEM/Administrators；具备接管/备份权限的管理员
+///   仍可按 Windows 安全模型恢复访问。
+///
+/// 错误信息只包含操作名、路径与 Win32 错误码，不包含 token 明文。
+#[cfg(windows)]
+mod token_acl {
+    use std::{
+        ffi::c_void,
+        io::{self, Write as _},
+        mem::size_of,
+        os::windows::ffi::OsStrExt as _,
+        os::windows::io::FromRawHandle as _,
+        path::{Path, PathBuf},
+    };
+
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_SUCCESS, GENERIC_WRITE, HANDLE,
+        HLOCAL, LocalFree, WIN32_ERROR,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+    };
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetLengthSid, GetSecurityDescriptorDacl,
+        GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_MODE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::{BOOL, Error as WinError, PCWSTR, PWSTR};
+
+    #[cfg(test)]
+    use std::os::windows::io::OwnedHandle;
+
+    #[cfg(test)]
+    use windows::Win32::Foundation::GENERIC_READ;
+    #[cfg(test)]
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GetExplicitEntriesFromAclW, GetSecurityInfo,
+        SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    };
+    #[cfg(test)]
+    use windows::Win32::Security::{
+        GetSecurityDescriptorControl, NO_INHERITANCE, OWNER_SECURITY_INFORMATION,
+        SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    #[cfg(test)]
+    use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+    use super::{cleanup_temp_file, with_cleanup_error};
+
+    /// Windows SDK 没有命名常量；0 表示创建到关闭期间不共享给其它打开者。
+    const FILE_SHARE_EXCLUSIVE: FILE_SHARE_MODE = FILE_SHARE_MODE(0);
+    /// 创建独占临时文件名冲突时的最大重试次数（随机后缀碰撞概率极低）。
+    const MAX_TEMP_NAME_ATTEMPTS: usize = 16;
+
+    /// 以 `CREATE_NEW` 创建带 owner-only DACL 的临时 token 文件，并在同一句柄写入 token。
+    pub(super) fn write_new_temp_token_file(target: &Path, token: &str) -> io::Result<PathBuf> {
+        let sd = owner_only_security_descriptor()?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: BOOL::from(false),
+        };
+        let (temp_path, handle) = create_exclusive_temp_file(target, &sa)?;
+        // SAFETY: CreateFileW 成功返回唯一所有权的有效句柄，转交 File 管理并随 drop 关闭。
+        let mut file = unsafe { std::fs::File::from_raw_handle(handle.0) };
+        if let Err(error) = write_token_and_sync(&mut file, token) {
+            drop(file);
+            return Err(with_cleanup_error(
+                error,
+                format!("写入临时 token 文件失败（{}）", temp_path.display()),
+                cleanup_temp_file(&temp_path),
+            ));
+        }
+        drop(file);
+        Ok(temp_path)
+    }
+
+    /// 用 `CREATE_NEW` 重试直到创建唯一随机名临时文件（带创建时安全描述符）。
+    fn create_exclusive_temp_file(
+        target: &Path,
+        sa: &SECURITY_ATTRIBUTES,
+    ) -> io::Result<(PathBuf, HANDLE)> {
+        let mut last_error = None;
+        for _ in 0..MAX_TEMP_NAME_ATTEMPTS {
+            let temp_path = super::temp_file_path(target);
+            let wide = wide_win32_path(&temp_path)?;
+            // SAFETY: wide 以 NUL 结尾；sa 在调用期间有效；CREATE_NEW + 独占共享创建新文件。
+            match unsafe {
+                CreateFileW(
+                    PCWSTR::from_raw(wide.as_ptr()),
+                    GENERIC_WRITE.0,
+                    FILE_SHARE_EXCLUSIVE,
+                    Some(sa),
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            } {
+                Ok(handle) => return Ok((temp_path, handle)),
+                Err(error) if is_create_collision(&error) => last_error = Some(error),
+                Err(error) => return Err(api_error_at("CreateFileW", &temp_path, error)),
+            }
+        }
+        let detail = last_error.map_or_else(|| "未知错误".to_string(), |error| error.to_string());
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("创建临时 token 文件失败（{MAX_TEMP_NAME_ATTEMPTS} 次随机名均冲突）：{detail}"),
+        ))
+    }
+
+    /// 在同一文件句柄上写入 token 并刷盘。
+    fn write_token_and_sync(file: &mut std::fs::File, token: &str) -> io::Result<()> {
+        file.write_all(token.as_bytes())?;
+        file.sync_all()
+    }
+
+    /// 判断 `CreateFileW` 的失败是否仅为临时文件名已存在（`CREATE_NEW` 冲突）。
+    fn is_create_collision(error: &WinError) -> bool {
+        let code = error.code().0 as u32 & 0xFFFF;
+        code == ERROR_FILE_EXISTS.0 || code == ERROR_ALREADY_EXISTS.0
+    }
+
+    /// 把已有 token 文件的 DACL 设为 protected 且只允许当前用户完全控制。
+    pub(super) fn tighten_file_acl(path: &Path) -> io::Result<()> {
+        let sd = owner_only_security_descriptor()?;
+        let dacl = extract_dacl(&sd)?;
+        let wide = wide_win32_path(path)?;
+        let handle = open_existing_file_for_acl(&wide, path)?;
+        // SAFETY: handle 具备 WRITE_DAC；dacl 在 sd guard 生命周期内有效。
+        let code = unsafe {
+            SetSecurityInfo(
+                handle.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(dacl),
+                None,
+            )
+        };
+        if code != ERROR_SUCCESS {
+            return Err(win32_code_error("SetSecurityInfo", code));
+        }
+        Ok(())
+    }
+
+    /// 构造等价 SDDL `O:<sid>D:P(A;;FA;;;<sid>)` 的自相对安全描述符（当前用户 owner-only）。
+    fn owner_only_security_descriptor() -> io::Result<LocalMemGuard> {
+        let sid = current_user_sid()?;
+        let sid_psid = PSID(sid.as_ptr().cast_mut().cast::<c_void>());
+        let sid_text = sid_to_string(sid_psid)?;
+        let sddl = format!("O:{sid_text}D:P(A;;FA;;;{sid_text})");
+        let wide = wide_str(&sddl);
+        let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        // SAFETY: SDDL 以 UTF-16 NUL 结尾；成功时 sd 由 LocalAlloc 分配，由 LocalMemGuard 释放。
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR::from_raw(wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .map_err(|error| {
+            api_error(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                error,
+            )
+        })?;
+        if sd.0.is_null() {
+            return Err(io::Error::other(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW 返回空安全描述符",
+            ));
+        }
+        Ok(LocalMemGuard(sd.0))
+    }
+
+    /// 把当前用户 SID 转成字符串（`S-1-5-...`）；不记录日志。
+    fn sid_to_string(sid: PSID) -> io::Result<String> {
+        let mut raw = PWSTR::null();
+        // SAFETY: sid 在调用期间有效；成功后 raw 指向 LocalAlloc 字符串，由 guard 释放。
+        unsafe { ConvertSidToStringSidW(sid, &mut raw) }
+            .map_err(|error| api_error("ConvertSidToStringSidW", error))?;
+        if raw.is_null() {
+            return Err(io::Error::other("ConvertSidToStringSidW 返回空字符串"));
+        }
+        let _guard = LocalMemGuard(raw.0.cast::<c_void>());
+        // SAFETY: raw 为系统返回的以 NUL 结尾 UTF-16 字符串。
+        Ok(unsafe { raw.display().to_string() })
+    }
+
+    /// 从安全描述符中提取 DACL 引用；调用方必须保证安全描述符在引用使用期间存活。
+    fn extract_dacl(sd: &LocalMemGuard) -> io::Result<&ACL> {
+        let mut present = BOOL::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut defaulted = BOOL::default();
+        // SAFETY: sd 持有有效自相对安全描述符；输出指针指向其内部内存。
+        unsafe {
+            GetSecurityDescriptorDacl(
+                PSECURITY_DESCRIPTOR(sd.0),
+                &mut present,
+                &mut dacl,
+                &mut defaulted,
+            )
+        }
+        .map_err(|error| api_error("GetSecurityDescriptorDacl", error))?;
+        if !present.as_bool() || dacl.is_null() {
+            return Err(io::Error::other("owner-only 安全描述符缺少 DACL"));
+        }
+        // SAFETY: 上方已确认 dacl 非空且属于 sd 的内存。
+        Ok(unsafe { &*dacl })
+    }
+
+    /// 打开已有文件以重设 DACL：需要 READ_CONTROL + WRITE_DAC。
+    fn open_existing_file_for_acl(wide: &[u16], display_path: &Path) -> io::Result<HandleGuard> {
+        open_existing_file(
+            wide,
+            display_path,
+            READ_CONTROL.0 | WRITE_DAC.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )
+    }
+
+    /// 以 `OPEN_EXISTING` 打开已有文件并返回自动关闭的句柄守卫。
+    fn open_existing_file(
+        wide: &[u16],
+        display_path: &Path,
+        access: u32,
+        share_mode: FILE_SHARE_MODE,
+    ) -> io::Result<HandleGuard> {
+        // SAFETY: wide 以 NUL 结尾有效；调用方按所需访问与共享模式打开已有文件。
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR::from_raw(wide.as_ptr()),
+                access,
+                share_mode,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .map_err(|error| api_error_at("CreateFileW", display_path, error))?;
+        Ok(HandleGuard(handle))
+    }
+
+    /// 查询当前进程 token 的用户 SID，复制到按 `u32` 对齐的缓冲中。
+    fn current_user_sid() -> io::Result<Vec<u32>> {
+        let mut token = HANDLE::default();
+        // SAFETY: GetCurrentProcess 返回伪句柄；OpenProcessToken 输出有效 token 句柄。
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .map_err(|error| api_error("OpenProcessToken", error))?;
+        let token = HandleGuard(token);
+        let buffer = token_user_buffer(&token)?;
+        // SAFETY: buffer 按 usize 对齐且容量满足 TOKEN_USER；SID 指向其内部。
+        let token_user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+        copy_sid_to_words(token_user.User.Sid)
+    }
+
+    /// 读取当前进程 token 的 `TokenUser` 信息到对齐缓冲区。
+    fn token_user_buffer(token: &HandleGuard) -> io::Result<Vec<usize>> {
+        // 先查询所需缓冲区长度；缓冲区不足时 API 返回错误并写入长度。
+        let mut needed = 0u32;
+        // SAFETY: 空缓冲区探测长度，系统写入 needed 并返回缓冲区不足。
+        let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut needed) };
+        if needed == 0 {
+            return Err(io::Error::other("GetTokenInformation 未返回所需缓冲区长度"));
+        }
+        let mut buffer = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+        // SAFETY: buffer 至少 needed 字节且按 usize 对齐；token 句柄有效。
+        unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                Some(buffer.as_mut_ptr().cast::<c_void>()),
+                needed,
+                &mut needed,
+            )
+        }
+        .map_err(|error| api_error("GetTokenInformation", error))?;
+        Ok(buffer)
+    }
+
+    /// 把 token 用户 SID 复制到按 `u32` 对齐的独立缓冲（脱离 token 缓冲区生命周期）。
+    fn copy_sid_to_words(sid: PSID) -> io::Result<Vec<u32>> {
+        if sid.is_invalid() {
+            return Err(io::Error::other("当前进程 token 未包含有效用户 SID"));
+        }
+        // SAFETY: sid 为有效 SID 指针，GetLengthSid 返回其字节长度。
+        let len = unsafe { GetLengthSid(sid) } as usize;
+        if len == 0 {
+            return Err(io::Error::other("当前用户 SID 长度为 0"));
+        }
+        // SAFETY: sid 由调用方保证在调用期间有效，len 由系统返回。
+        let bytes = unsafe { std::slice::from_raw_parts(sid.0.cast::<u8>(), len) };
+        let mut owned = vec![0u32; len.div_ceil(size_of::<u32>())];
+        // SAFETY: owned 按 u32 对齐且向上取整后至少容纳 len 字节。
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), owned.as_mut_ptr().cast::<u8>(), len);
+        }
+        Ok(owned)
+    }
+
+    /// 把路径转成以 NUL 结尾的 Win32 verbatim 宽字符路径（支持 >260 / UNC / 非 ASCII）。
+    fn wide_win32_path(path: &Path) -> io::Result<Vec<u16>> {
+        let absolute = std::path::absolute(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("解析 token 文件绝对路径失败（{}）：{error}", path.display()),
+            )
+        })?;
+        let units: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+        let verbatim_prefix: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        let unc_prefix: [u16; 8] = [
+            b'\\' as u16,
+            b'\\' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            b'\\' as u16,
+        ];
+        let mut wide = Vec::with_capacity(units.len() + unc_prefix.len());
+        if units.starts_with(&verbatim_prefix) {
+            wide.extend_from_slice(&units);
+        } else if units.starts_with(&verbatim_prefix[..2]) {
+            // UNC `\\server\share\...` -> `\\?\UNC\server\share\...`。
+            wide.extend_from_slice(&unc_prefix);
+            wide.extend_from_slice(&units[2..]);
+        } else {
+            // 绝对盘符路径 `C:\...` -> `\\?\C:\...`。
+            wide.extend_from_slice(&verbatim_prefix);
+            wide.extend_from_slice(&units);
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    /// 把文本编码为以 NUL 结尾的 UTF-16（SDDL / 字符串 SID）。
+    fn wide_str(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 把 `windows` 返回的错误转换为 `io::Error`（保留 Win32 错误文本）。
+    fn api_error(operation: &str, error: WinError) -> io::Error {
+        io::Error::other(format!("{operation} 失败: {error}"))
+    }
+
+    /// 把 `windows` 返回的错误带路径转换为 `io::Error`（保留 Win32 错误文本）。
+    fn api_error_at(operation: &str, path: &Path, error: WinError) -> io::Error {
+        io::Error::other(format!("{operation} 失败（{}）：{error}", path.display()))
+    }
+
+    /// 把直接返回 `WIN32_ERROR` 的 API 错误转换为 `io::Error`。
+    fn win32_code_error(operation: &str, code: WIN32_ERROR) -> io::Error {
+        io::Error::other(format!("{operation} 失败（Win32 错误 {}）", code.0))
+    }
+
+    /// 进程 token 句柄守卫：离开作用域时 `CloseHandle`。
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: 句柄由本 guard 独占拥有且只关闭一次。
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    /// `LocalAlloc` 内存守卫（ACL / 安全描述符 / 显式条目）：离开作用域时 `LocalFree`。
+    struct LocalMemGuard(*mut c_void);
+
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: 指针由本 guard 独占拥有且只释放一次。
+                let _ = unsafe { LocalFree(Some(HLOCAL(self.0))) };
+            }
+        }
+    }
+
+    /// 测试读取到的文件 ACL 摘要。
+    #[cfg(test)]
+    pub(super) struct FileAcl {
+        /// 文件 owner 的二进制 SID。
+        pub owner: Vec<u8>,
+        /// 是否存在 DACL（`NULL` DACL 不算）。
+        pub dacl_present: bool,
+        /// 是否设置 `SE_DACL_PROTECTED`（去掉继承；测试主断言）。
+        pub protected: bool,
+        /// DACL 条目（来自 `GetExplicitEntriesFromAclW`）。
+        pub entries: Vec<AclEntry>,
+    }
+
+    /// 测试读取到的单个 ACL 条目摘要。
+    #[cfg(test)]
+    pub(super) struct AclEntry {
+        /// trustee 的二进制 SID。
+        pub sid: Vec<u8>,
+        /// `ACCESS_MODE` 原始值。
+        pub access_mode: i32,
+        /// 访问掩码。
+        pub access_permissions: u32,
+        /// ACE 对子对象的继承标志原始值（`grfInheritance`，非 ACE 来源标记）。
+        pub inheritance: u32,
+    }
+
+    /// 当前用户 SID 的二进制字节（测试比对用）。
+    #[cfg(test)]
+    pub(super) fn current_user_sid_bytes() -> io::Result<Vec<u8>> {
+        let words = current_user_sid()?;
+        Ok(words.into_iter().flat_map(u32::to_le_bytes).collect())
+    }
+
+    /// 读取文件 DACL 的 protected 标志与全部条目（测试用，经句柄读取以支持长路径）。
+    #[cfg(test)]
+    pub(super) fn inspect_file_acl(path: &Path) -> io::Result<FileAcl> {
+        let wide = wide_win32_path(path)?;
+        let handle = open_existing_file(
+            &wide,
+            path,
+            READ_CONTROL.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )?;
+        query_file_acl(handle.0)
+    }
+
+    /// 通过具备 READ_CONTROL 的句柄查询 owner、DACL protected 标志与条目。
+    #[cfg(test)]
+    fn query_file_acl(handle: HANDLE) -> io::Result<FileAcl> {
+        let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut owner = PSID(std::ptr::null_mut());
+        // SAFETY: handle 具备 READ_CONTROL；成功时 sd 由 LocalMemGuard 释放。
+        let code = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                Some(&mut dacl),
+                None,
+                Some(&mut sd),
+            )
+        };
+        if code != ERROR_SUCCESS {
+            return Err(win32_code_error("GetSecurityInfo", code));
+        }
+        let _sd_guard = LocalMemGuard(sd.0);
+        let owner = sid_bytes(owner)?;
+        let protected = dacl_is_protected(sd)?;
+        let entries = if dacl.is_null() {
+            Vec::new()
+        } else {
+            read_explicit_entries(dacl)?
+        };
+        Ok(FileAcl {
+            owner,
+            dacl_present: !dacl.is_null(),
+            protected,
+            entries,
+        })
+    }
+
+    /// 复制有效 SID 的二进制字节。
+    #[cfg(test)]
+    fn sid_bytes(sid: PSID) -> io::Result<Vec<u8>> {
+        if sid.is_invalid() {
+            return Err(io::Error::other("SID 指针为空"));
+        }
+        // SAFETY: sid 为有效 SID 指针，GetLengthSid 返回合法长度。
+        let len = unsafe { GetLengthSid(sid) } as usize;
+        if len == 0 {
+            return Err(io::Error::other("SID 长度为 0"));
+        }
+        // SAFETY: sid 由调用方保证有效，len 由系统返回。
+        Ok(unsafe { std::slice::from_raw_parts(sid.0.cast::<u8>(), len) }.to_vec())
+    }
+
+    /// 读取安全描述符的 `SE_DACL_PROTECTED` 标志。
+    #[cfg(test)]
+    fn dacl_is_protected(sd: PSECURITY_DESCRIPTOR) -> io::Result<bool> {
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        // SAFETY: sd 为有效安全描述符。
+        unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) }
+            .map_err(|error| api_error("GetSecurityDescriptorControl", error))?;
+        Ok((control & SE_DACL_PROTECTED.0) != 0)
+    }
+
+    /// 读取 DACL 中的全部显式/继承条目。
+    #[cfg(test)]
+    fn read_explicit_entries(dacl: *const ACL) -> io::Result<Vec<AclEntry>> {
+        let mut count = 0u32;
+        let mut raw_entries: *mut EXPLICIT_ACCESS_W = std::ptr::null_mut();
+        // SAFETY: dacl 为有效 DACL；成功时 raw_entries 由 LocalMemGuard 释放。
+        let code = unsafe { GetExplicitEntriesFromAclW(dacl, &mut count, &mut raw_entries) };
+        if code != ERROR_SUCCESS {
+            return Err(win32_code_error("GetExplicitEntriesFromAclW", code));
+        }
+        let _entries_guard = LocalMemGuard(raw_entries.cast::<c_void>());
+        let mut entries = Vec::with_capacity(count as usize);
+        for index in 0..count as usize {
+            // SAFETY: 系统返回连续 count 个 EXPLICIT_ACCESS_W 条目。
+            let entry = unsafe { &*raw_entries.add(index) };
+            entries.push(acl_entry_summary(entry)?);
+        }
+        Ok(entries)
+    }
+
+    /// 把单个 `EXPLICIT_ACCESS_W` 映射为测试摘要。
+    #[cfg(test)]
+    fn acl_entry_summary(entry: &EXPLICIT_ACCESS_W) -> io::Result<AclEntry> {
+        let sid = PSID(entry.Trustee.ptstrName.0.cast::<c_void>());
+        Ok(AclEntry {
+            sid: sid_bytes(sid)?,
+            access_mode: entry.grfAccessMode.0,
+            access_permissions: entry.grfAccessPermissions,
+            inheritance: entry.grfInheritance.0,
+        })
+    }
+
+    /// 持有目标文件的只读句柄但不共享 DELETE，用于测试 rename 替换失败路径。
+    #[cfg(test)]
+    pub(super) fn lock_file_without_delete_share(path: &Path) -> io::Result<OwnedHandle> {
+        let wide = wide_win32_path(path)?;
+        // SAFETY: wide 有效；不共享 DELETE，使后续 rename 替换目标失败。
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR::from_raw(wide.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .map_err(|error| api_error_at("CreateFileW", path, error))?;
+        // SAFETY: CreateFileW 返回唯一所有权的有效句柄，交给 OwnedHandle 关闭。
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+    }
+
+    /// 给测试文件构造一个宽 ACL：未受保护且含 Everyone 完全控制 ACE（测试前置条件）。
+    #[cfg(test)]
+    pub(super) fn set_weak_everyone_acl(path: &Path) -> io::Result<Vec<u8>> {
+        let (new_dacl, sid_bytes) = weak_everyone_dacl()?;
+        let wide = wide_win32_path(path)?;
+        let handle = open_existing_file_for_acl(&wide, path)?;
+        // SAFETY: handle 具备 WRITE_DAC；new_dacl 在 guard 生命周期内有效。
+        let code = unsafe {
+            SetSecurityInfo(
+                handle.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(new_dacl.0.cast::<ACL>()),
+                None,
+            )
+        };
+        if code != ERROR_SUCCESS {
+            return Err(win32_code_error("SetSecurityInfo", code));
+        }
+        Ok(sid_bytes)
+    }
+
+    /// 构造只含 Everyone 完全控制 ACE 的宽 DACL 与 Everyone SID 字节。
+    #[cfg(test)]
+    fn weak_everyone_dacl() -> io::Result<(LocalMemGuard, Vec<u8>)> {
+        let (_sid_guard, sid_bytes, entry) = everyone_explicit_entry()?;
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: 单条显式条目合法；成功时 new_dacl 由 LocalMemGuard 释放。
+        let code =
+            unsafe { SetEntriesInAclW(Some(std::slice::from_ref(&entry)), None, &mut new_dacl) };
+        if code != ERROR_SUCCESS {
+            return Err(win32_code_error("SetEntriesInAclW", code));
+        }
+        if new_dacl.is_null() {
+            return Err(io::Error::other("SetEntriesInAclW 返回空 DACL"));
+        }
+        Ok((LocalMemGuard(new_dacl.cast::<c_void>()), sid_bytes))
+    }
+
+    /// 构造 Everyone SID 句柄守卫、SID 字节与完全控制显式条目。
+    #[cfg(test)]
+    fn everyone_explicit_entry() -> io::Result<(LocalMemGuard, Vec<u8>, EXPLICIT_ACCESS_W)> {
+        let everyone_text = wide_str("S-1-1-0");
+        let mut everyone_sid = PSID(std::ptr::null_mut());
+        // SAFETY: 字符串以 NUL 结尾；成功时 everyone_sid 由 LocalMemGuard 释放。
+        unsafe {
+            ConvertStringSidToSidW(PCWSTR::from_raw(everyone_text.as_ptr()), &mut everyone_sid)
+        }
+        .map_err(|error| api_error("ConvertStringSidToSidW", error))?;
+        let sid_guard = LocalMemGuard(everyone_sid.0);
+        let sid = PSID(sid_guard.0);
+        let sid_bytes = sid_bytes(sid)?;
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_ALL_ACCESS.0,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                ptstrName: PWSTR::from_raw(sid.0.cast::<u16>()),
+                ..TRUSTEE_W::default()
+            },
+        };
+        Ok((sid_guard, sid_bytes, entry))
+    }
 }
 
 #[cfg(test)]
@@ -1067,6 +1784,278 @@ mod tests {
         assert!(default_config.token_path().exists());
         let leftovers: Vec<String> = std::fs::read_dir(&default_config.config_dir)
             .expect("读取配置目录失败")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时文件: {leftovers:?}");
+    }
+
+    /// 断言 token 文件 ACL 为 protected 且仅含当前用户一个完全控制 ACE。
+    #[cfg(windows)]
+    fn assert_owner_only_token_file(path: &Path) {
+        // GetExplicitEntriesFromAclW 把 ACCESS_ALLOWED ACE 映射为 GRANT_ACCESS。
+        use windows::Win32::Security::Authorization::GRANT_ACCESS;
+        use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+        let acl = token_acl::inspect_file_acl(path).expect("读取 token 文件 ACL 失败");
+        assert!(acl.dacl_present, "token 文件必须存在非 NULL DACL");
+        assert!(
+            acl.protected,
+            "主断言：token 文件 DACL 必须为 protected（无继承 ACE）"
+        );
+        let expected_sid = token_acl::current_user_sid_bytes().expect("读取当前用户 SID 失败");
+        assert_eq!(acl.owner, expected_sid, "文件 owner 必须为当前用户 SID");
+        assert_eq!(
+            acl.entries.len(),
+            1,
+            "token 文件 DACL 只应包含当前用户一个 ACE，实际 {} 个",
+            acl.entries.len()
+        );
+        let entry = &acl.entries[0];
+        assert_eq!(entry.sid, expected_sid, "ACE 必须属于当前用户 SID");
+        assert_eq!(
+            entry.access_mode, GRANT_ACCESS.0,
+            "ACE 应为 allow（ACCESS_ALLOWED）"
+        );
+        assert_eq!(
+            entry.access_permissions, FILE_ALL_ACCESS.0,
+            "当前用户 ACE 应为完全控制"
+        );
+        // grfInheritance 是 ACE 对子对象的继承标志（NO_INHERITANCE=0），
+        // 不是 ACE 来源；是否含继承 ACE 由 protected + entries.len() 断言覆盖。
+        assert_eq!(
+            entry.inheritance, 0,
+            "ACE 的 grfInheritance 应为 NO_INHERITANCE（不向子对象继承）"
+        );
+    }
+
+    /// 列出目录下文件名以 `.tmp` 结尾的残留项。
+    #[cfg(windows)]
+    fn tmp_file_leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("读取目录失败")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_token_file_gets_owner_only_acl() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let config = ServiceConfig::new(dir.path().to_path_buf());
+        let token = load_token_with_env(&config, |_| None).expect("应生成默认 token");
+        let path = config.token_path();
+
+        assert_eq!(
+            std::fs::read_to_string(&path)
+                .expect("读取 token 文件失败")
+                .trim(),
+            token
+        );
+        assert_owner_only_token_file(&path);
+        let leftovers = tmp_file_leftovers(&config.config_dir);
+        assert!(leftovers.is_empty(), "不应残留临时文件: {leftovers:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_custom_token_file_with_unicode_path_gets_owner_only_acl() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        // 不存在的父目录（含非 ASCII 名称）应自动创建，路径按 UTF-16 传给 Win32。
+        let token_file = dir.path().join("自定义目录").join("令牌-token");
+        assert!(!token_file.parent().expect("应有父目录").exists());
+        let config =
+            ServiceConfig::new(dir.path().join("config")).with_token_file(token_file.clone());
+
+        let token =
+            load_token_with_env(&config, |_| None).expect("应生成 --token-file 自定义路径 token");
+        assert_eq!(
+            std::fs::read_to_string(&token_file)
+                .expect("读取 token 文件失败")
+                .trim(),
+            token
+        );
+        assert_owner_only_token_file(&token_file);
+
+        // 复用已有文件时保持内容不变且仍为 owner-only ACL；--token-file 优先于 TERMX_TOKEN。
+        let reused = load_token_with_env(&config, |key| {
+            (key == TERMX_TOKEN_ENV).then(|| OsString::from("env-token"))
+        })
+        .expect("应复用文件 token");
+        assert_eq!(reused, token);
+        assert_owner_only_token_file(&token_file);
+        let leftovers = tmp_file_leftovers(token_file.parent().expect("应有父目录"));
+        assert!(leftovers.is_empty(), "不应残留临时文件: {leftovers:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reuse_existing_token_retightens_acl_without_changing_content() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("token");
+        std::fs::write(&path, "existing-token\n").expect("写入测试 token 失败");
+        let everyone_sid = token_acl::set_weak_everyone_acl(&path).expect("构造宽 ACL 失败");
+        let before = token_acl::inspect_file_acl(&path).expect("读取宽 ACL 失败");
+        assert!(
+            before.entries.iter().any(|entry| entry.sid == everyone_sid),
+            "前置条件：测试文件 ACL 应包含 Everyone"
+        );
+
+        let config = ServiceConfig::new(dir.path().to_path_buf());
+        let token = load_token_with_env(&config, |_| None).expect("应复用已有 token");
+        assert_eq!(token, "existing-token", "复用不得改变 token 内容");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("读取 token 文件失败"),
+            "existing-token\n",
+            "复用路径不得重写已有 token 文件内容"
+        );
+        assert_owner_only_token_file(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_empty_existing_token_file_is_replaced_with_owner_only_acl() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("token");
+        std::fs::write(&path, "").expect("写入空 token 文件失败");
+        let everyone_sid = token_acl::set_weak_everyone_acl(&path).expect("构造宽 ACL 失败");
+        let before = token_acl::inspect_file_acl(&path).expect("读取宽 ACL 失败");
+        assert!(
+            before.entries.iter().any(|entry| entry.sid == everyone_sid),
+            "前置条件：空文件 ACL 应包含 Everyone"
+        );
+
+        let config = ServiceConfig::new(dir.path().to_path_buf());
+        let token = load_token_with_env(&config, |_| None).expect("空 token 文件应重新生成");
+        assert_eq!(token.len(), 64);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("读取 token 文件失败"),
+            token
+        );
+        assert_owner_only_token_file(&path);
+        let leftovers = tmp_file_leftovers(&config.config_dir);
+        assert!(leftovers.is_empty(), "不应残留临时文件: {leftovers:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_path_token_file_gets_owner_only_acl() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut long_dir = dir.path().to_path_buf();
+        for index in 0..6 {
+            long_dir.push(format!("long-token-dir-{index}-{}", "a".repeat(30)));
+        }
+        let token_file = long_dir.join("token");
+        assert!(
+            token_file.as_os_str().len() > 260,
+            "测试路径应超过 MAX_PATH"
+        );
+        let config =
+            ServiceConfig::new(dir.path().join("config")).with_token_file(token_file.clone());
+
+        let token = load_token_with_env(&config, |_| None).expect("长路径应能创建 token");
+        assert_eq!(
+            std::fs::read_to_string(&token_file)
+                .expect("读取长路径 token 文件失败")
+                .trim(),
+            token
+        );
+        assert_owner_only_token_file(&token_file);
+
+        let reused = load_token_with_env(&config, |_| None).expect("长路径应能复用 token");
+        assert_eq!(reused, token);
+        assert_owner_only_token_file(&token_file);
+        let leftovers = tmp_file_leftovers(&long_dir);
+        assert!(
+            leftovers.is_empty(),
+            "长路径不应残留临时文件: {leftovers:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_failed_rename_keeps_existing_token_intact_and_cleans_temp() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("token");
+        std::fs::write(&path, "existing-token").expect("写入测试 token 失败");
+
+        // 目标被不共享 DELETE 的句柄占用：临时文件会按 owner-only ACL 写入，但 rename 替换失败。
+        let lock = token_acl::lock_file_without_delete_share(&path).expect("占用目标 token 失败");
+        let error = write_token_file(&path, "new-secret-token").expect_err("应返回替换失败错误");
+        let message = error.to_string();
+        assert!(
+            !message.contains("new-secret-token"),
+            "错误信息不得泄露 token 明文: {message}"
+        );
+        assert!(
+            message.contains("临时文件无残留") || message.contains("清理临时文件失败"),
+            "错误信息应说明临时文件清理结果: {message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("读取已有 token 失败"),
+            "existing-token",
+            "替换失败不得破坏已有 token 文件"
+        );
+        drop(lock);
+        let leftovers = tmp_file_leftovers(dir.path());
+        assert!(
+            leftovers.is_empty(),
+            "失败路径不应残留临时文件: {leftovers:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_new_and_reused_token_files_are_0600_without_leftovers() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let config = ServiceConfig::new(dir.path().to_path_buf());
+        let token = load_token_with_env(&config, |_| None).expect("应生成默认 token");
+        let default_path = config.token_path();
+        assert_eq!(
+            std::fs::metadata(&default_path)
+                .expect("读取权限失败")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_to_string(&default_path)
+                .expect("读取 token 文件失败")
+                .trim(),
+            token
+        );
+
+        // 复用已有 0644 非空 token 文件：内容不变，权限收紧到 0600。
+        let custom_path = dir.path().join("custom-token");
+        std::fs::write(&custom_path, "existing-unix-token\n").expect("写入测试 token 失败");
+        std::fs::set_permissions(&custom_path, std::fs::Permissions::from_mode(0o644))
+            .expect("设置 0644 失败");
+        let custom_config =
+            ServiceConfig::new(dir.path().join("cfg")).with_token_file(custom_path.clone());
+        let reused = load_token_with_env(&custom_config, |_| None).expect("应复用已有 token");
+        assert_eq!(reused, "existing-unix-token");
+        assert_eq!(
+            std::fs::read_to_string(&custom_path).expect("读取 token 文件失败"),
+            "existing-unix-token\n",
+            "复用路径不得重写已有 token 内容"
+        );
+        assert_eq!(
+            std::fs::metadata(&custom_path)
+                .expect("读取权限失败")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("读取临时目录失败")
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.ends_with(".tmp"))

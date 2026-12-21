@@ -40,6 +40,16 @@ ulid = { workspace = true }
 # 单实例锁：对 `<config_dir>/service.lock` 持有的排他文件锁，进程退出时由 OS 释放。
 fs2 = "0.4.3"
 
+# Windows token 文件 ACL：直接调用 Win32 token/SID 与安全描述符 API 设置 owner-only DACL。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tempfile = "3"
 # 集成测试直接注入事件/读取 registry 状态，验证订阅与 prune 语义。
