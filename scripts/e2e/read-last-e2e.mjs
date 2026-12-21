@@ -93,7 +93,8 @@ try {
   });
 
   await check("read -n returns recent output including all completed results", async () => {
-    const text = await run(`read -s ${name} -n 50 --text`);
+    // Linux PSReadLine 逐字符重绘会占用较多行，取足够行数覆盖最近三条命令输出。
+    const text = await run(`read -s ${name} -n 500 --text`);
     for (const out of outputs) assert.ok(text.includes(out), `missing ${out}: ${text}`);
   });
 

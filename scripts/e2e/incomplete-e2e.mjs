@@ -19,6 +19,11 @@ const ctx = { sessionID: `incomplete-e2e-${Date.now()}`, ask: async () => {} };
 const t = createI18n("en");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** 平台原生 echo 命令：Windows 用 cmd，Unix 用 /bin/echo（避免 PowerShell echo 别名）。 */
+function nativeEcho(token) {
+  return process.platform === "win32" ? `cmd /c echo ${token}` : `/bin/echo ${token}`;
+}
+
 /** 等待 termx-pwsh 进入可交互状态（启动约 6-10s）。 */
 async function waitInteractive(run, name, limitMs = 30_000) {
   const deadline = Date.now() + limitMs;
@@ -81,7 +86,7 @@ try {
   assert.ok(await warmup(run, name), "termx-pwsh warmup exec failed");
 
   await check("mixed host+native marks incomplete and does not duplicate", async () => {
-    const text = await run(`exec "Write-Output host; cmd /c echo native" -s ${name} --timeout 15000`);
+    const text = await run(`exec "Write-Output host; ${nativeEcho("native")}" -s ${name} --timeout 15000`);
     assert.ok(text.includes("host"), `host output missing: ${text}`);
     assert.ok(!text.includes("best_effort"), `must not fabricate best_effort: ${text}`);
     assert.equal((text.match(/host/g) || []).length, 1, `host duplicated: ${text}`);
@@ -105,7 +110,7 @@ try {
 
   await check("pure native output is not incomplete", async () => {
     const token = `pure-native-${Date.now()}`;
-    const text = await run(`exec "cmd /c echo ${token}" -s ${name} --timeout 15000`);
+    const text = await run(`exec "${nativeEcho(token)}" -s ${name} --timeout 15000`);
     assert.ok(text.includes(token), `native output missing: ${text}`);
     assert.ok(!text.includes("[termx exec]"), `normal native success must be output-only: ${text}`);
     const last = await lastCommand(run, name);

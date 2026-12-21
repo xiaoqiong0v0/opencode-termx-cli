@@ -42,7 +42,7 @@ use crate::{
 };
 
 /// 页面使用的固定输入 lease owner。
-const WEB_OWNER: &str = "web";
+pub(crate) const WEB_OWNER: &str = "web";
 
 /// 登录 Cookie 名。
 pub const AUTH_COOKIE_NAME: &str = "termx_web";

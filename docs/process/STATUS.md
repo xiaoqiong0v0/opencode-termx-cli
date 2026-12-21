@@ -32,7 +32,7 @@
 | 后台写者探测（OS 事实） | `B`/`C`/`D` 的 `pty_writers`：`residual` 标 `incomplete` + `background_output` 警告；`unknown`/缺失/非法降级为 `unknown`，不标 `incomplete`，发 `pty_writers_unknown` 警告；`D..A` 在 `A` 立即结算，`A..B` 由 `B` 探测，`B..I`/`I..C` 清空不结算后台；无文本猜测 |
 | 进程监督（组/前台 pgrp/树/信号/中断/终态） | `termx-proc`，OS 级 |
 | 生命周期/attach/detach、事件唯一终态 | `session_tree.rs` / `CurrentService` / `PROTOCOL.md` |
-| SSH + helper + `termx-pwsh`（M3） | `SshSession` + `/usr/local/bin/termx-helper` + patched pwsh；`exec/transcript` 通过 `ProcEvent::ShellEvent`；DSR 由 `-NonInteractive` 规避 |
+| SSH + helper + `termx-pwsh`（M3） | `SshSession` + `/usr/local/bin/termx-helper` + patched pwsh；`exec/transcript` 通过 `ProcEvent::ShellEvent`；DSR 由 service 恒代答（`termx-cli` 远端默认 `-NonInteractive` 规避） |
 | exec/read 契约、payload、`transcript --limit` 总预算 | 已提交（`407f56f` 等） |
 
 ### 2.2 部分（有真实状态，但边界或语义不完美）
@@ -45,7 +45,7 @@
 | `Start-Process` 后台隔离（P0 部分） | host 按实际绑定参数与官方别名把继承父 console 的形式改写为 `termx-relay` child 会话：Windows 仅 `-NoNewWindow` 真（含 `-nnw`/无歧义前缀/`:$true`）且无 `-WindowStyle`/`-Verb`/`-Credential`/`-RunAs` 时接管；`-RedirectStandardOutput`+`-RedirectStandardError` 同时存在不接管且不标降级，仅单边重定向仍改写；Unix 非排除形式改写（排除同时两路重定向/`-Verb`/`-WindowStyle`/`-Credential`/`-WhatIf` 真；Confirm 真、PassThru 走降级）；带 `-Wait` 用 `--detach` 等 child 终态；未带 `-Wait`（缺省或 `-Wait:$false`）改写为后台 child：父行/history 保持原文本，仅 child 重放行强制 `-Wait:$true`（替换 `-Wait:$false` 或在命令名后插入）并以 `--background` 创建独立 native child 后立即返回 0，父命令不标 `incomplete`、不发无 `-Wait` 降级警告，稍后输出留在 child（内层等待范围：Unix 仅直接进程、任意更长寿后代逃逸；Windows 仅 `AssignProcessToJobObject` 成功时等 Job 树，失败回退仅直接进程）；`-NoNewWindow -PassThru` 保持原命令并标 `incomplete` + 双语警告（优先于 `-Wait` 判定，与无 `-Wait` 并存只发 PassThru 警告）；`-WhatIf` 真不标降级；`-Confirm` 真仅在可能继承时显式降级；有效但无法静态隔离（多语句/`&`/嵌套脚本块/splatting/动态开关值，且确为内置 Start-Process 且可能继承父 console）保持原命令并标 `incomplete` + 双语警告（排除函数/类型定义体，不判断条件真假）；未知/歧义/重复参数与不继承形式不误标；缺 relay/配置/父会话显式降级不静默放行；自定义 alias/function 不接管。残余：父只确认 child 创建成功、不感知目标启动失败；child 为 native（无 `exec`/`transcript`、终态码是内层 host 返回码）；daemon 逃逸；`--background` 返回后异步警告不转发；无自动 TTL/父清理；改写新的 `-NoProfile` host 丢失会话变量/函数/alias/位置/preferences；同一行内定义并调用包装函数、`Invoke-Expression` 字符串与模块限定名（`Microsoft.PowerShell.Management\Start-Process`）静态不识别 |
 | `waiting_input` 对非受管程序 | 仅 injected：宿主 `B`（PromptEnd）→ `waiting_input{shell_integration}`，`C` 回到 `running`；native 不产生该事件（无启发式推断） |
 | `termx-pwsh` 的 `Read-Host` | 提示文本及安全/掩码 `*` 回显作为 `O` 记录，host 精确标 `interactive=true`（不含明文）；普通输入回显在 PTY；不删除提示、不做文本过滤 |
-| 写者探测（非 Windows） | Linux 读取 `/proc` 各进程的控制终端 `tty_nr`：仅 host 自身为 `clean`，存在同 `tty_nr` 且非僵尸/死进程为 `residual`，无控制终端/读取或枚举失败/其它 Unix 为 `unknown`（显式 `pty_writers_unknown` 警告、不标 `incomplete`）；`DECCKM_ON` 在 `A..B` prompt 窗口写出，`DECCKM_OFF` 在 `I..C` 输入阶段写出并被清空；`A..B` 由 `B` 探测，`B..I` 过渡窗与 `I..C` 输入阶段清空不参与后台判定；`setsid`/失去控制终端但保留 tty fd 的 daemon 可能逃逸；不解析文本、不猜测 |
+| 写者探测（非 Windows） | Linux 读取 `/proc`：先按各进程 stat 控制终端 `tty_nr` 匹配，再对同 uid 进程扫描 `/proc/<pid>/fd/*` 链接目标兜底；设备路径由 `tty_nr` 推导（devpts major 136..143 → `/dev/pts/N`；major 4 minor 0..63 → `/dev/ttyN`、minor≥64 → `/dev/ttyS{n}`；5:1 → `/dev/console`），`/proc/self/fd/0|1|2` 链接目标仅在与推导路径一致时采用；`/dev/tty` 别名与 `/dev/ptmx` master 不匹配；同 `tty_nr` 或持有同一 tty 设备路径 fd 且非僵尸/死进程为 `residual`，仅 host 自身为 `clean`；不同 uid 进程的 fd 不扫描；启动早于 host 的进程在 status/fd 不可读时跳过（无法继承 host PTY fd，避免系统会话 helper 导致永远 unknown），启动不早于 host 的 stat/status/fd 不可读为 `unknown`；无控制终端、tty_nr 无法映射设备路径、读取/枚举失败或其它 Unix 为 `unknown`（显式 `pty_writers_unknown` 警告、不标 `incomplete`）；`setsid`/失去控制终端但保留 tty fd 的 daemon 由 fd 级兜底覆盖；残余：两次探测之间启动并退出的极短写者、不同 uid 进程 fd、启动早于 host 的进程事后打开 host tty 路径、多 devpts 同名路径误报、别名 fd 漏检；`DECCKM_ON` 在 `A..B` prompt 窗口写出，`DECCKM_OFF` 在 `I..C` 输入阶段写出并被清空；`A..B` 由 `B` 探测，`B..I` 过渡窗与 `I..C` 输入阶段清空不参与后台判定；不解析文本、不猜测；Linux 真机 e2e 入口 `scripts/run-termx-e2e-linux.sh`（默认 TERM、无辅助应答器；`payload`/`read-last`/`incomplete`/`writer-probe`，后者覆盖 clean、setsid daemon residual、daemon 退出后 clean） |
 
 ### 2.3 缺口（不满足完美标准）
 
@@ -63,7 +63,7 @@
 ### 3.1 事件链路
 
 - 宿主：`C`（开始）/`O`（host 输出）/`D`（结束+exit code）在同一 `_commandLock` 内入队，`D` 前等 O 队列 drain（2s 上限）；队列满丢弃并置 `dropped`。`A` 可选携带本次 prompt 文本（`command` 字段，按序列化整帧 UTF-8 长度判定，超过 4 KiB 省略；空 prompt 用 `command:""`；旧 host 不上报时 service 从 `A..B` 窗口捕获），host 随后以 `S`/`K` 确认 `A` 已应用再写 prompt/prompt 函数输出；仅用于归属 host 自身 prompt 字节；事件仍是唯一语义来源。host 交互 Prompt 作用域（`Prompt`/`ReadLineAsSecureString`/`PromptForChoice`/`PromptForCredential`）内写入的 `O` 帧带 `interactive=true`（精确标记，线程静态作用域；普通输出不带）。
-- service：`apply_event` 按 command-id+代次绑定；`O` 追加输出；`D` 结束并写真实 exit code；`dropped` → 不可逆 `incomplete`。本地 `shell_pump` 与远端 `ProcEvent::ShellEvent` 应用后分别消费 `background_output` / `writer_unverified` 并推送 `background_output` / `pty_writers_unknown` 警告。
+- service：`apply_event` 按 command-id+代次绑定；`O` 追加输出；`D` 结束并写真实 exit code；`dropped` → 不可逆 `incomplete`。本地 `shell_pump` 与远端 `ProcEvent::ShellEvent` 应用后分别消费 `background_output` / `writer_unverified` 并推送 `background_output` / `pty_writers_unknown` 警告。DSR（`ESC[6n`）代答：SSH 恒代答；本地无自行应答附着终端时代答（无 attach 的启动/exec 不阻塞）；只有同一连接同时 `session.attach` 订阅 + 持有输入 lease，或 Web owner=`web` 且 `/api/read|send` 活动 <5s 时才抑制本地代答，仅观察者/其它连接 lease 不抑制；同一 chunk/跨 chunk tail 多个查询按次数回写等量 `ESC[1;1R`；判定在 `Shared` 锁内、写入句柄在锁外。
 - transcript：`O` 为权威，PTY 只做兜底比对；有 `O` 时按 `O`/prompt 做整体序列精确覆盖（不做逐行子串匹配），未覆盖 native 段或 `pty_truncated`/`pty_invalid` → `incomplete`；host 自身镜像/精确回显不误标。写者探测：`residual` 标 `incomplete=true` + `background_output`；`unknown`/缺失不标 `incomplete`，发 `pty_writers_unknown`；`D..A` 在 `A` 立即结算（新 host 用 `A` prompt 排除；旧 host/无 prompt 清空不归因），`A..B` 由 `B` 探测不做文本归因，`B..I` 过渡窗与 `I..C` 输入阶段在 `I`/`C` 清空不结算后台（无 `I` 的 `B..C` 字节仍在 `C` 按精确覆盖结算）。
 
 ### 3.2 已达到完美
@@ -80,7 +80,7 @@
 | 项 | 现状 | 影响 |
 |---|---|---|
 | `Read-Host` 提示/输入回显 | 提示文本与安全/掩码 `*` 回显作为 `O` 记录，带 host 精确 `interactive=true`（不是弱启发式；掩码不含明文）；普通输入回显在 PTY | 输出仍含交互提示文本（模型可识别 `interactive` 但不做文本过滤）；不声称噪声被删除 |
-| `pty_writers` 为 `unknown`/缺失 | 不标 `incomplete`，仅 `pty_writers_unknown` 警告 | 输出精确性未验证（方向保守由调用方判断） |
+| `pty_writers` 为 `unknown`/缺失 | 不标 `incomplete`，仅 `pty_writers_unknown` 警告 | 输出精确性未验证（方向保守由调用方判断）；Linux 下无控制终端/tty_nr 无法映射设备路径/进程 stat 不可读/启动不早于 host 的进程 status·fd 不可读/非 Linux Unix/探测失败均走此降级（hidepid 导致 stat 不可读即显式 unknown） |
 | TUI/脱离 console | 不承诺文本 | 设计边界（`HOST_OUTPUT_EVENTS.md`） |
 | 远端 pwsh 的屏障失败 | helper 侧 `D` 前仅 `BarrierTimeout` 或等待已转发输出超时时把该 `D` 置 `dropped=true` 继续转发（保留退出码，service 标 `incomplete`、结束记录，不悬空 `running`），`S` 仍回 `K ok=false`，其它屏障错误记录警告并继续转发 `D`；service 侧失败只记警告并仍应用 `D` | 显式降级，已在 `ASYNC.md #6/#12/#15` 标注 |
 

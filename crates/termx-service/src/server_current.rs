@@ -70,6 +70,7 @@ use crate::{
         RemoteInjectionConfig, ServiceConfig, load_or_create_token, write_port_file,
     },
     lock::{LockError, ServiceLock},
+    web::WEB_OWNER,
 };
 
 /// 服务端标识，随包版本变化。
@@ -94,6 +95,9 @@ const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SHELL_SYNC_BARRIER_TIMEOUT: Duration = Duration::from_millis(1000);
 /// `S` 屏障后等待对应 `Output` 已真正应用到 transcript 的上限。
 const SHELL_SYNC_APPLIED_TIMEOUT: Duration = Duration::from_millis(500);
+/// Web 终端活动窗口：窗口内有 `/api/read` 或 `/api/send` 视为 Web xterm 附着，
+/// 由 xterm.js 自行应答 DSR，service 不再代答避免双答。
+const WEB_ATTACH_ACTIVE_TTL: Duration = Duration::from_secs(5);
 /// 命令记录运行中状态字符串（与 §8.3 的状态字符串一致）。
 const STATUS_RUNNING: &str = "running";
 /// 受管 spawn 注入的配置目录变量（host 接入 relay 用，service 权威）。
@@ -168,8 +172,12 @@ pub(crate) struct Shared {
     exec_timeout: u64,
     /// 每会话已广播到的事件高水位（`session_id -> seq`）；用于增量广播与 attach 去重。
     last_seq: HashMap<String, u64>,
-    /// 每会话 DSR 扫描尾缓冲（SSH 输出可能跨 chunk 拆分 `ESC[6n`）。
+    /// 每会话 DSR 扫描尾缓冲（SSH/本地输出可能跨 chunk 拆分 `ESC[6n`）。
     dsr_tail: HashMap<String, Vec<u8>>,
+    /// 每会话 Web 终端最近活动时间（轮询/输入）；用于判断 xterm 是否附着应答 DSR。
+    web_activity: HashMap<String, Instant>,
+    /// 每会话当前输入 lease owner（服务侧镜像，供 DSR 应答条件判定）。
+    lease_owners: HashMap<String, String>,
     /// service 配置目录；受管 spawn 据此注入 `TERMX_CONFIG_DIR`。
     config_dir: PathBuf,
     /// 自定义 token 文件绝对路径；`Some` 时注入 `TERMX_TOKEN_FILE`。
@@ -196,6 +204,8 @@ impl Shared {
             exec_timeout,
             last_seq: HashMap::new(),
             dsr_tail: HashMap::new(),
+            web_activity: HashMap::new(),
+            lease_owners: HashMap::new(),
             config_dir,
             token_file,
         }
@@ -611,9 +621,11 @@ pub(crate) fn web_read(
     cursor: u64,
     params: &ReadParams,
 ) -> Result<ReadResult, RpcError> {
-    let state = lock_shared(shared);
+    let mut state = lock_shared(shared);
     let id = resolve_target(&state.tree, target)?;
-    Ok(state.tree.read(&id, cursor, params)?)
+    let result = state.tree.read(&id, cursor, params)?;
+    state.web_activity.insert(id, Instant::now());
+    Ok(result)
 }
 
 /// Web `POST /api/claim`：固定 owner，不 force 抢占。
@@ -625,6 +637,8 @@ pub(crate) fn web_claim(
     let mut state = lock_shared(shared);
     let id = resolve_target(&state.tree, target)?;
     let result = state.tree.claim(&id, owner, false)?;
+    state.lease_owners.insert(id.clone(), owner.to_string());
+    state.web_activity.insert(id.clone(), Instant::now());
     broadcast_pending(&mut state, &id);
     Ok(result)
 }
@@ -642,6 +656,7 @@ pub(crate) fn web_send(
         let id = resolve_target(&state.tree, target)?;
         state.tree.send(&id, owner, None, Some(text), enter)?;
         let tty = state.tree.status(&id)?.tty;
+        state.web_activity.insert(id.clone(), Instant::now());
         (id, tty)
     };
     let mut bytes = text.as_bytes().to_vec();
@@ -769,6 +784,9 @@ pub(crate) fn web_terminate(
         state.tree.terminate(&id, subtree)?;
         for terminated in &ids {
             state.handles.remove(terminated);
+            state.lease_owners.remove(terminated);
+            state.web_activity.remove(terminated);
+            state.dsr_tail.remove(terminated);
             if let Some(resources) = state.managed.remove(terminated) {
                 resources.shutdown();
             }
@@ -1605,6 +1623,9 @@ impl Conn {
                 );
                 state.tree.remove(&id);
                 state.subscribers.remove(&id);
+                state.lease_owners.remove(&id);
+                state.web_activity.remove(&id);
+                state.dsr_tail.remove(&id);
                 return Err(RpcError::proc(error));
             }
         };
@@ -1741,6 +1762,7 @@ impl Conn {
             let result = state
                 .tree
                 .claim(&id, &self.conn_id, params.force.unwrap_or(false))?;
+            state.lease_owners.insert(id.clone(), self.conn_id.clone());
             broadcast_pending(&mut state, &id);
             result
         };
@@ -1753,6 +1775,9 @@ impl Conn {
             let mut state = lock_shared(&self.shared);
             let id = state.tree.resolve(&params.target)?;
             let result = state.tree.release(&id, &self.conn_id)?;
+            if state.lease_owners.get(&id).is_some_and(|owner| owner == &self.conn_id) {
+                state.lease_owners.remove(&id);
+            }
             broadcast_pending(&mut state, &id);
             result
         };
@@ -1991,6 +2016,9 @@ impl Conn {
             state.tree.terminate(&id, subtree)?;
             for terminated in &ids {
                 state.handles.remove(terminated);
+                state.lease_owners.remove(terminated);
+                state.web_activity.remove(terminated);
+                state.dsr_tail.remove(terminated);
                 if let Some(resources) = state.managed.remove(terminated) {
                     resources.shutdown();
                 }
@@ -2015,9 +2043,15 @@ impl Conn {
                     tree,
                     last_seq,
                     managed,
+                    lease_owners,
+                    web_activity,
+                    dsr_tail,
                     ..
                 } = &mut *state;
                 last_seq.retain(|id, _| tree.status(id).is_ok());
+                lease_owners.retain(|id, _| tree.status(id).is_ok());
+                web_activity.retain(|id, _| tree.status(id).is_ok());
+                dsr_tail.retain(|id, _| tree.status(id).is_ok());
                 let stale: Vec<String> = managed
                     .keys()
                     .filter(|id| tree.status(id).is_err())
@@ -2071,6 +2105,9 @@ impl Conn {
             .collect();
         for id in ids {
             if state.tree.release(&id, &self.conn_id).is_ok() {
+                if state.lease_owners.get(&id).is_some_and(|owner| owner == &self.conn_id) {
+                    state.lease_owners.remove(&id);
+                }
                 broadcast_pending(&mut state, &id);
             }
         }
@@ -2632,6 +2669,9 @@ fn wait_run(
         } else {
             state.tree.remove(&id);
             state.subscribers.remove(&id);
+            state.lease_owners.remove(&id);
+            state.web_activity.remove(&id);
+            state.dsr_tail.remove(&id);
             None
         }
     };
@@ -2882,21 +2922,14 @@ fn apply_event(shared: &SharedState, id: &str, event: ProcEvent) -> bool {
     let now = now_rfc3339();
     let terminal = matches!(event, ProcEvent::Exited(_) | ProcEvent::Signaled(_));
     let mut state = lock_shared(shared);
-    let mut needs_dsr_reply = false;
+    let mut dsr_count = 0usize;
     let applied = match event {
         ProcEvent::Output { data, .. } => {
-            // Linux patched pwsh 启动时会发 DSR（ESC[6n）并等终端应答；
-            // 无 attach 的 SSH 会话必须由 service 代答，否则提示符/命令卡住。
-            // 序列可能跨 Output chunk，保留最近 3 字节再拼接判断。
-            let mut scan = state.dsr_tail.remove(id).unwrap_or_default();
-            let keep = scan.len().saturating_sub(3);
-            if keep > 0 {
-                scan.drain(..keep);
-            }
-            scan.extend_from_slice(&data);
-            needs_dsr_reply = scan.windows(4).any(|window| window == b"\x1b[6n");
-            let tail_start = scan.len().saturating_sub(3);
-            state.dsr_tail.insert(id.to_string(), scan[tail_start..].to_vec());
+            // Linux patched pwsh 会发 DSR（ESC[6n）并等终端应答；序列可能跨
+            // Output chunk，保留最近 3 字节 tail，统计本次新出现的查询次数。
+            let mut tail = state.dsr_tail.remove(id).unwrap_or_default();
+            dsr_count = count_dsr_queries(&mut tail, &data);
+            state.dsr_tail.insert(id.to_string(), tail);
             // 只有真正写入 transcript 的 `Output` 才计入已应用序号；`S`
             // 屏障据此判定对应输出已 apply，而不只是进了 ProcEvent 队列。
             if state.tree.managed_append_pty(id, &data).is_ok() {
@@ -2932,7 +2965,22 @@ fn apply_event(shared: &SharedState, id: &str, event: ProcEvent) -> bool {
     if applied.is_ok() {
         broadcast_pending(&mut state, id);
     }
-    let dsr_handle = needs_dsr_reply
+    let dsr_flags = (dsr_count > 0).then(|| {
+        let lease_owner = state.lease_owners.get(id).cloned();
+        let attached_owner = lease_owner.clone().filter(|owner| {
+            state
+                .subscribers
+                .get(id)
+                .is_some_and(|subscribers| subscribers.contains_key(owner))
+        });
+        let web_attached = lease_owner.as_deref() == Some(WEB_OWNER)
+            && state
+                .web_activity
+                .get(id)
+                .is_some_and(|active_at| active_at.elapsed() < WEB_ATTACH_ACTIVE_TTL);
+        (lease_owner, attached_owner, web_attached)
+    });
+    let dsr_handle = (dsr_count > 0)
         .then(|| state.handles.get(id).map(Arc::clone))
         .flatten();
     if terminal {
@@ -2946,11 +2994,68 @@ fn apply_event(shared: &SharedState, id: &str, event: ProcEvent) -> bool {
         let mut handle = handle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if handle.is_ssh() {
-            let _ = handle.write(b"\x1b[1;1R");
+        let reply = dsr_flags.is_some_and(|(lease_owner, attached_owner, web_attached)| {
+            should_reply_dsr(
+                handle.is_ssh(),
+                lease_owner.as_deref(),
+                |owner| attached_owner.as_deref() == Some(owner),
+                web_attached,
+            )
+        });
+        if reply {
+            for _ in 0..dsr_count {
+                let _ = handle.write(b"\x1b[1;1R");
+            }
         }
     }
     terminal
+}
+
+/// 统计本次 Output chunk 新出现的 DSR 查询次数（跨 chunk tail 不重复计数）。
+///
+/// `tail` 保留最近 3 字节（`ESC[6n` 长度 4 减 1），仅保留跨 chunk 的前缀；
+/// 返回 `tail + data` 中完整匹配数，并把 `tail` 更新为拼接后的最后 3 字节。
+fn count_dsr_queries(tail: &mut Vec<u8>, data: &[u8]) -> usize {
+    let keep = tail.len().saturating_sub(3);
+    if keep > 0 {
+        tail.drain(..keep);
+    }
+    tail.extend_from_slice(data);
+    let count = tail
+        .windows(4)
+        .filter(|window| *window == b"\x1b[6n")
+        .count();
+    let tail_start = tail.len().saturating_sub(3);
+    if tail_start > 0 {
+        tail.drain(..tail_start);
+    }
+    count
+}
+
+/// 判断 service 是否应代答终端 DSR（`ESC[6n` → `ESC[1;1R`）。
+///
+/// - SSH 会话恒代答（保持既有行为；helper 侧无本地终端应答方）。
+/// - 本地会话：Web xterm 近期有轮询/输入活动且 lease owner 为 `web` 时不代答
+///   （xterm.js 自行应答）；只有 `lease_owner` 本身同时订阅了 `session.attach`
+///   （同一连接既订阅又持 lease）才视为可应答附着终端并抑制代答；仅观察者或
+///   其它连接持有 lease 均不抑制。
+fn should_reply_dsr<F>(
+    is_ssh: bool,
+    lease_owner: Option<&str>,
+    is_subscribed: F,
+    web_attached: bool,
+) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    if is_ssh {
+        return true;
+    }
+    if web_attached {
+        return false;
+    }
+    let attached_responder = lease_owner.is_some_and(is_subscribed);
+    !attached_responder
 }
 
 /// 广播该会话自上次高水位以来的全部事件，并把高水位推进到最后一条。
@@ -3068,7 +3173,7 @@ mod remote_shell_event_tests {
         sync::{Arc, Mutex},
     };
 
-    use super::{Shared, apply_event, exec_timeout_result};
+    use super::{Shared, apply_event, count_dsr_queries, exec_timeout_result, should_reply_dsr};
     use termx_core::now_rfc3339;
     use termx_proc::ProcEvent;
     use termx_protocol::{
@@ -3127,6 +3232,68 @@ mod remote_shell_event_tests {
         assert_eq!(pending.incomplete, None);
         assert_eq!(pending.interactive, None);
         assert!(pending.timed_out);
+    }
+
+    /// DSR 代答策略：SSH 恒代答；本地只有同一连接同时 attach 订阅 + 持有 lease，
+    /// 或 Web owner=web 且活动 <5s 时才抑制代答；仅观察者/其它连接 lease 不抑制。
+    #[test]
+    fn dsr_reply_policy_covers_owner_identity_web_and_ssh() {
+        let subscribers = ["conn-a"];
+        let is_subscribed = |owner: &str| subscribers.contains(&owner);
+
+        assert!(should_reply_dsr(true, Some("conn-a"), is_subscribed, true));
+        assert!(should_reply_dsr(true, None, is_subscribed, false));
+        assert!(
+            should_reply_dsr(false, None, is_subscribed, false),
+            "本地无 lease 时应代答"
+        );
+        assert!(
+            !should_reply_dsr(false, Some("conn-a"), is_subscribed, false),
+            "同一连接 conn-a 既订阅又持 lease 时应抑制代答"
+        );
+        assert!(
+            should_reply_dsr(false, Some("conn-b"), is_subscribed, false),
+            "仅 conn-a 订阅、conn-b 持 lease 时不得抑制代答"
+        );
+        let other_observer = |owner: &str| owner == "conn-a";
+        assert!(
+            should_reply_dsr(false, Some("conn-b"), other_observer, false),
+            "订阅者与 lease owner 不同连接时不得抑制代答"
+        );
+        assert!(
+            should_reply_dsr(false, Some("conn-b"), |_| false, false),
+            "无订阅的输入方不得抑制代答"
+        );
+        assert!(
+            !should_reply_dsr(false, Some("web"), |_| false, true),
+            "Web owner=web 且活动时应避免双答"
+        );
+    }
+
+    /// DSR 计数：单 chunk 多个查询、跨 chunk tail 拼接均不重复计数。
+    #[test]
+    fn dsr_query_count_handles_multiple_and_split_chunks() {
+        let mut tail = Vec::new();
+        assert_eq!(count_dsr_queries(&mut tail, b"\x1b[6n"), 1);
+        assert_eq!(tail, b"\x1b[6n"[1..]);
+        assert_eq!(count_dsr_queries(&mut tail, b""), 0);
+
+        let mut tail = Vec::new();
+        assert_eq!(count_dsr_queries(&mut tail, b"pre\x1b[6"), 0);
+        assert_eq!(tail, b"\x1b[6");
+        assert_eq!(count_dsr_queries(&mut tail, b"npost"), 1);
+        assert_eq!(count_dsr_queries(&mut tail, b""), 0);
+
+        let mut tail = Vec::new();
+        assert_eq!(
+            count_dsr_queries(&mut tail, b"\x1b[6n-a-\x1b[6n-b-\x1b[6"),
+            2
+        );
+        assert_eq!(count_dsr_queries(&mut tail, b"n"), 1);
+
+        let mut tail = Vec::new();
+        assert_eq!(count_dsr_queries(&mut tail, b"\x1b[6n\x1b[6n"), 2);
+        assert_eq!(count_dsr_queries(&mut tail, b""), 0);
     }
 
     /// 远端 `ProcEvent::ShellEvent` 路径同样按写者状态标 incomplete 并发警告。
