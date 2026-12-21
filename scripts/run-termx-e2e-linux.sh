@@ -3,16 +3,18 @@
 # service → 跑 node e2e → 只停本入口启动的 service。
 #
 # 用法：
-#   bash scripts/run-termx-e2e-linux.sh [--suite payload|read-last|incomplete|writer-probe|all]
+#   bash scripts/run-termx-e2e-linux.sh [--suite payload|read-last|incomplete|writer-probe|start-process|all]
 #     [--port <n>] [--target-dir <dir>] [--runtime-source <dir>]
 #     [--cargo-target-dir <dir>] [--skip-build]
 # 环境变量：TERMX_E2E_SKIP_BUILD=1 / TERMX_E2E_PORT / TERMX_E2E_TARGET_DIR /
 #   TERMX_E2E_RUNTIME_SOURCE / TERMX_E2E_CARGO_TARGET_DIR / TERMX_E2E_BASE
-# 默认：--suite all 跑 payload/read-last/incomplete/writer-probe；port=0（由系统分配并写入
+# 默认：--suite all 跑 payload/read-last/incomplete/writer-probe/start-process；port=0（由系统分配并写入
 #   <config>/port）；cargo target 在 WSL 原生目录 ~/.cache/termx-target-linux，构建后把
 #   termx-service/termx-relay 复制到 <target-dir>/debug/（默认 .tmp/target-linux/debug/）；
 #   每套件独立 config/log 在 .tmp/scratch/termx-e2e-linux/run-<pid>/<suite>/（避免并发/碰 Windows e2e 产物）。
-# runtime catalog 缺省 .tmp/termx-pwsh-linux-int（含 index.json + termx-pwsh/，platform=linux）。
+# runtime catalog 缺省 .tmp/termx-pwsh-linux-int（含 index.json + termx-pwsh/，platform=linux）：
+#   必须来自 Linux publish（host 含 Start-Process 矩阵改写），不能混入 Windows 交叉构建的
+#   Microsoft.PowerShell.Commands.Management.dll（否则 Start-Process 报 LoadUserProfile/平台不支持）。
 # 不修改共享 .tmp/termx-e2e-runtime，不 kill 非本入口启动的 service。
 set -u
 
@@ -39,7 +41,7 @@ E2E_BASE="${TERMX_E2E_BASE:-$ROOT/.tmp/scratch/termx-e2e-linux/run-$$}"
 usage() {
   cat <<'EOF'
 用法: bash scripts/run-termx-e2e-linux.sh [选项]
-  --suite <payload|read-last|incomplete|writer-probe|all>  套件（缺省 all）
+  --suite <payload|read-last|incomplete|writer-probe|start-process|all>  套件（缺省 all）
   --port <n>                  service 端口（缺省 0，由系统分配并写 port 文件）
   --target-dir <dir>          service/relay 二进制目录（缺省 .tmp/target-linux）
   --runtime-source <dir>      runtime catalog 目录（缺省 .tmp/termx-pwsh-linux-int）
@@ -48,6 +50,9 @@ usage() {
   -h, --help                  打印本帮助
 环境变量：TERMX_E2E_SKIP_BUILD / TERMX_E2E_PORT / TERMX_E2E_TARGET_DIR /
   TERMX_E2E_RUNTIME_SOURCE / TERMX_E2E_CARGO_TARGET_DIR / TERMX_E2E_BASE
+说明：--runtime-source 需来自 Linux publish 且含 Start-Process 矩阵改写（不能混入 Windows 交叉
+  构建的 Microsoft.PowerShell.Commands.Management.dll，否则 Start-Process 报 LoadUserProfile/
+  平台不支持）；--suite all 现已包含 start-process。
 EOF
 }
 
@@ -94,8 +99,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$SUITE" in
-  all) SUITES=(payload read-last incomplete writer-probe) ;;
-  payload|read-last|incomplete|writer-probe) SUITES=("$SUITE") ;;
+  all) SUITES=(payload read-last incomplete writer-probe start-process) ;;
+  payload|read-last|incomplete|writer-probe|start-process) SUITES=("$SUITE") ;;
   *)
     echo "invalid suite: $SUITE" >&2
     exit 2
@@ -108,11 +113,12 @@ suite_script() {
     read-last) echo "read-last-e2e.mjs" ;;
     incomplete) echo "incomplete-e2e.mjs" ;;
     writer-probe) echo "linux-writer-probe-e2e.mjs" ;;
+    start-process) echo "start-process-e2e.mjs" ;;
   esac
 }
 
 if [ ! -f "$RUNTIME_SOURCE/index.json" ]; then
-  echo "missing runtime catalog: $RUNTIME_SOURCE（需含 index.json 与 termx-pwsh/，可用 --runtime-source 覆盖）" >&2
+  echo "missing runtime catalog: $RUNTIME_SOURCE（需来自 Linux publish 且含 index.json 与 termx-pwsh/，不能混入 Windows 交叉构建的 Microsoft.PowerShell.Commands.Management.dll，否则 Start-Process 报 LoadUserProfile/平台不支持；可用 --runtime-source 覆盖）" >&2
   exit 1
 fi
 RUNTIME_SOURCE="$(cd "$RUNTIME_SOURCE" && pwd)"
@@ -214,6 +220,9 @@ for s in "${SUITES[@]}"; do
   fi
   cleanup
   echo "[$s] stopped service; exit=$code"
+  if [ "$code" -ne 0 ] && [ "$s" = "start-process" ]; then
+    echo "[$s] hint: runtime catalog 需来自 Linux publish（不能混入 Windows 交叉构建的 Microsoft.PowerShell.Commands.Management.dll，否则 Start-Process 报 LoadUserProfile/平台不支持）" >&2
+  fi
   if [ "$code" -ne 0 ]; then
     failed+=("$s")
   fi
