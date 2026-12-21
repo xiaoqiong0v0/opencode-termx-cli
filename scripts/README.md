@@ -20,4 +20,4 @@ service 级 e2e 断言脚本，由 `run-termx-e2e.ps1` 驱动（传 `<config-dir
 | `e2e/payload-e2e.mjs` | exec/send 的 `--base64`/`--file` 载荷来源、冲突与编码错误（`node scripts/e2e/payload-e2e.mjs <config-dir>`） | node、插件 dist（先 `npm run build`） |
 | `e2e/read-last-e2e.mjs` | `read --last N` 多命令结果块、泄漏防护、参数校验与 busy 等待上界 | node、插件 dist（先 `npm run build`） |
 | `e2e/incomplete-e2e.mjs` | 混合/纯 O/纯 native 输出时 transcript 的 incomplete 标记语义 | node、插件 dist（先 `npm run build`） |
-| `e2e/start-process-e2e.mjs` | Start-Process 后台隔离参数矩阵：别名/直接调用改写 child、公共参数官方别名、自定义 alias/function 不接管、`-NoNewWindow:$false`、无 `-Wait`/动态开关/复杂语句显式降级、`-PassThru` 降级、单边重定向与 `-WindowStyle` 冲突 | node、插件 dist（先 `npm run build`）、含矩阵改写的 patched `termx-pwsh` runtime catalog |
+| `e2e/start-process-e2e.mjs` | Start-Process 后台隔离参数矩阵：别名/直接调用改写 child、公共参数官方别名、自定义 alias/function 不接管、`-NoNewWindow:$false`、无 `-Wait`/`-Wait:$false` 以 gate 夹具验证后台 child 及稍后输出（父先 done 且不标 `incomplete`、原命令、不发无 `-Wait` 降级警告、父无 marker、child 无 relay 未配置警告，child 可 terminate 且父可用）、动态开关/复杂语句显式降级、`-PassThru`（含有/无 `-Wait`）降级、单边重定向与 `-WindowStyle` 冲突 | node、插件 dist（先 `npm run build`）、含矩阵改写的 patched `termx-pwsh` runtime catalog |

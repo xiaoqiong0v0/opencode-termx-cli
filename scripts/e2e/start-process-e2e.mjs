@@ -1,6 +1,7 @@
 // Start-Process 后台隔离参数矩阵 e2e：对 termx-service + termx-pwsh 验证
 // 内置别名/直接调用的 relay child 改写、公共参数官方别名、自定义 alias/function
-// 不接管、-NoNewWindow:$false、无 -Wait / 动态开关 / 复杂语句显式降级、
+// 不接管、-NoNewWindow:$false、无 -Wait 以 gate 夹具验证后台 child 隔离
+//（父先返回且原命令保持、稍后输出留在 child）、动态开关 / 复杂语句显式降级、
 // PassThru 降级、单边重定向与 -WindowStyle 冲突。
 //
 // 注意：marker 放在临时文件内容里而非命令行，避免终端回显/折行造成假阳性。
@@ -36,6 +37,28 @@ if (!isWindows) {
 }
 const STATIC_WARNING_ZH = "Start-Process语句无法静态隔离";
 const STATIC_WARNING_EN = "Start-Processinvocationcannotbeisolatedstatically";
+const NO_WAIT_WARNING_ZH = "Start-Process 未带 -Wait 时无法可靠隔离";
+const NO_WAIT_WARNING_EN = "Start-Process without -Wait is not reliably isolated";
+
+/**
+ * 创建 gate 夹具：脚本等待 gate 文件出现后才输出 marker。
+ * command 行只包含脚本路径（含唯一 id），marker 只存在脚本内容里。
+ */
+function gateFixture(label) {
+  fixtureSeq += 1;
+  const id = `${stamp}-${label}-${fixtureSeq}`;
+  const marker = `SP_${label.toUpperCase()}_${stamp}_${fixtureSeq}`;
+  const script = path.join(configDir, `gate-${id}.cmd`);
+  const gate = path.join(configDir, `gate-${id}.go`);
+  fs.rmSync(gate, { force: true });
+  fs.writeFileSync(
+    script,
+    `@echo off\r\n:wait\r\nif exist "${gate}" goto done\r\nping -n 2 127.0.0.1 >nul\r\ngoto wait\r\n:done\r\necho ${marker}\r\n`,
+    "utf8",
+  );
+  tempFiles.push(script, gate);
+  return { id, marker, script, gate };
+}
 
 /** 轮询直到判定成立；超时抛出带最后值的错误，不依赖固定 sleep。 */
 async function waitUntil(fn, done, label, timeoutMs = 25_000) {
@@ -211,22 +234,135 @@ async function waitChildOutput(sessionId, marker) {
   );
 }
 
-/** 等待父输出出现指定警告（精确空白归一优先，折行重复字符兜底）。 */
+/** 文本是否包含期望片段（精确空白归一优先，折行重复字符兜底）。 */
+function textIncludesPart(text, part) {
+  if (typeof text !== "string") return false;
+  const expected = compactTerminalText(part);
+  const compact = compactTerminalText(text);
+  const collapsed = collapseRepeatedChars(compact);
+  return compact.includes(expected) || collapsed.includes(collapseRepeatedChars(expected));
+}
+
+/** 文本是否包含全部期望片段。 */
+function textIncludesParts(text, parts) {
+  return parts.every((part) => textIncludesPart(text, part));
+}
+
+/** 等待输出出现指定警告（精确空白归一优先，折行重复字符兜底）。 */
 async function waitParentWarning(hostName, parts, label) {
-  const expected = parts.map((part) => compactTerminalText(part));
-  await waitUntil(
-    () => readText(hostName),
-    (text) => {
-      if (typeof text !== "string") return false;
-      const compact = compactTerminalText(text);
-      const collapsed = collapseRepeatedChars(compact);
-      return expected.every(
-        (part) =>
-          compact.includes(part) || collapsed.includes(collapseRepeatedChars(part)),
-      );
-    },
-    label,
+  await waitUntil(() => readText(hostName), (text) => textIncludesParts(text, parts), label);
+}
+
+/** 断言父输出没有出现任一指定警告片段（逐片段检查，不要求全部齐全）。 */
+async function assertNoParentWarning(hostName, parts, label) {
+  const text = await readText(hostName);
+  const hit = parts.find((part) => textIncludesPart(text, part));
+  assert.ok(
+    !hit,
+    `${label}: unexpected warning ${JSON.stringify(hit)} in parent output: ${JSON.stringify(String(text).slice(-500))}`,
   );
+}
+
+/** 断言 child 输出不含“relay 未配置”警告（内层非交互重放不应进入改写）。 */
+function assertChildNoRelayMissingWarning(childText, label) {
+  for (const part of ["relay 未配置", "relay is not configured"]) {
+    assert.ok(
+      !textIncludesPart(childText, part),
+      `${label}: unexpected child relay-missing warning ${JSON.stringify(part)}: ${JSON.stringify(String(childText).slice(-500))}`,
+    );
+  }
+}
+
+/** 会话状态是否已终态。 */
+function isTerminalState(state) {
+  return state === "exited" || state === "interrupted" || state === "error";
+}
+
+/** 等待 child 会话进入终态（或已被清理）。 */
+async function waitChildTerminal(childId) {
+  await waitUntil(
+    async () => {
+      const list = await getTree();
+      const session = list.find((item) => item.session_id === childId);
+      return session ? session.state : "gone";
+    },
+    (state) => state === "gone" || isTerminalState(state),
+    `child ${childId} terminal`,
+  );
+}
+
+/**
+ * 无 -Wait 的继承形式：父立即 done 且原命令保持、不标 incomplete、无旧警告、
+ * 父无 marker；child 已出现且未终态；放行 gate 后 child 输出 marker 并终态，
+ * 父仍无 marker。
+ */
+async function assertBackgroundIsolation(hostName, hostSid, line, fx, label) {
+  const before = await childIds(hostSid);
+  await sendLine(hostName, line);
+  const record = await waitRecord(hostName, fx.id);
+  assert.equal(
+    record.incomplete,
+    false,
+    `${label} record must not be incomplete: ${JSON.stringify(record)}`,
+  );
+  assert.ok(
+    (record.command || "").includes("Start-Process cmd"),
+    `history must keep original text: ${record.command}`,
+  );
+  assert.ok(!(record.command || "").includes("termx-relay"), "history must not contain relay command");
+
+  const child = await waitNewChild(hostSid, before);
+  const fresh = (await getTree()).find((item) => item.session_id === child.session_id);
+  assert.ok(fresh, `${label} child session disappeared before gate release`);
+  assert.ok(
+    !isTerminalState(fresh.state),
+    `${label} child must still be running while parent is done: ${JSON.stringify(fresh)}`,
+  );
+  const childEarly = await readText(child.session_id);
+  assert.ok(
+    !childEarly.includes(fx.marker),
+    `${label} child must not emit marker before gate release: ${JSON.stringify(childEarly.slice(-300))}`,
+  );
+
+  await waitHostReady(hostName);
+  await assertNoParentWarning(
+    hostName,
+    [NO_WAIT_WARNING_ZH, NO_WAIT_WARNING_EN],
+    `${label} old no-Wait warning`,
+  );
+  assert.ok(
+    !(record.output || "").includes(fx.marker),
+    `${label} marker leaked into parent transcript record: ${JSON.stringify(record.output)}`,
+  );
+  assert.ok(
+    !(await readText(hostName)).includes(fx.marker),
+    `${label} marker leaked into parent output before gate release`,
+  );
+
+  fs.writeFileSync(fx.gate, "go\r\n", "utf8");
+  await waitChildOutput(child.session_id, fx.marker);
+  await waitChildTerminal(child.session_id);
+  const childFinal = await readText(child.session_id);
+  assert.ok(childFinal.includes(fx.marker), `${label} child final output missing marker: ${JSON.stringify(childFinal.slice(-300))}`);
+  assertChildNoRelayMissingWarning(childFinal, label);
+
+  const commands = JSON.parse(await run(`transcript -s ${hostName} --json`)).commands || [];
+  const finalRecord = [...commands].reverse().find((item) => (item.command || "").includes(fx.id));
+  assert.ok(finalRecord, `${label} final transcript record missing`);
+  assert.equal(
+    finalRecord.incomplete,
+    false,
+    `${label} final record must not be incomplete: ${JSON.stringify(finalRecord)}`,
+  );
+  assert.ok(
+    !(finalRecord.output || "").includes(fx.marker),
+    `${label} marker leaked into parent final record output: ${JSON.stringify(finalRecord.output)}`,
+  );
+  assert.ok(
+    !(await readText(hostName)).includes(fx.marker),
+    `${label} marker leaked into parent output after child finished`,
+  );
+  await waitHostReady(hostName);
 }
 
 /** 断言一条命令改写成 child 会话：marker 只在 child，不在 parent 记录输出。 */
@@ -267,20 +403,6 @@ async function assertStaticDegradation(
   const after = await childIds(hostSid);
   assert.equal(after.size, before.size, `${warningLabel} must not create a child session`);
   await waitHostReady(hostName);
-}
-
-/** 轮询父读取缓冲直到后台输出出现，仅用于清理同步、不作断言。 */
-async function drainParentOutput(hostName, marker, timeoutMs = 10_000) {
-  try {
-    await waitUntil(
-      () => readText(hostName),
-      (text) => typeof text === "string" && text.includes(marker),
-      `drain ${marker}`,
-      timeoutMs,
-    );
-  } catch {
-    // 后台输出可能晚到/跨窗口；此处只避免影响后续用例。
-  }
 }
 
 try {
@@ -415,6 +537,32 @@ try {
     );
   });
 
+  await check("-NoNewWindow -PassThru without -Wait degrades with PassThru warning only (no child)", async () => {
+    const fx = markerFixture("passthru-nowait");
+    const before = await childIds(hostSid);
+    await sendLine(
+      name,
+      `Start-Process cmd -ArgumentList '/c rem "${fx.file}"' -NoNewWindow -PassThru`,
+    );
+    const record = await waitRecord(name, fx.id);
+    assert.equal(record.incomplete, true, `parent record must be marked incomplete: ${JSON.stringify(record)}`);
+    assert.ok((record.command || "").includes("Start-Process"), `history must keep original text: ${record.command}`);
+    assert.ok(!(record.command || "").includes("termx-relay"), "history must not contain relay command");
+    await waitParentWarning(
+      name,
+      ["-NoNewWindow -PassThru 无法隔离", "is not isolated"],
+      "PassThru bilingual warning",
+    );
+    await assertNoParentWarning(
+      name,
+      [NO_WAIT_WARNING_ZH, NO_WAIT_WARNING_EN],
+      "PassThru without -Wait must only emit PassThru warning",
+    );
+    const after = await childIds(hostSid);
+    assert.equal(after.size, before.size, "PassThru degradation must not create a child session");
+    await waitHostReady(name);
+  });
+
   await check("-NoNewWindow -PassThru keeps in-place explicit degradation", async () => {
     const fx = markerFixture("passthru");
     const before = await childIds(hostSid);
@@ -436,26 +584,15 @@ try {
     await waitHostReady(name);
   });
 
-  await check("Start-Process without -Wait stays in place with explicit degradation", async () => {
-    const fx = markerFixture("nowait");
-    const before = await childIds(hostSid);
-    await sendLine(
+  await check("Start-Process without -Wait runs isolated background child and keeps later output", async () => {
+    const fx = gateFixture("nowait");
+    await assertBackgroundIsolation(
       name,
-      `Start-Process cmd -ArgumentList '/c ping -n 2 127.0.0.1 >nul & type "${fx.file}"' -NoNewWindow`,
+      hostSid,
+      `Start-Process cmd -ArgumentList '/c "${fx.script}"' -NoNewWindow`,
+      fx,
+      "no-Wait",
     );
-    const record = await waitRecord(name, fx.id);
-    assert.equal(record.incomplete, true, `no-Wait record must be incomplete: ${JSON.stringify(record)}`);
-    assert.ok((record.command || "").includes("Start-Process"), `history must keep original text: ${record.command}`);
-    assert.ok(!(record.command || "").includes("termx-relay"), "history must not contain relay command");
-    await waitParentWarning(
-      name,
-      ["Start-Process 未带 -Wait 时无法可靠隔离", "Start-Process without -Wait is not reliably isolated"],
-      "no-Wait bilingual warning in parent output",
-    );
-    const after = await childIds(hostSid);
-    assert.equal(after.size, before.size, "Start-Process without -Wait must not create a child session");
-    await drainParentOutput(name, fx.marker);
-    await waitHostReady(name);
   });
 
   await check("splatting degrades explicitly (no child)", async () => {
@@ -536,19 +673,36 @@ try {
     await waitHostReady(name);
   });
 
-  await check("-Wait:$false keeps plain no-Wait degradation without child", async () => {
-    const fx = markerFixture("waitfalse");
+  await check("-Wait:$false runs isolated background child with forced Wait replay", async () => {
+    const fx = gateFixture("waitfalse");
+    await assertBackgroundIsolation(
+      name,
+      hostSid,
+      `Start-Process cmd -ArgumentList '/c "${fx.script}"' -NoNewWindow -Wait:$false`,
+      fx,
+      "-Wait:$false",
+    );
+  });
+
+  await check("terminating background child leaves parent usable", async () => {
+    const fx = gateFixture("bgterm");
     const before = await childIds(hostSid);
     await sendLine(
       name,
-      `Start-Process cmd -ArgumentList '/c rem "${fx.file}"' -NoNewWindow -Wait:$false`,
+      `Start-Process cmd -ArgumentList '/c "${fx.script}"' -NoNewWindow`,
     );
     const record = await waitRecord(name, fx.id);
-    assert.equal(record.incomplete, true, `-Wait:$false record must be incomplete: ${JSON.stringify(record)}`);
-    assert.ok((record.command || "").includes("Start-Process"), "history must keep original text");
-    assert.ok(!(record.command || "").includes("termx-relay"), "history must not contain relay command");
-    const after = await childIds(hostSid);
-    assert.equal(after.size, before.size, "-Wait:$false must not create a child session");
+    assert.equal(record.incomplete, false, `record must not be incomplete: ${JSON.stringify(record)}`);
+    const child = await waitNewChild(hostSid, before);
+    await waitHostReady(name);
+    const terminated = await run(`terminate -s ${child.session_id} --subtree`);
+    const termResult = JSON.parse(terminated);
+    assert.equal(termResult.ok, true, `terminate must succeed: ${terminated}`);
+    await waitChildTerminal(child.session_id);
+    await waitHostReady(name);
+    const marker = `SP_AFTER_TERM_${stamp}`;
+    await sendLine(name, `Write-Output '${marker}'`);
+    await waitRecord(name, marker);
     await waitHostReady(name);
   });
 

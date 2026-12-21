@@ -8,7 +8,12 @@
 //! detach 模式只保留控制连接与事件连接：不启用 raw mode、不建输入连接、
 //! 不 claim、不读 stdin、不把 `Output` 写 stdout；仍等终态事件返回真实退出码。
 //!
-//! relay 不解析命令文本、不判断命令边界；生命周期只由 child 的终态事件决定。
+//! background 模式只保留控制连接：不启用 raw mode，`session.create` 成功并
+//! 输出创建警告后立即返回 0；不建事件/输入连接、不 claim、不读 stdin、
+//! 不 supervise，child 由 service 独立持有。
+//!
+//! relay 不解析命令文本、不判断命令边界；非 background 模式生命周期由 child 的
+//! 终态事件决定，background 在创建完成即结束。
 
 use std::{
     collections::BTreeMap,
@@ -118,9 +123,10 @@ enum InputMessage {
 /// 解析后的参数进入 relay 主流程，返回进程退出码。
 pub async fn run(args: RelayArgs) -> Result<i32, RelayError> {
     let detach = args.detach;
-    // 非 detach 尽早进入 raw mode：避免连接/建会话期间的输入被终端行缓冲与回显；
-    // detach 不接管终端，即使 stdin 是 TTY 也不启用 raw mode、不读 stdin。
-    let raw = if detach {
+    let no_terminal = detach || args.background;
+    // 非 detach/background 尽早进入 raw mode：避免连接/建会话期间的输入被终端行缓冲与回显；
+    // detach/background 不接管终端，即使 stdin 是 TTY 也不启用 raw mode、不读 stdin。
+    let raw = if no_terminal {
         RawModeGuard::disabled()
     } else {
         RawModeGuard::enable()?
@@ -162,6 +168,11 @@ pub async fn run(args: RelayArgs) -> Result<i32, RelayError> {
     create.validate().map_err(RelayError::Config)?;
     let created = control.create(create).await?;
     report_create_warnings(&created.warnings);
+    // background 在 create 同步响应后立即返回：child 由 service 独立持有，
+    // 后续 depth/resource 警告事件不转发到父会话。
+    if args.background {
+        return Ok(0);
+    }
     let target = session_ref(&created.session.session_id);
 
     let mut event_client = match CurrentClient::connect(config.clone()).await {

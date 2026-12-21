@@ -44,8 +44,11 @@ pub struct Cli {
     #[arg(long, value_name = "DIR")]
     cwd: Option<PathBuf>,
     /// 后台 detach 模式：不接管终端、不转发输出，只等终态退出码。
-    #[arg(long)]
+    #[arg(long, conflicts_with = "background")]
     detach: bool,
+    /// 后台创建模式：创建 child 会话并输出创建警告后立即返回 0，不接管终端、不等待 child。
+    #[arg(long)]
+    background: bool,
     /// 要执行的程序及其参数（`--` 之后原样传递，不追加换行）。
     #[arg(
         value_name = "PROGRAM",
@@ -71,7 +74,10 @@ pub struct RelayArgs {
     /// 子程序工作目录。
     pub cwd: PathBuf,
     /// 后台 detach 模式：不启用 raw mode、不建输入连接、不转发 `Output`。
+    /// 与 `background` 互斥。
     pub detach: bool,
+    /// 后台创建模式：创建 child 后立即成功返回，不建事件/输入连接、不 supervise。
+    pub background: bool,
     /// 当次解除资源硬上限。
     pub allow_resource: bool,
     /// 可执行程序。
@@ -135,6 +141,7 @@ impl Cli {
             name: self.name,
             cwd,
             detach: self.detach,
+            background: self.background,
             allow_resource: self.allow_resource,
             program,
             args,
@@ -180,6 +187,7 @@ mod tests {
             name: Some("child".to_string()),
             cwd: Some(PathBuf::from("work")),
             detach: false,
+            background: false,
             allow_resource: false,
             program: vec![OsString::from("sh"), OsString::from("-c")],
         };
@@ -219,5 +227,41 @@ mod tests {
         let args = cli.resolve().expect("应解析成功");
         assert_eq!(args.program, "sh");
         assert_eq!(args.args, vec!["-c".to_string(), "exit 7".to_string()]);
+    }
+
+    /// `--background` 解析为后台创建模式。
+    #[test]
+    fn background_flag_resolves() {
+        let cli = Cli::try_parse_from([
+            "termx-relay",
+            "--config-dir",
+            "cfg",
+            "--parent",
+            "p",
+            "--background",
+            "--",
+            "sh",
+        ])
+        .expect("应解析成功");
+        let args = cli.resolve().expect("应解析成功");
+        assert!(args.background);
+        assert!(!args.detach);
+    }
+
+    /// `--background` 与 `--detach` 互斥：同时传入直接拒绝解析。
+    #[test]
+    fn background_conflicts_with_detach() {
+        let parsed = Cli::try_parse_from([
+            "termx-relay",
+            "--config-dir",
+            "cfg",
+            "--parent",
+            "p",
+            "--background",
+            "--detach",
+            "--",
+            "sh",
+        ]);
+        assert!(parsed.is_err(), "--background 与 --detach 必须互斥");
     }
 }
