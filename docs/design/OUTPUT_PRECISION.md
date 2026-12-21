@@ -42,6 +42,7 @@
 
 - 来源字面量随协议实现一并确定；现有实现中的 `shell_integration` 对应「事件来源」（`O`/`C`/`D`）。本文件只约定语义与矩阵，不冻结字段名。
 - 「精确」不等于「完整」：单条截断（64 KiB 上限）与宿主队列丢弃仍会标 `incomplete`，来源仍精确。
+- 有 `O` 时宿主自己的 console 输出镜像、滞后 prompt 与输入回显属于 host-owned 文本：剥 ANSI/控制字符并忽略空白后做**整体序列精确覆盖**（剩余 PTY 可见文本必须等于 `O` 输出/prompt/精确回显的某个顺序拼接；每个参考最多用一次，不做逐行子串匹配），只有未覆盖的 native 段才标 `incomplete=true`；`pty_truncated`/`pty_invalid` 直接标 `incomplete=true`。不能仅凭 `C..D` 窗口 PTY 非空判定 mixed（ConPTY 输出与带外事件是两条异步通道，镜像/回显/事件到达顺序不保证）。
 
 ## 3. 同步协议
 
@@ -55,6 +56,7 @@
 
 - **`C` 前**：host 等输入行被接受、回显完成后发 `sync`；service 在 `sync_ack` 前把 PTY 里已到的 prompt/回显排空（不进命令窗口）。ack 后 host 才发 `C`，service 在 `C` 后记录 `C_cursor`。
 - **`D` 前**：子进程退出、输出 flush 后 host 发 `sync`；service 在 `sync_ack` 前排空命令输出（确保「命令输出已全部可读」），记录 `D_cursor`；ack 后 host 发 `D` 并写下一个 prompt。
+- **跨通道乱序**：Windows ConPTY 的输出渲染是异步的，`sync` 屏障只能排空已可读的 PTY 字节，不能保证刚刚写入 console 的字节已在管道中；带外事件与 PTY 字节是两个独立通道，service 观察顺序可能早于/晚于 host 写入顺序。因此：`C..D` 的 host-owned 字节按 `O`/prompt/精确回显做整体序列覆盖排除；`D..A` 在新 host 用 `A` 上报 prompt 排除先到 prompt 字节（旧 host/超长 prompt 无 `A.command` 时清空该窗口、不按旧 prompt 归因）；`A..B` prompt 窗口字节不做文本归因，活跃写者由 `B` 的 OS 探测判定，并与 `B..I` 过渡窗一起在 `I` 清空；无 `I` 的 `B..C` 窗口在 `C` 用精确整体覆盖结算；`I..C` 输入阶段字节在 `C` 清空。覆盖参考只用事件上报/捕获的 host-owned 文本，不解析屏幕或提示符。不使用 sleep/固定窗口或屏幕文本猜测。
 - 两侧 drain 都是**有界**的：drain 期内不得无限等待；超时进入 §9 的降级路径，不得当作已排空。
 - 记录语义：`D` 到达时若 `C_cursor`/`D_cursor` 缺失（屏障失败或超时），该命令不得声明 `pty_window` 精确，按 §6 标记。
 - 屏障只影响**该会话**的事件顺序与游标记录，不阻塞其他会话。
@@ -70,9 +72,9 @@
 
 | 场景 | 采用来源 | 精确标记 |
 |---|---|---|
-| 有 `O` 事件覆盖命令输出 | `O` | 精确，`incomplete` 仅在截断/丢弃时置位 |
+| 有 `O` 事件覆盖命令输出 | `O` | 精确，`incomplete` 仅在截断/丢弃/PTY 缓存截断或非法时置位；PTY 中 host 自身镜像/精确回显/prompt 不计为 mixed |
 | 无 `O`、纯前台外部命令 | `pty_window` | 窗口精确；前后台混写则 `incomplete` |
-| 混合 host + native（部分 `O`、部分 PTY） | `O` 为主 + `pty_window` 证据 | 标 `incomplete=true`（native 段文本可能缺失），不双写 |
+| 混合 host + native（部分 `O`、部分 PTY） | `O` 为主 + `pty_window` 证据 | 整体序列精确覆盖发现未被 `O`/prompt 覆盖的 native 段才标 `incomplete=true`，不双写 |
 | 无法完成 drain / 命令超时仍在运行 | 已产生部分 | 标 `incomplete=true`，不冒充精确 |
 | 一次性 native 执行 | `session.run` OS pipe | 精确；超限 `truncated` |
 | 后台任务 | 独立 child session | 精确，归属由会话边界决定 |
@@ -104,7 +106,7 @@
 - 判据来自 OS/shell 事实：shell 的 job 生命周期事件、前台进程组（Unix）或 Job Object（Windows）、进程树/句柄事实；命令结束后前台组/Job 仍非空，即存在后台残留写者，必须隔离、终止或显式降级。
 - 父 PTY 不接收**后台任务**的字节；后台 relay 两种模式都不接管 stdin、不建输入连接、不转发 `Output`：`--detach` 等 child 终态返回其退出码；`--background` 在 `session.create` 成功并输出创建警告后立即返回 0（不建事件连接、不 claim、不读 stdin、不 supervise），child 由 service 独立持有。模型经 `session.tree` 查看，用 `read`/`status`/`resources`/`terminate` 管理；`--background` 返回后的异步警告事件不转发到父会话（create 同步警告仍写父 stderr）。受管 child 拥有自己的 transcript。交互式子 shell 是例外：relay 会把显示字节转发到父 PTY，但 child 会话/事件/transcript 仍独立。
 - 无法在启动时隔离的路径（例如前台命令 fork 出继承 PTY 的 daemon）：**必须显式降级或拒绝**，标记为不精确/可能混写，**不做事后过滤**——共享 PTY 下无法按写者拆分字节。
-- 写者检测用 OS 事实而非文本：host 在 `B`/`C`/`D` 帧前探测当前 console 上除自身外的进程（Windows 为 console 进程列表；Linux 读取 `/proc` 各进程的控制终端 `tty_nr`，与 host 控制终端相同且非僵尸/死进程即 `residual`，仅 host 自身为 `clean`，无控制终端、读取/枚举失败或其它 Unix 为 `unknown`），结果经 `pty_writers` 上报；`D..A` 的 PTY 字节在 `A` 到达时立即结算（`I..A` 输入阶段字节在 `A` 清空输入窗口、不归因上一条命令），`A..B` prompt 窗口的活跃写者由 `B` 的探测判定。`residual` 是已发生的后台写者证据（标 `incomplete=true` + `background_output` 警告）；`unknown`/字段缺失是探测降级，不标 `incomplete`，置 `writer_unverified` 并发 `pty_writers_unknown` 警告。
+- 写者检测用 OS 事实而非文本：host 在 `B`/`C`/`D` 帧前探测当前 console 上除自身外的进程（Windows 为 console 进程列表；Linux 读取 `/proc` 各进程的控制终端 `tty_nr`，与 host 控制终端相同且非僵尸/死进程即 `residual`，仅 host 自身为 `clean`，无控制终端、读取/枚举失败或其它 Unix 为 `unknown`），结果经 `pty_writers` 上报；`A..B` prompt 窗口的活跃写者由 `B` 的探测判定，`D..A` 在 `A` 到达时结算（新 host 用 `A` prompt 排除；旧 host/无 prompt 清空不归因），`B..I` 过渡窗与 `I..C` 输入阶段不归因、在 `I`/`C` 清空；无 `I` 的 `B..C` 字节在 `C` 按整体序列精确覆盖结算（覆盖参考仅事件携带/捕获的 host-owned prompt、精确回显与输出镜像；不做逐行子串匹配）；`residual` 是已发生的后台写者证据（标 `incomplete=true` + `background_output` 警告）；`unknown`/字段缺失是探测降级，不标 `incomplete`，置 `writer_unverified` 并发 `pty_writers_unknown` 警告。
 - 不为隔离引入「每进程一个 PTY」；只按会话边界隔离。
 
 ## 9. 失败与降级
@@ -150,7 +152,7 @@
 
 | 阶段 | 内容 |
 |---|---|
-| P0 后台隔离（部分实现） | 识别 `&`/Start-Job/Start-Process/daemon，起独立 child session；无法隔离显式标记；模型可 tree/read/status/terminate。已实现 `Start-Process -NoNewWindow` 及内置 `start`/`saps` 别名改写；`-NoNewWindow -PassThru` 保留原命令但标 `incomplete` 并警告；host 在 `B`/`C`/`D` 上报 `pty_writers`（OS console 进程探测：Windows console 进程列表、Linux `/proc` 控制终端 `tty_nr`，其它 Unix/失败/缺失为 `unknown`），`D..A` PTY 字节在 `A` 立即结算、`I..A` 输入阶段在 `A` 清空不归因、`A..B` 窗口由 `B` 探测，`B..I` 字节在 `I` 到达时结算、无 `I` 的 `B..C` 窗口在 `C` 按字节证据结算（不按文本比较）、`I..C` 输入阶段字节一律清空不结算；`DECCKM_ON` 在 `A..B` prompt 窗口内写出并在 `B` 前经同步排空，`DECCKM_OFF` 在 `I..C` 写出并被清空；`residual` 标 `incomplete=true` 并发 `background_output` 警告，`unknown`/缺失发 `pty_writers_unknown` 警告但不标 `incomplete`；`Start-Process` 隔离矩阵已按实际绑定参数收口：Windows 仅 `-NoNewWindow` 真（官方别名/无歧义前缀/`:$true`）且无 `-WindowStyle`/`-Verb`/`-Credential`/`-RunAs` 时改写，两路输出均重定向不接管也不标降级，单边重定向仍改写；Unix 非排除形式同样接管（排除见 §12）；未带 `-Wait` 改写为后台 child：父行/history 保持原文本，仅 child 重放行强制 `-Wait:$true` 并以 relay `--background` 创建独立 native child 后立即返回，父不标 `incomplete`、不发无 `-Wait` 降级警告；`-NoNewWindow -PassThru` 保留原命令并标 `incomplete` + 双语警告（优先于 `-Wait` 判定）；有效但无法静态隔离（多语句/`&`/嵌套脚本块/splatting/动态开关值）仅在确为内置 Start-Process 且可能继承父 console 时保持原命令并标 `incomplete` + 双语警告，函数/类型定义体、未知/歧义/重复参数与不继承形式不误标；`-WhatIf` 真不标降级；`-Confirm` 真仅可能继承时显式降级；缺 relay/配置/父会话不静默放行；公共参数官方别名（含 `ea`/`wa`/`wi`/`cf`）完整解析；e2e `scripts/e2e/start-process-e2e.mjs` 用 gate 夹具覆盖无 `-Wait`/`-Wait:$false` 后台 child 与 PassThru 降级（残余见 §12） |
+| P0 后台隔离（部分实现） | 识别 `&`/Start-Job/Start-Process/daemon，起独立 child session；无法隔离显式标记；模型可 tree/read/status/terminate。已实现 `Start-Process -NoNewWindow` 及内置 `start`/`saps` 别名改写；`-NoNewWindow -PassThru` 保留原命令但标 `incomplete` 并警告；host 在 `B`/`C`/`D` 上报 `pty_writers`（OS console 进程探测：Windows console 进程列表、Linux `/proc` 控制终端 `tty_nr`，其它 Unix/失败/缺失为 `unknown`），`D..A` PTY 字节在 `A` 立即结算（新 host 用 `A` prompt 排除，旧 host/无 prompt 清空不归因）、`A..B` 窗口由 `B` 探测（不做文本归因），`B..I` 过渡窗与 `I..C` 输入阶段字节清空不结算，无 `I` 的 `B..C` 窗口在 `C` 按整体序列精确覆盖结算；`DECCKM_ON` 在 `A..B` prompt 窗口内写出并在 `B` 前经同步排空，`DECCKM_OFF` 在 `I..C` 写出并被清空；`residual` 标 `incomplete=true` 并发 `background_output` 警告，`unknown`/缺失发 `pty_writers_unknown` 警告但不标 `incomplete`；`Start-Process` 隔离矩阵已按实际绑定参数收口：Windows 仅 `-NoNewWindow` 真（官方别名/无歧义前缀/`:$true`）且无 `-WindowStyle`/`-Verb`/`-Credential`/`-RunAs` 时改写，两路输出均重定向不接管也不标降级，单边重定向仍改写；Unix 非排除形式同样接管（排除见 §12）；未带 `-Wait` 改写为后台 child：父行/history 保持原文本，仅 child 重放行强制 `-Wait:$true` 并以 relay `--background` 创建独立 native child 后立即返回，父不标 `incomplete`、不发无 `-Wait` 降级警告；`-NoNewWindow -PassThru` 保留原命令并标 `incomplete` + 双语警告（优先于 `-Wait` 判定）；有效但无法静态隔离（多语句/`&`/嵌套脚本块/splatting/动态开关值）仅在确为内置 Start-Process 且可能继承父 console 时保持原命令并标 `incomplete` + 双语警告，函数/类型定义体、未知/歧义/重复参数与不继承形式不误标；`-WhatIf` 真不标降级；`-Confirm` 真仅可能继承时显式降级；缺 relay/配置/父会话不静默放行；公共参数官方别名（含 `ea`/`wa`/`wi`/`cf`）完整解析；e2e `scripts/e2e/start-process-e2e.mjs` 用 gate 夹具覆盖无 `-Wait`/`-Wait:$false` 后台 child 与 PassThru 降级（残余见 §12） |
 | P1 输出完整性 | `Exited` → `exit_pending` → drain/EOF/close → `mark_exited`；不再提前 break 丢尾部输出 |
 | P2 同步协议（已实现） | 事件通道双向 `sync`/`sync_ack`，token 同源；host 在 C/D 前同步，service 侧 barrier + 等待 Output 已应用；超时由 D 的 `dropped` 显式降级。当前 `pty_window` 以同步后的 C/D 窗口文本记录，C/D 字节 cursor 尚未单独暴露到 `CommandRecord` |
 | P3 `pty_window`（已实现） | 无 `O` 时按 `[C_cursor, D_cursor)` 收 PTY 输出并标 `source=pty_window`；有 `O` 时忽略避免双写；混合/截断标 `incomplete` |
@@ -158,8 +160,9 @@
 
 ## 12. 风险
 
-- **ConPTY / Unix drain 语义不同**：Windows ConPTY 的关闭与刷新时机、Unix `read` 返回 EOF 的时机不一致；屏障与终态判定需按平台分别取证，不能互相假设。
-- **前台命令 fork daemon 并继承 PTY**：窗口会被后台写入污染；无法事后拆分。当前用 `B`/`C`/`D` 的 OS 写者探测、`D..A` 迟到字节在 `A` 结算、`B..I` 字节在 `I` 到达时结算、无 `I` 的 `B..C` 窗口在 `C` 结算，字节证据标上一条命令 `incomplete` 并发 `background_output` 警告；`I..C` 输入阶段字节一律清空、不参与后台判定，不靠文本匹配。残余限制：若写者在两次探测之间启动并在下一次探测前退出（例如 `A..B` 之前或输入阶段短命 daemon），OS 快照无法看到且不得用文本猜测；Linux 只按控制终端 `tty_nr` 匹配，`setsid` 或失去控制终端但保留 tty fd 的 daemon 可能逃逸；其它 Unix 或探测失败为 `unknown`，按显式降级（`pty_writers_unknown` 警告，不标 `incomplete`）处理；`B`/`C`/`D` 的 OS 探测仍是判据；`DECCKM_ON` 在 `A..B` prompt 窗口内写出并在 `B` 前经同步排空，`DECCKM_OFF` 在 `I..C` 输入阶段写出并在 `C` 清空，不引入文本猜测。
+- **ConPTY / Unix drain 语义不同**：Windows ConPTY 的关闭与刷新时机、Unix `read` 返回 EOF 的时机不一致；屏障与终态判定需按平台分别取证，不能互相假设。Windows ConPTY 输出渲染异步，`sync` 只能排空已可读字节；事件与 PTY 双通道可能出现 prompt/回显/镜像先于或晚于事件到达，归属依赖 host 上报/捕获文本（`A` prompt、`C` 命令、`O` 输出）做整体序列精确覆盖，不依赖到达顺序。
+- **整体序列精确覆盖的边界**：覆盖比较只使用 host 通过事件上报/捕获的 prompt 文本、`C` 命令文本与 `O` 输出（剥 ANSI/控制字符、忽略空白后的整体序列精确拼接/相等），不解析屏幕或提示符；native 输出若与 host 输出/prompt/命令文本完全重合可能不被标 `incomplete`（例如 native 仅输出 host 已打印的文本）；旧 host/超长 prompt 无 `A.command` 时 `D..A` 迟到字节清空不归因（短命写者或滞后 native 可能漏检），`A..B` 捕获只保证非截断且合法 UTF-8、异步下可能仅为 prompt 前缀，prompt 变化仅在本次 `A..B` 捕获完整合法文本时更新，新 prompt 字节滞后到 `B..C` 时仍用旧 prompt、可能被误判为后台证据；`A..B` 由 `B` 探测，`B..I` 过渡窗不归因。prompt 函数绕过 `ConsoleHostUserInterface.WriteToConsole`（如 `[Console]::Write`/`RawUI`）的写入不被延后缓存，仍可能落入 `D..A`；prompt 函数内交互输入（`Read-Host`/`$Host.UI.Prompt`）提示延后到返回后才显示；A 后额外 `S`/`K` 增加一次同步延迟，失败沿用现有降级。
+- **前台命令 fork daemon 并继承 PTY**：窗口会被后台写入污染；无法事后拆分。当前用 `B`/`C`/`D` 的 OS 写者探测、`D..A` 迟到字节在 `A` 结算、无 `I` 的 `B..C` 窗口在 `C` 结算，字节证据标上一条命令 `incomplete` 并发 `background_output` 警告；`A..B` 由 `B` 探测，`B..I`/`I..C` 字节清空不参与后台判定。残余限制：若写者在两次 OS 探测之间启动并在下一次探测前退出（例如 `A..B`、`B..I` 或输入阶段短命 daemon），OS 快照无法看到；Linux 只按控制终端 `tty_nr` 匹配，`setsid` 或失去控制终端但保留 tty fd 的 daemon 可能逃逸；其它 Unix 或探测失败为 `unknown`，按显式降级（`pty_writers_unknown` 警告，不标 `incomplete`）处理；`B`/`C`/`D` 的 OS 探测仍是判据；`DECCKM_ON` 在 `A..B` prompt 窗口内写出并在 `B` 前经同步排空，`DECCKM_OFF` 在 `I..C` 输入阶段写出并在 `C` 清空。
 - **同步阻塞影响交互延迟**：`sync` 往返是有延迟的；drain 必须有限界，超时只能显式降级，不能阻塞整个会话。
 - **无 `-Wait` 后台 child 的残余限制**：父只确认 child 会话创建成功，不同步感知目标进程启动失败（错误留在 child 输出/日志）；child 为 native 会话，无 `exec`/`transcript`，只有 raw `read`，child 终态码是内层 host 返回码而非目标进程退出码；内层等待范围：Unix `Start-Process -Wait` 仅等待直接进程，任意更长寿的后代都会逃逸（不限 `setsid`/失去控制终端）；Windows 仅 `AssignProcessToJobObject` 成功时等待 Job 树，失败回退只等直接进程（事实见 `Process.cs:2103-2105,2154-2168`）；逃逸后代在内层 host 退出后 child 即终态，迟到输出不保证保留；relay 返回后的异步 warning/事件不转发到父会话（`depth_warning` 等 create 同步警告仍写父 stderr）；无自动 TTL/父清理，默认 `idle_timeout=0`，child 需自然退出或显式 `terminate`/父 `terminate --subtree`/manager 停机，relay 或父 shell 退出不会自动杀 child。
 - **Unix `Start-Process` 矩阵**：Unix 分支当前对非排除形式一律接管（排除同时两路输出重定向、`-Verb`/`-WindowStyle`/`-Credential`、`-WhatIf` 真；`-Confirm` 真、`-PassThru` 走显式降级；无 `-Wait` 改写内层 `-Wait:$true` 并用 `--background`），未区分 FilePath 是 URI/非应用还是可执行文件，可能对少数新窗口语义路径多做改写；当前仅在 Windows 执行 e2e，Unix 真实行为待 Linux 目标 e2e。

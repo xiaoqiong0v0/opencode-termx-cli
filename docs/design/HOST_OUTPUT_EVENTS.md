@@ -5,7 +5,7 @@
 
 ## 目标
 
-普通命令的输入/输出必须与 xterm 显示解耦：transcript 不再等待 ConPTY 渲染/PTY 尾段，也不使用 OSC、token、sleep 或字符匹配。
+普通命令的输入/输出必须与 xterm 显示解耦：transcript 不再等待 ConPTY 渲染/PTY 尾段；命令边界/完成判定不使用 OSC、token、sleep 或字符匹配；文本覆盖仅用于排除 host-owned 镜像/回显/prompt 字节。
 
 ## 事件顺序
 
@@ -16,6 +16,7 @@ D  -> 命令结束，使用 C 的 command-id
 ```
 
 - `O` 由 `ConsoleHostUserInterface` 的输出路径发出；只在该命令 active id 存在时发送。
+- `A`（PromptStart）可携带本次 prompt 文本（`command` 字段；按序列化后的整帧 UTF-8 长度判定，超过 4 KiB 上限时省略，空 prompt 用显式 `command:""` 区分）。旧 host 不上报时 service 从 `A..B` 窗口捕获 prompt 文本。host 在 `A` 之后先经 `sync` 确认 `A` 已应用，再按旧显示顺序（换行 → 延后的 prompt 函数写入 → feedback → prompt）写出；prompt 函数经 host UI 的写入延后并在重放时保留前景/背景色与 `transcribeResult`，避免 host-owned 写入落入 `D..A`。它只用于让 service 排除 host 自己的 prompt 字节；事件仍是唯一语义来源：命令边界、退出码与输出仍只由 `C/O/D`/`pty_writers` 判定。
 - 命令外的 prompt、输入回显发生在 `C` 前或 `D` 后，没有 active id，因此不会成为 `O`。
 - 命令执行期间的交互输入（如 `Read-Host` 的提示）仍在 active id 内，**会作为 `O` 被记录**：它属于该命令的可见输出，不是独立的 prompt。host 是唯一知道“这是 host 交互 Prompt 写入”的一方：交互 Prompt 作用域内发出的 `O` 帧带 `interactive=true`（精确标记，不是等待输入启发式或文本/prompt 猜测）；提示文本仍保留，不删除、不做文本过滤。普通输入回显走 PTY；`Read-Host -AsSecureString`/`-MaskInput` 与 credential 的掩码 `*` 回显由 host 写入，作为 `interactive=true` 的 `O` 记录（不含明文）；`Read-Host` 返回值的正常输出按普通 `O` 记录；普通命令输出不带该标记。
 - `C/O/D` 共用同一条 JSON Lines FIFO；service 按 command-id/代次追加，D 结束命令。
@@ -23,15 +24,15 @@ D  -> 命令结束，使用 C 的 command-id
 - `D` 可携带 `dropped=true`：宿主事件队列满/关闭导致至少一个 `O` 帧被丢弃，或 helper 侧屏障/等待已转发输出超时（含转发任务已结束）而显式降级。
   service 只在 `D` 与当前 `C`（command-id + 代次）匹配时把它落到该命令上，
   标记 `incomplete=true`；不伪造退出码。
-- `B`/`C`/`D` 携带 `pty_writers`（`clean`/`residual`/`unknown`）：host 在帧前探测当前 console 上除自身外的进程，缺失按 `unknown`。`residual` 表示已探测到污染主 PTY 的后台写者，对应命令（或上一条已结束记录）标 `incomplete=true` 并发 `background_output` 警告；`unknown`/缺失是探测降级，不标 `incomplete`，置 `writer_unverified` 并发 `pty_writers_unknown` 警告（输出精确性未验证）。`D..A` 的 PTY 字节在 `A` 立即结算，`A..B` 窗口由 `B` 的探测判定，不解析命令/prompt 文本；`I..A` 输入阶段字节在 `A` 清空输入窗口、不归因上一条命令。
+- `B`/`C`/`D` 携带 `pty_writers`（`clean`/`residual`/`unknown`）：host 在帧前探测当前 console 上除自身外的进程，缺失按 `unknown`。`residual` 表示已探测到污染主 PTY 的后台写者，对应命令（或上一条已结束记录）标 `incomplete=true` 并发 `background_output` 警告；`unknown`/缺失是探测降级，不标 `incomplete`，置 `writer_unverified` 并发 `pty_writers_unknown` 警告（输出精确性未验证）。`D..A` 的 PTY 字节在 `A` 立即结算（新 host 用 `A` 上报 prompt 排除；旧 host/无 prompt 清空不归因），`A..B` 窗口由 `B` 的探测判定（不做文本归因），`B..I` 过渡窗与 `I..A` 输入阶段字节在 `I`/`A` 清空输入窗口、不归因上一条命令。字节证据按事件上报/捕获的 host-owned 文本做整体序列精确覆盖排除，不解析屏幕或提示符。
 
 ## transcript 来源
 
 - 本地 `termx-pwsh` 的命令记录由宿主 `O` 事件提供；PTY 输出只用于 xterm 显示，不直接追加 transcript。
 - 命令**只由宿主 `D` 结束**：不做静默提前结束或完成推断，避免 `Start-Sleep 3` 这类长时间无输出的命令提前变成 `done` 并返回空输出。
 - native/直接 console 命令没有 `O` 时，`ManagedTranscript` 把 `C..D` 的 PTY 输出收进有界兜底缓冲；`D` 时若没有任何 `O`，并入 transcript（`source=pty_window`）。出现 `O` 时兜底不并入输出（避免双写），但缓冲保留作覆盖比对证据。
-- 混合 host + native 的命令（例如先 `Write-Output` 再调 native 程序）一旦同时出现 `O` 与 PTY 兜底，兜底不并入输出，但该命令会标记 `incomplete=true`：native 段文本可能缺失。`incomplete` 只是“文本可能不完整”的显式标记，不改变命令状态/退出码。
-- `D` 后迟到的 PTY 文本由 `ManagedTranscript` 按窗口归因：`D..A` 缺口内字节在 `A` 到达时立即结算为上一条命令的后台证据（不等下一条 `C`）；`A..B` prompt 窗口字节属于 prompt；`B..I` 窗口（`I` 到达前）字节在 `I` 到达时结算为后台证据，无 `I` 的 `B..C` 窗口在 `C` 结算；`I` 之后到 `C` 之间的 PTY 字节（回显/编辑/补全/终端渲染）在 `C` 一律清空、不结算后台证据，不按文本比较；含空回车/Ctrl-C 的 `I..A` 字节在 `A` 清空输入窗口、不归因上一条命令。不设固定宽限窗。
+- 混合 host + native 的命令（例如先 `Write-Output` 再调 native 程序）在有 `O` 时进入覆盖比对：剥 ANSI/控制字符并按可见序列忽略空白后，去掉精确 prompt 行与输入行回显（仅接受 prompt 后缀 + 完整命令的精确匹配，或整行精确等于命令；prompt 未知时不接受任意前缀），剩余 PTY 可见序列必须能被 `O`/prompt 的精确顺序拼接完整覆盖；存在未覆盖序列（native 段）即标记 `incomplete=true`。`pty_truncated`/`pty_invalid` 时直接标记 `incomplete=true`。宿主自己的 console 输出镜像、滞后 prompt 与输入回显不构成 mixed 证据；`incomplete` 只是“文本可能不完整”的显式标记，不改变命令状态/退出码。
+- `D` 后迟到的 PTY 文本由 `ManagedTranscript` 按窗口归因：`D..A` 缺口内字节在 `A` 到达时立即结算为上一条命令的后台证据（不等下一条 `C`）；新 host 用 `A` 上报 prompt 排除先到的 prompt 字节，旧 host/超长 prompt 无 `A.command` 时不按旧 prompt 归因（清空该窗口并作为残余）；`A..B` prompt 窗口字节不参与文本归因（活跃写者由 `B` 的 OS `pty_writers` 判定），旧 host/超长 prompt 在该窗口捕获的完整合法文本用于更新 prompt 文本；`B..I` 为 prompt/输入过渡窗，字节在 `I` 到达时清空、不归因（避免 `send`/输入回显与滞后 prompt 误标）；无 `I` 的 `B..C` 窗口在 `C` 结算；`I..C` 输入阶段字节在 `C` 一律清空、不结算。迟到窗口结算前先用 host 上报/捕获的 prompt 文本、上一条命令精确回显与上一条输出镜像做**整体序列精确覆盖**（每个参考最多用一次，不做逐行子串匹配）：剩余未覆盖内容才标 `incomplete` + `background_output`。不设固定宽限窗。
 - 事件通道结束（宿主退出/管道断开）时不再有新的 `O`/`D`；已开始的命令保持 `running`，不伪造完成。
 - TUI/全屏程序仍由 PTY 显示；屏幕重绘不是文本，不进入 transcript，也不伪装成文本输出。
 
@@ -71,9 +72,10 @@ D  -> 命令结束，使用 C 的 command-id
 - `D` 的 O 队列 drain 最多等 2s，并且与入队 `D` 一起在 `_commandLock` 内完成：其他线程不能在 drain 后、D 前再入队 O；超时只影响顺序保证，D 仍会入队，个别 O 帧可能晚于 D 到达。没有运行中记录时迟到的 `O` 被 `ManagedTranscript` 忽略，不写入已结束的命令，也不重估已置的 `incomplete`；下一条 `C`/`X` 后归因边界按当前运行记录确定。
 - service 侧 PTY 顺序屏障失败/超时只记录警告并仍然应用 `D`：命令边界与退出码不丢，不因此伪造状态；`incomplete` 只来自混合 `O`+PTY、`D{dropped:true}`、PTY 缓存截断/非法与 `residual` 写者，且只追加置位、不因迟到事件清除。helper 侧 `D` 前仅屏障返回 `BarrierTimeout` 或等待已转发输出超时（`wait_forwarded`，含转发任务已结束）时把该 `D` 标为 `dropped=true` 后继续转发（保留原 `code`/`id`/`ended_at`，service 据此结束记录、标 `incomplete` 并保留退出码）；`S` 屏障失败仍回 `K ok=false`；其它屏障错误记录警告并继续转发 `D`。
 - 命令执行中的交互 Prompt 写入（如 `Read-Host` 提示）与安全/掩码输入（`-AsSecureString`/`-MaskInput`/credential）的 `*` 回显由 host 写入，会作为 `O` 记录并带 host 精确标记 `interactive=true`；提示与掩码回显仍属于该命令的可见输出（不含明文），不删除、不做文本过滤。普通输入回显走 PTY，`Read-Host` 返回值的正常输出按普通 `O` 记录；普通命令输出不带该标记。
+- 覆盖比较的边界：`C..D` 混合判定与迟到窗口排除只使用 host 通过事件上报/捕获的 prompt 文本、`C` 命令文本与 `O` 输出做规范化可见序列的**整体精确覆盖**，不解析屏幕或 prompt 字符；因此 native 输出若与 host 输出/prompt/命令文本完全重合可能不被标 `incomplete`。旧 host/超长 prompt 无 `A.command` 时：`D..A` 迟到字节不再按旧 prompt 归因（清空该窗口，短命后台写者或滞后 native 在此窗口可能漏检）；`A..B` 捕获只保证非截断且合法 UTF-8（`prompt_capture_valid`），异步渲染下可能只捕获到 prompt 前缀而不保证完整，后续 prompt 片段可能不匹配；prompt `Set-Location` 变化仅在本次 `A..B` 捕获到完整合法 prompt 时更新，新 prompt 字节滞后到 `B..C` 时仍用旧 prompt，可能被误判为后台证据；`A..B` 只由 `B` 的 OS 探测判定写者，`B..I` 过渡窗不归因（极短写者/滞后 native 可能漏检）。prompt 函数通过 `[Console]::Write`/`RawUI` 等绕过 `ConsoleHostUserInterface.WriteToConsole` 直接写 console 的输出不会被延后缓存，仍可能落入 `D..A`；prompt 函数内 `Read-Host`/`$Host.UI.Prompt` 等交互输入发生在 A 发送前，其提示延后到 prompt 返回后才显示（未完全支持交互式 prompt 函数）；A 后额外 `S`/`K` 增加一次同步往返延迟，失败时沿用现有降级（不阻断 prompt，但 A 可能未先应用）。写者在两次 OS 探测之间启动并退出、`setsid`/失去控制终端等仍属残余限制。
 - 远端 helper 事件通道已转发 `O` 的 `data`：远端结构化终端与本地同口径，`O` 为主、PTY 兜底（结束时有 `O` 不并入输出但保留比对证据、无 `O` 并入、必要时标 `incomplete`）。
 - 单条命令 transcript 输出上限 64 KiB；超限时保留前段并追加 `[output truncated]`，`incomplete` 不会因此自动置位（截断标记自身即证据）。
-- 写者探测按 OS 事实：Windows 为 console 进程列表；Linux 读取 `/proc` 各进程的控制终端 `tty_nr`（与 host 控制终端相同且非僵尸/死进程即 `residual`，仅 host 自身为 `clean`，无控制终端、读取/枚举失败或其它 Unix 为 `unknown`）；`unknown` 显式发 `pty_writers_unknown` 警告、不标 `incomplete`。Linux 仅按控制终端 `tty_nr` 匹配，`setsid` 或失去控制终端但保留 tty fd 的 daemon 可能逃逸，不解析文本、不猜测。`DECCKM_ON` 在 `A..B` prompt 窗口内写出并随 `B` 前的同步排空；`DECCKM_OFF` 在 `I..C` 输入阶段写出并在 `C` 清空；`B..I` 字节在 `I` 到达时结算为后台证据，`I..C` 输入阶段字节一律清空、不参与后台判定。
+- 写者探测按 OS 事实：Windows 为 console 进程列表；Linux 读取 `/proc` 各进程的控制终端 `tty_nr`（与 host 控制终端相同且非僵尸/死进程即 `residual`，仅 host 自身为 `clean`，无控制终端、读取/枚举失败或其它 Unix 为 `unknown`）；`unknown` 显式发 `pty_writers_unknown` 警告、不标 `incomplete`。Linux 仅按控制终端 `tty_nr` 匹配，`setsid` 或失去控制终端但保留 tty fd 的 daemon 可能逃逸，不解析文本、不猜测。`DECCKM_ON` 在 `A..B` prompt 窗口内写出并随 `B` 前的同步排空；`DECCKM_OFF` 在 `I..C` 输入阶段写出并在 `C` 清空；`A..B` 由 `B` 探测判定写者，`B..I` 过渡窗与 `I..C` 输入阶段字节不归因上一条命令。
 
 ## 已知残余风险（不伪造状态）
 

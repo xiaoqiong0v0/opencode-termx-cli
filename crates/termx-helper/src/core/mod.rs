@@ -827,6 +827,35 @@ mod tests {
                 interactive: false,
             }
         );
+
+        // A.command 可选携带 prompt 文本，helper 必须原样转发。
+        let event = translate_shell_event(ShellEvent {
+            kind: ShellEventKind::PromptStart,
+            pty_writers: None,
+            code: None,
+            id: None,
+            command: Some("PS C:\\> ".to_string()),
+            started_at_ms: None,
+            ended_at_ms: None,
+            data: None,
+            dropped: false,
+            interactive: false,
+        });
+        assert_eq!(
+            event,
+            HelperEvent::ShellEvent {
+                event: "A".to_string(),
+                code: None,
+                id: None,
+                command: Some("PS C:\\> ".to_string()),
+                started_at_ms: None,
+                ended_at_ms: None,
+                data: None,
+                dropped: false,
+                pty_writers: None,
+                interactive: false,
+            }
+        );
     }
 
     #[test]

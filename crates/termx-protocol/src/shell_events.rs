@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 /// shell 事件类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellEventKind {
-    /// prompt 开始（`A`）。
+    /// prompt 开始（`A`）：`command` 可选携带本次 prompt 文本。
     PromptStart,
     /// prompt 结束（`B`）。
     PromptEnd,
-    /// 命令开始（`C`）。
+    /// 命令开始（`C`）：`command` 为实际执行的完整命令文本。
     CommandStart,
     /// 命令结束（`D`）。
     CommandEnd,
@@ -20,7 +20,7 @@ pub enum ShellEventKind {
     CommandOutput,
     /// 命令取消（`X`）：多行输入未执行，撤销 `terminal.send` 留下的 pending 记录。
     CommandAbort,
-    /// 同步请求（`S`）：host 在 `C`/`D` 前的带外屏障，`id` 为单会话内唯一的同步 id。
+    /// 同步请求（`S`）：host 在 `A` 后与 `C`/`D` 前的带外屏障，`id` 为单会话内唯一的同步 id。
     Sync,
     /// 同步确认（`K`）：service 在屏障与应用完成后回写，`code` 0 成功、1 失败。
     SyncAck,
@@ -107,7 +107,8 @@ pub struct ShellEvent {
     pub code: Option<i32>,
     /// `C`/`D` 的 command-id、`S`/`K` 的同步 id；其他事件为 `None`。
     pub id: Option<String>,
-    /// `C` 实际执行的完整命令文本；旧探针不填。
+    /// `A` 可选的本次 prompt 文本；`C` 实际执行的完整命令文本；其他事件为 `None`。
+    /// 旧探针不填 `A` prompt；`A` 与 `C` 均通过 `Option` 区分缺省与空文本。
     pub command: Option<String>,
     /// `C` 命令开始的 Unix 毫秒时间戳（UTC）；旧探针不填。
     pub started_at_ms: Option<i64>,

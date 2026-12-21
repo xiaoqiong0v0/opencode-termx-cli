@@ -27,9 +27,9 @@
 |---|---|
 | 本地 `termx-pwsh` 命令边界/退出码 | 宿主源码补丁发 `A/B/C/D/O`（`terminals/termx-pwsh`、`ConsoleHostShellEvents.cs`） |
 | `O` 权威输出、PTY 仅显示 | `CurrentService` + `ManagedTranscript`；M2 代码路径已接，真实 patched 产物待验 |
-| 混合 host+native 的 `incomplete` | settle 覆盖比对 + 证据保留（`cb5bc11`） |
-| 迟到输出归因 | `ManagedTranscript`：`D..A` 字节在 `A` 立即结算、`B..I` 字节在 `I` 到达时结算、`I..C` 输入阶段字节清空不结算；不设固定宽限窗 |
-| 后台写者探测（OS 事实） | `B`/`C`/`D` 的 `pty_writers`：`residual` 标 `incomplete` + `background_output` 警告；`unknown`/缺失/非法降级为 `unknown`，不标 `incomplete`，发 `pty_writers_unknown` 警告；`D..A` 在 `A` 立即结算，`I..A` 输入窗口在 `A` 清空，`B..I` 字节在 `I` 到达时结算，`I..C` 输入阶段字节一律清空、不结算后台；无文本猜测 |
+| 混合 host+native 的 `incomplete` | 规范化可见序列整体精确覆盖（`A` prompt、`O` 输出；不做逐行子串匹配）+ 证据保留；host 自身镜像/精确回显不误标；`pty_truncated`/`pty_invalid` 直接标 incomplete |
+| 迟到输出归因 | `ManagedTranscript`：`D..A` 字节在 `A` 立即结算（新 host 用 `A` prompt 排除；旧 host/无 prompt 清空不归因）；`A..B` 由 `B` 探测、不做文本归因；`B..I` 过渡窗与 `I..C` 输入阶段字节在 `I`/`C` 清空；无 `I` 的 `B..C` 在 `C` 按整体精确覆盖结算；不设固定宽限窗 |
+| 后台写者探测（OS 事实） | `B`/`C`/`D` 的 `pty_writers`：`residual` 标 `incomplete` + `background_output` 警告；`unknown`/缺失/非法降级为 `unknown`，不标 `incomplete`，发 `pty_writers_unknown` 警告；`D..A` 在 `A` 立即结算，`A..B` 由 `B` 探测，`B..I`/`I..C` 清空不结算后台；无文本猜测 |
 | 进程监督（组/前台 pgrp/树/信号/中断/终态） | `termx-proc`，OS 级 |
 | 生命周期/attach/detach、事件唯一终态 | `session_tree.rs` / `CurrentService` / `PROTOCOL.md` |
 | SSH + helper + `termx-pwsh`（M3） | `SshSession` + `/usr/local/bin/termx-helper` + patched pwsh；`exec/transcript` 通过 `ProcEvent::ShellEvent`；DSR 由 `-NonInteractive` 规避 |
@@ -45,7 +45,7 @@
 | `Start-Process` 后台隔离（P0 部分） | host 按实际绑定参数与官方别名把继承父 console 的形式改写为 `termx-relay` child 会话：Windows 仅 `-NoNewWindow` 真（含 `-nnw`/无歧义前缀/`:$true`）且无 `-WindowStyle`/`-Verb`/`-Credential`/`-RunAs` 时接管；`-RedirectStandardOutput`+`-RedirectStandardError` 同时存在不接管且不标降级，仅单边重定向仍改写；Unix 非排除形式改写（排除同时两路重定向/`-Verb`/`-WindowStyle`/`-Credential`/`-WhatIf` 真；Confirm 真、PassThru 走降级）；带 `-Wait` 用 `--detach` 等 child 终态；未带 `-Wait`（缺省或 `-Wait:$false`）改写为后台 child：父行/history 保持原文本，仅 child 重放行强制 `-Wait:$true`（替换 `-Wait:$false` 或在命令名后插入）并以 `--background` 创建独立 native child 后立即返回 0，父命令不标 `incomplete`、不发无 `-Wait` 降级警告，稍后输出留在 child（内层等待范围：Unix 仅直接进程、任意更长寿后代逃逸；Windows 仅 `AssignProcessToJobObject` 成功时等 Job 树，失败回退仅直接进程）；`-NoNewWindow -PassThru` 保持原命令并标 `incomplete` + 双语警告（优先于 `-Wait` 判定，与无 `-Wait` 并存只发 PassThru 警告）；`-WhatIf` 真不标降级；`-Confirm` 真仅在可能继承时显式降级；有效但无法静态隔离（多语句/`&`/嵌套脚本块/splatting/动态开关值，且确为内置 Start-Process 且可能继承父 console）保持原命令并标 `incomplete` + 双语警告（排除函数/类型定义体，不判断条件真假）；未知/歧义/重复参数与不继承形式不误标；缺 relay/配置/父会话显式降级不静默放行；自定义 alias/function 不接管。残余：父只确认 child 创建成功、不感知目标启动失败；child 为 native（无 `exec`/`transcript`、终态码是内层 host 返回码）；daemon 逃逸；`--background` 返回后异步警告不转发；无自动 TTL/父清理；改写新的 `-NoProfile` host 丢失会话变量/函数/alias/位置/preferences；同一行内定义并调用包装函数、`Invoke-Expression` 字符串与模块限定名（`Microsoft.PowerShell.Management\Start-Process`）静态不识别 |
 | `waiting_input` 对非受管程序 | 仅 injected：宿主 `B`（PromptEnd）→ `waiting_input{shell_integration}`，`C` 回到 `running`；native 不产生该事件（无启发式推断） |
 | `termx-pwsh` 的 `Read-Host` | 提示文本及安全/掩码 `*` 回显作为 `O` 记录，host 精确标 `interactive=true`（不含明文）；普通输入回显在 PTY；不删除提示、不做文本过滤 |
-| 写者探测（非 Windows） | Linux 读取 `/proc` 各进程的控制终端 `tty_nr`：仅 host 自身为 `clean`，存在同 `tty_nr` 且非僵尸/死进程为 `residual`，无控制终端/读取或枚举失败/其它 Unix 为 `unknown`（显式 `pty_writers_unknown` 警告、不标 `incomplete`）；`DECCKM_ON` 在 `A..B` prompt 窗口写出，`DECCKM_OFF` 在 `I..C` 输入阶段写出并被清空；`B..I` 字节在 `I` 到达时结算；`I..C` 输入阶段清空不参与后台判定；`setsid`/失去控制终端但保留 tty fd 的 daemon 可能逃逸；不解析文本、不猜测 |
+| 写者探测（非 Windows） | Linux 读取 `/proc` 各进程的控制终端 `tty_nr`：仅 host 自身为 `clean`，存在同 `tty_nr` 且非僵尸/死进程为 `residual`，无控制终端/读取或枚举失败/其它 Unix 为 `unknown`（显式 `pty_writers_unknown` 警告、不标 `incomplete`）；`DECCKM_ON` 在 `A..B` prompt 窗口写出，`DECCKM_OFF` 在 `I..C` 输入阶段写出并被清空；`A..B` 由 `B` 探测，`B..I` 过渡窗与 `I..C` 输入阶段清空不参与后台判定；`setsid`/失去控制终端但保留 tty fd 的 daemon 可能逃逸；不解析文本、不猜测 |
 
 ### 2.3 缺口（不满足完美标准）
 
@@ -62,18 +62,18 @@
 
 ### 3.1 事件链路
 
-- 宿主：`C`（开始）/`O`（host 输出）/`D`（结束+exit code）在同一 `_commandLock` 内入队，`D` 前等 O 队列 drain（2s 上限）；队列满丢弃并置 `dropped`。host 交互 Prompt 作用域（`Prompt`/`ReadLineAsSecureString`/`PromptForChoice`/`PromptForCredential`）内写入的 `O` 帧带 `interactive=true`（精确标记，线程静态作用域；普通输出不带）。
+- 宿主：`C`（开始）/`O`（host 输出）/`D`（结束+exit code）在同一 `_commandLock` 内入队，`D` 前等 O 队列 drain（2s 上限）；队列满丢弃并置 `dropped`。`A` 可选携带本次 prompt 文本（`command` 字段，按序列化整帧 UTF-8 长度判定，超过 4 KiB 省略；空 prompt 用 `command:""`；旧 host 不上报时 service 从 `A..B` 窗口捕获），host 随后以 `S`/`K` 确认 `A` 已应用再写 prompt/prompt 函数输出；仅用于归属 host 自身 prompt 字节；事件仍是唯一语义来源。host 交互 Prompt 作用域（`Prompt`/`ReadLineAsSecureString`/`PromptForChoice`/`PromptForCredential`）内写入的 `O` 帧带 `interactive=true`（精确标记，线程静态作用域；普通输出不带）。
 - service：`apply_event` 按 command-id+代次绑定；`O` 追加输出；`D` 结束并写真实 exit code；`dropped` → 不可逆 `incomplete`。本地 `shell_pump` 与远端 `ProcEvent::ShellEvent` 应用后分别消费 `background_output` / `writer_unverified` 并推送 `background_output` / `pty_writers_unknown` 警告。
-- transcript：`O` 为权威，PTY 只做兜底比对；混合/native 未覆盖行 → `incomplete`。写者探测：`residual` 标 `incomplete=true` + `background_output`；`unknown`/缺失不标 `incomplete`，发 `pty_writers_unknown`；`D..A` 在 `A` 立即结算，`I..A` 输入窗口在 `A` 清空，`B..I` 字节在 `I` 到达时结算，`I..C` 输入阶段字节一律清空、不结算后台（无 `I` 的 `B..C` 字节仍在 `C` 按证据结算）。
+- transcript：`O` 为权威，PTY 只做兜底比对；有 `O` 时按 `O`/prompt 做整体序列精确覆盖（不做逐行子串匹配），未覆盖 native 段或 `pty_truncated`/`pty_invalid` → `incomplete`；host 自身镜像/精确回显不误标。写者探测：`residual` 标 `incomplete=true` + `background_output`；`unknown`/缺失不标 `incomplete`，发 `pty_writers_unknown`；`D..A` 在 `A` 立即结算（新 host 用 `A` prompt 排除；旧 host/无 prompt 清空不归因），`A..B` 由 `B` 探测不做文本归因，`B..I` 过渡窗与 `I..C` 输入阶段在 `I`/`C` 清空不结算后台（无 `I` 的 `B..C` 字节仍在 `C` 按精确覆盖结算）。
 
 ### 3.2 已达到完美
 
 - 命令边界与退出码：事件 + wait 语义，不靠文本。
-- 输出归属：`O` 文本 + `C..D` PTY 兜底比对，无双写（`mixed_o_and_pty_window_is_not_duplicated_but_incomplete`）。
-- 迟到事件：`ManagedTranscript` 按窗口结算（`D..A` 在 `A` 立即结算、`B..I` 在 `I` 到达时结算、`I..C` 输入阶段一律清空）；`incomplete` 只由混合 `O`+PTY、`D{dropped:true}`、PTY 缓存截断/非法与 `residual` 写者追加置位，不因迟到事件清除；`D` 后没有运行记录时迟到的 `O` 被忽略。
-- 后台写者：`B`/`C`/`D` 的 OS console 探测 `pty_writers`；`residual` 标 `incomplete` + `background_output`，`unknown`/缺失显式降级为 `pty_writers_unknown` 警告（不标 `incomplete`）；`D..A` 在 `A` 立即结算，`I..A` 输入窗口在 `A` 清空、不把空回车/Ctrl-C 误归上一条；`B..I` 字节在 `I` 到达时结算为后台证据；`I..C` 输入阶段字节一律清空，不按文本比较、不参与后台判定。
+- 输出归属：`O` 文本 + `C..D` PTY 兜底可见内容覆盖比对，无双写（`mixed_o_and_pty_window_is_not_duplicated_but_incomplete`）；纯 host 自身 mirror/回显不标 `incomplete`。
+- 迟到事件：`ManagedTranscript` 按窗口结算（`D..A` 在 `A` 立即结算、`A..B` 由 `B` 探测不做文本归因、`B..I`/`I..C` 在 `I`/`C` 清空）；`incomplete` 只由未覆盖 native 段、`D{dropped:true}`、PTY 缓存截断/非法与 `residual` 写者追加置位，不因迟到事件清除；`D` 后没有运行记录时迟到的 `O` 被忽略；host prompt/回显/输出镜像按整体序列精确覆盖排除，不解析屏幕/prompt 字符。
+- 后台写者：`B`/`C`/`D` 的 OS console 探测 `pty_writers`；`residual` 标 `incomplete` + `background_output`，`unknown`/缺失显式降级为 `pty_writers_unknown` 警告（不标 `incomplete`）；`D..A` 在 `A` 立即结算，`I..A` 输入窗口在 `A` 清空、不把空回车/Ctrl-C 误归上一条；`A..B` 由 `B` 探测；`B..I` 过渡窗与 `I..C` 输入阶段字节清空，不按文本比较、不参与后台判定。滞后 prompt/精确回显/输出镜像按整体序列精确覆盖排除。
 - 后台隔离（`Start-Process`）：Windows 仅 `-NoNewWindow` 真且非冲突/非凭据、Unix 非排除形式时改写为 relay child；两路输出均重定向不接管也不标降级，单边重定向仍改写；`-WhatIf` 真不标降级；带 `-Wait` 用 `--detach` 等 child 终态；未带 `-Wait`（缺省或 `-Wait:$false`）改写为后台 child（内层等待范围：Unix 仅直接进程、任意更长寿后代逃逸；Windows 仅 `AssignProcessToJobObject` 成功时等 Job 树，失败回退仅直接进程）：父行/history 保持原文本，仅 child 重放行强制 `-Wait:$true` 并以 `--background` 创建独立 native child 后立即返回 0，父不标 `incomplete`、不发无 `-Wait` 降级警告、不接收 child 输出；`-NoNewWindow -PassThru` 保留原命令并显式 `incomplete` + 双语警告（优先于 `-Wait` 判定）；`-Confirm` 真仅在可能继承时显式 `incomplete` + 独立警告；有效但无法静态隔离（多语句/`&`/嵌套脚本块/splatting/动态开关值且确为内置 Start-Process 且可能继承父 console，排除函数/类型定义体、不判断条件真假；同行定义并调用包装函数/`Invoke-Expression` 字符串/模块限定名不识别）保持原命令并显式 `incomplete` + 双语警告；未知/歧义/重复参数静默跳过，自定义 alias/function 与不继承形式不误标；缺 relay/配置/父会话显式降级；公共参数官方别名完整解析；`--background` 返回后 child 由 service 独立持有，父只确认创建成功、不感知目标启动失败，child 为 native（无 `exec`/`transcript`、终态码为内层 host 返回码），daemon 逃逸与异步警告不转发、无自动 TTL/父清理属残余；改写进入新 `-NoProfile` host 会丢失当前会话状态（e2e：`scripts/e2e/start-process-e2e.mjs`）。
-- 竞态：C# drain 在锁内；`ManagedTranscript` 结算保留 PTY 兜底证据，迟到事件只追加 `incomplete`、不清除已置标记。
+- 竞态：C# drain 在锁内；prompt 求值期间的 host UI 写入延后到 A 之后（落 A..B），`A` prompt 文本按序列化整帧长度截断安全；`ManagedTranscript` 结算保留 PTY 兜底证据，迟到事件只追加 `incomplete`、不清除已置标记；Windows ConPTY 输出与事件双通道异步，归属用整体序列精确覆盖而非到达顺序；残余：native 输出若与 host 输出/prompt/命令文本完全重合可能不标 incomplete，旧 host/超长 prompt 无 `A.command` 时 `D..A` 清空不归因且 `A..B` 捕获仅保证非截断/合法 UTF-8（可能只是前缀），prompt 变化仅在捕获完整合法时更新；无 `I` 或同步失败/字节滞后越过 `I` 时新 prompt 字节可能仍用旧 prompt 并被误判为后台证据；`A..B` 由 `B` 探测，`B..I`/`I..C` 不归因；prompt 函数绕过 host UI 的 `[Console]::Write`/`RawUI` 写入、prompt 函数内交互输入提示延后、A 后额外同步延迟/失败为残余；极短后台写者窗口仍可能逃逸。
 
 ### 3.3 仍不完美
 

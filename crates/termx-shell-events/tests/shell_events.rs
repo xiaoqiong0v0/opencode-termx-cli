@@ -125,6 +125,37 @@ async fn oversized_frame_is_rejected() {
     assert!(result.is_none(), "超限帧不应投递事件");
 }
 
+/// 恰好 [`MAX_FRAME_BYTES`] 的 A 帧（含转义控制字符）仍被接受并保留 prompt 文本。
+#[tokio::test]
+async fn max_size_prompt_frame_with_escaped_controls_is_accepted() {
+    let channel = ShellEventChannel::open().expect("打开通道");
+    let endpoint = channel.endpoint().to_string();
+    let token = channel.token().to_string();
+    let (mut receiver, _cancel, _ack) = channel.split();
+
+    let mut stream = connect(&endpoint).await;
+    send_line(&mut stream, &format!(r#"{{"v":1,"token":"{token}"}}"#)).await;
+
+    let escaped = r"\u001b[31m".repeat(50);
+    let base = format!(r#"{{"v":1,"event":"A","command":"{escaped}"}}"#);
+    let padding_len = MAX_FRAME_BYTES - base.len();
+    let frame = format!(
+        r#"{{"v":1,"event":"A","command":"{escaped}{}"}}"#,
+        "x".repeat(padding_len)
+    );
+    assert_eq!(frame.len(), MAX_FRAME_BYTES);
+    send_line(&mut stream, &frame).await;
+
+    let event = timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .expect("等待 A 超时")
+        .expect("应收到 A");
+    assert_eq!(event.kind, ShellEventKind::PromptStart);
+    let command = event.command.expect("A 应保留 prompt 文本");
+    assert!(command.starts_with("\u{1b}[31m"));
+    assert_eq!(command.chars().count(), 50 * 5 + padding_len);
+}
+
 /// `pty_writers` 合法值投递，非法值降级为 `unknown` 并继续投递（不能丢帧）。
 #[tokio::test]
 async fn invalid_pty_writers_value_is_forwarded_as_unknown() {

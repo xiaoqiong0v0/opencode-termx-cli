@@ -2,11 +2,13 @@
 //!
 //! `termx-pwsh` 在启动时读取宿主注入的 `TERMX_EVENT_ENDPOINT` 与
 //! `TERMX_EVENT_TOKEN`，连接后先发一行 token 握手，再按 JSON Lines 发送
-//! `A/B/C/D/O/X` 事件、`I` 输入窗口，以及 `S`/`K` 同步帧。通道不占用 TCP 端口。
+//! `A/B/C/D/O/X` 事件与 `I` 输入窗口，以及 `S`/`K` 同步帧（`A` 后可先
+//! `S`/`K` 确认 `A` 已应用再写 prompt；`C`/`D` 前同样屏障）。通道不占用 TCP 端口。
 //!
-//! 通道是双向的：host 在 `C`/`D` 前发 `S`（`sync`），service 屏障并应用完
+//! 通道是双向的：host 在 `A` 后与 `C`/`D` 前发 `S`（`sync`），service 屏障并应用完
 //! 对应 `Output` 后通过 [`ShellEventAck`] 回写 `K`（`sync_ack`，code 0 成功、
-//! 1 失败）。`sync` 只走带外通道，绝不写 stdin/history。
+//! 1 失败）。`sync` 只走带外通道，绝不写 stdin/history。`A` 的 `command` 字段可选
+//! 携带 prompt 文本，`C` 的 `command` 字段为实际执行命令文本。
 //!
 //! `O` 携带命令输出（`id` + base64 `data`），与 `C`/`D` 走同一条 FIFO 队列，
 //! 因此输出先于命令结束事件到达；prompt 与命令行回显不属于命令输出。

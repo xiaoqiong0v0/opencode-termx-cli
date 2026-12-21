@@ -115,17 +115,18 @@ pub enum HelperEvent {
         /// 信号名，如 `SIGTERM`；未知编号回退为 `SIG<num>`。
         signal: String,
     },
-    /// 远端 shell 带外事件；`event` 为 `A` / `B` / `C` / `D` / `O`。
+    /// 远端 shell 带外事件；`event` 为 `A` / `B` / `C` / `D` / `O` / `X` / `I` / `S` / `K`
+    /// 中的实际线上事件名（helper 转发宿主事件；`A`/`B`/`C`/`D`/`O`/`X`/`I` 透传，同步由转发任务处理）。
     ShellEvent {
         /// 单字母事件名。
         event: String,
         /// `D` 的退出码。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<i32>,
-        /// `C`/`D` 的 command-id。
+        /// `C`/`D` 的 command-id（`S`/`K` 的同步 id 由本地通道处理，不经 helper 协议转发）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
-        /// `C` 实际执行的完整命令文本；旧 helper 不填。
+        /// `A` 可选携带本次 prompt 文本；`C` 实际执行的完整命令文本；其他事件不填。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<String>,
         /// `C` 命令开始的 Unix 毫秒时间戳（UTC）；旧 helper 不填。
