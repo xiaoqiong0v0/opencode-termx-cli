@@ -7,8 +7,9 @@
 //!
 //! 通道是双向的：host 在 `A` 后与 `C`/`D` 前发 `S`（`sync`），service 屏障并应用完
 //! 对应 `Output` 后通过 [`ShellEventAck`] 回写 `K`（`sync_ack`，code 0 成功、
-//! 1 失败）。`sync` 只走带外通道，绝不写 stdin/history。`A` 的 `command` 字段可选
-//! 携带 prompt 文本，`C` 的 `command` 字段为实际执行命令文本。
+//! 1 失败）。`sync` 只走带外通道，绝不写 stdin/history。`command` 字段按事件
+//! 类型解释：`A` 可选 prompt 文本、`B` 可选 `A..B` host-owned 写入文本、`C`
+//! 为实际执行命令文本；`A`/`B`/`C`/`D` 可携带 `pty_writers` OS 探测结果。
 //!
 //! `O` 携带命令输出（`id` + base64 `data`），与 `C`/`D` 走同一条 FIFO 队列，
 //! 因此输出先于命令结束事件到达；prompt 与命令行回显不属于命令输出。
@@ -177,7 +178,7 @@ struct WireEvent {
     /// `D` 表示命令有 `O` 帧因队列满/关闭被丢弃。
     #[serde(default)]
     dropped: bool,
-    /// `B`/`C`/`D` 的 console 写者探测结果（`clean`/`residual`/`unknown`）。
+    /// `A`/`B`/`C`/`D` 的 console 写者探测结果（`clean`/`residual`/`unknown`）。
     #[serde(default)]
     pty_writers: Option<String>,
     /// `O` 表示该帧是 host 交互 Prompt 写入；缺省为 `false`。

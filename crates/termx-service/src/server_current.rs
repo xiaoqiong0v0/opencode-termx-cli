@@ -91,6 +91,8 @@ const TERMINAL_DRAIN: Duration = Duration::from_millis(500);
 const RUN_OUTPUT_LIMIT: usize = RUN_OUTPUT_LIMIT_BYTES as usize;
 /// `session.exec` 轮询命令记录的间隔。
 const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// 命令已结束时等待迟到 PTY 输出归因的上限（失效保护，正常由 prompt 渲染字节触发）。
+const EXEC_LATE_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
 /// `S` 屏障在 service 侧排空 PTY 的上限；须小于 host 的 ack 超时。
 const SHELL_SYNC_BARRIER_TIMEOUT: Duration = Duration::from_millis(1000);
 /// `S` 屏障后等待对应 `Output` 已真正应用到 transcript 的上限。
@@ -1905,15 +1907,32 @@ impl Conn {
 
         // 每次短暂持锁读取结果，锁外 sleep；记录可能仍是 pending（`None`）。
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut late_settle_since: Option<Instant> = None;
         loop {
-            let current = {
+            let (current, prompt_pending) = {
                 let state = lock_shared(&self.shared);
-                state.tree.managed_exec(&id, &command_id)
+                (
+                    state.tree.managed_exec(&id, &command_id),
+                    state.tree.managed_prompt_pending(&id).unwrap_or(false),
+                )
             };
-            let current = match current {
-                Some(result) if result.status != STATUS_RUNNING => return ok(result),
-                other => other,
-            };
+            if let Some(result) = &current {
+                if result.status != STATUS_RUNNING {
+                    if !prompt_pending {
+                        return ok(current.expect("checked Some"));
+                    }
+                    let since = *late_settle_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= EXEC_LATE_SETTLE_TIMEOUT
+                        || Instant::now() >= deadline
+                    {
+                        return ok(current.expect("checked Some"));
+                    }
+                } else {
+                    late_settle_since = None;
+                }
+            } else {
+                late_settle_since = None;
+            }
             if Instant::now() >= deadline {
                 return ok(exec_timeout_result(command_id, current));
             }

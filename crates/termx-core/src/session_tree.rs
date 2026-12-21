@@ -1284,6 +1284,17 @@ impl SessionTree {
             .exec_result(command_id)
     }
 
+    /// 最近一条已结束命令是否仍在等待下一次 prompt 渲染字节（迟到归因未结算）。
+    pub fn managed_prompt_pending(&self, id: &str) -> Option<bool> {
+        Some(
+            self.sessions
+                .get(id)?
+                .managed
+                .as_ref()?
+                .prompt_render_pending(),
+        )
+    }
+
     /// `session.transcript` 读取命令记录；未启用记录返回双语
     /// [`SessionTreeError::BadRequest`]。
     pub fn managed_read(

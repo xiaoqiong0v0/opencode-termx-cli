@@ -193,6 +193,30 @@ async fn invalid_pty_writers_value_is_forwarded_as_unknown() {
     assert_eq!(ok.pty_writers, Some(PtyWriters::Residual));
 }
 
+/// `A` 帧携带非法 `pty_writers` 时同样降级为 `unknown` 并投递（端到端）。
+#[tokio::test]
+async fn prompt_start_invalid_pty_writers_is_forwarded_as_unknown() {
+    let channel = ShellEventChannel::open().expect("打开通道");
+    let endpoint = channel.endpoint().to_string();
+    let token = channel.token().to_string();
+    let (mut receiver, _cancel, _ack) = channel.split();
+
+    let mut client = handshake(&endpoint, &token).await;
+    send_line(
+        &mut client,
+        r#"{"v":1,"event":"A","command":"PS> ","pty_writers":"dirty"}"#,
+    )
+    .await;
+
+    let event = timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .expect("等待 A 超时")
+        .expect("应收到 A");
+    assert_eq!(event.kind, ShellEventKind::PromptStart);
+    assert_eq!(event.command.as_deref(), Some("PS> "));
+    assert_eq!(event.pty_writers, Some(PtyWriters::Unknown));
+}
+
 /// 握手 → `S` → service 回 ack → client 收到 `K` code=0。
 #[tokio::test]
 async fn sync_request_is_acknowledged() {

@@ -85,10 +85,10 @@ struct ManagedCommand {
     source: String,
     /// 输出文本是否已知可能缺失（截断 / 丢弃 / 非 UTF-8）。
     incomplete: bool,
-    /// 宿主 `D{dropped:true}` 标记的不可逆文本丢失。
-    dropped: bool,
-    /// 是否收到过任何 `O` 输出。
+    /// 是否收到过任何 `O` 输出（成功解码的非空/空文本帧）。
     seen_output: bool,
+    /// 是否收到过该命令的 `O` 事件（含解码失败/非法帧，用于避免误改来源）。
+    saw_output_event: bool,
     /// 是否收到过 host 标记为交互 Prompt 的 `O` 输出（`interactive=true`）。
     interactive: bool,
 }
@@ -128,6 +128,8 @@ pub struct ManagedTranscript {
     per_command_limit: usize,
     /// 当前命令的 C/D 窗口内 PTY 文本（仅无 `O` 时使用）。
     pty_window: String,
+    /// `pty_window` 的跨 chunk 未完整 UTF-8 尾字节。
+    pty_pending: Vec<u8>,
     /// PTY 窗口是否因超限截断。
     pty_truncated: bool,
     /// PTY 窗口是否包含非法 UTF-8。
@@ -138,23 +140,51 @@ pub struct ManagedTranscript {
     prompt_active: bool,
     /// `I..C` 输入行阶段；该窗口内 PTY 字节（回声/编辑/补全/渲染）一律清空、不算后台输出。
     input_active: bool,
+    /// `I..C` 输入阶段的 PTY 字节缓冲：其中与即将执行的命令精确匹配的回显
+    /// 在 `C` 时作为新命令 `pty_window` 的前导回显保留（ConPTY 回显/事件乱序时
+    /// 不丢失；有 `O` 时仍由精确覆盖剥离）。
+    input_pty: String,
+    /// `input_pty` 的跨 chunk 未完整 UTF-8 尾字节。
+    input_pty_pending: Vec<u8>,
+    /// `input_pty` 是否因超限截断（与非法 UTF-8 分开，prompt 行之后的截断不影响前缀）。
+    input_pty_truncated: bool,
+    /// `input_pty` 是否包含非法 UTF-8。
+    input_pty_invalid: bool,
+    /// 本次 `I..C` 是否已见到已知 prompt 行（之后为输入回显/编辑）。
+    input_prompt_seen: bool,
+    /// 本次 `A..B`/`B..I` 是否已观察到 prompt 渲染（输入窗口据此跳过 echo 归因）。
+    prompt_rendered_for_input: bool,
+    /// 最近一次 `B` 的 `pty_writers=clean`，供 `I..C` 迟到字节归因使用。
+    input_writer_clean: bool,
     /// 最近一次 `A`/`B` 得到的 prompt 文本（旧 host 从 `A..B` 窗口捕获）。
     prompt_text: String,
+    /// 本次 prompt 窗口建立前的 prompt 文本（用于剥离上一条 prompt 回显）。
+    window_old_prompt: String,
     /// `A..B` prompt 窗口内收到的 PTY 文本，仅用于旧 host 更新 prompt 文本。
     prompt_capture: String,
+    /// `prompt_capture` 的跨 chunk 未完整 UTF-8 尾字节。
+    prompt_capture_pending: Vec<u8>,
     /// prompt 捕获是否完整且合法（截断/非法 UTF-8 时不得作为 prompt 文本）。
     prompt_capture_valid: bool,
     /// 本次 `A` 是否上报了 prompt 文本（`A.command` 为 Some）。
     prompt_reported: bool,
+    /// 当前 prompt 窗口是否来自上报 prompt 的新 host（跨 B 保留到下一个 C）。
+    prompt_reported_host: bool,
+    /// 该 host 是否曾在上报 prompt 文本（跨命令保留，用于 exec 迟到归因等待）。
+    host_reports_prompt: bool,
+    /// 刚结束命令是否仍在等待下一次 prompt 渲染字节（exec 取快照前等待迟到归因）。
+    prompt_render_pending: bool,
     /// D 后、下一条 C 前、prompt 窗口外的 PTY 字节（后台写者证据）。
     late_pty: String,
+    /// `late_pty` 的跨 chunk 未完整 UTF-8 尾字节。
+    late_pty_pending: Vec<u8>,
     /// `late_pty` 是否因超限截断。
     late_pty_truncated: bool,
     /// `late_pty` 是否包含非法 UTF-8。
     late_pty_invalid: bool,
     /// 上一条命令是否检测到后台写者证据（供 service 发警告）。
     background_output: bool,
-    /// 最近一次 B/C/D 的写者探测为 unknown/缺失，输出精确性未验证（供 service 发警告）。
+    /// 最近一次 `A`/`B`/`C`/`D` 的写者探测显式 unknown 或 `B`/`C`/`D` 缺失，输出精确性未验证（供 service 发警告）。
     writer_unverified: bool,
 }
 
@@ -175,16 +205,30 @@ impl ManagedTranscript {
             revision: 0,
             per_command_limit,
             pty_window: String::new(),
+            pty_pending: Vec::new(),
             pty_truncated: false,
             pty_invalid: false,
             post_command: false,
             prompt_active: false,
             input_active: false,
+            input_pty: String::new(),
+            input_pty_pending: Vec::new(),
+            input_pty_truncated: false,
+            input_pty_invalid: false,
+            input_prompt_seen: false,
+            prompt_rendered_for_input: false,
+            input_writer_clean: false,
             prompt_text: String::new(),
+            window_old_prompt: String::new(),
             prompt_capture: String::new(),
+            prompt_capture_pending: Vec::new(),
             prompt_capture_valid: true,
             prompt_reported: false,
+            prompt_reported_host: false,
+            host_reports_prompt: false,
+            prompt_render_pending: false,
             late_pty: String::new(),
+            late_pty_pending: Vec::new(),
             late_pty_truncated: false,
             late_pty_invalid: false,
             background_output: false,
@@ -234,12 +278,16 @@ impl ManagedTranscript {
                 let pending = self.pending.take();
                 self.clear_pty_window();
                 self.clear_late_pty();
+                self.clear_input_pty();
                 self.post_command = false;
                 self.prompt_active = false;
                 self.input_active = false;
                 self.prompt_capture.clear();
+                self.prompt_capture_pending.clear();
                 self.prompt_capture_valid = true;
                 self.prompt_reported = false;
+                self.prompt_reported_host = false;
+                self.prompt_render_pending = false;
                 if let Some(pending) = pending {
                     self.revision += 1;
                     Some(pending.id)
@@ -258,20 +306,43 @@ impl ManagedTranscript {
                 // 超长 prompt 不上报时不在 A 处用旧 prompt 归因（清空迟到窗口，
                 // 由 A..B 捕获在 B 更新 prompt 文本，B 的 OS 探测判定窗口写者）。
                 let old_prompt = self.prompt_text.clone();
+                self.window_old_prompt = old_prompt.clone();
                 let reported = event.command.clone();
                 if let Some(prompt) = reported.as_deref() {
                     self.prompt_text = prompt.to_string();
                 }
                 self.prompt_capture.clear();
+                self.prompt_capture_pending.clear();
                 self.prompt_capture_valid = true;
                 self.prompt_reported = reported.is_some();
-                let changed = if self.input_active || reported.is_none() {
+                self.prompt_reported_host = reported.is_some();
+                self.prompt_rendered_for_input = false;
+                if reported.is_some() {
+                    self.host_reports_prompt = true;
+                }
+                if event.pty_writers == Some(PtyWriters::Unknown) {
+                    self.writer_unverified = true;
+                }
+                let prompt_writer = writer_evidence(event);
+                let prompt_writer_clean = prompt_writer == WriterEvidence::Clean;
+                let mut changed = if self.input_active || reported.is_none() {
                     self.clear_late_pty();
+                    self.clear_input_pty();
                     None
                 } else {
                     let new_prompt = self.prompt_text.clone();
-                    self.settle_late_pty(Some(&new_prompt), Some(&old_prompt), None)
+                    self.settle_late_pty(
+                        Some(&new_prompt),
+                        Some(&old_prompt),
+                        None,
+                        prompt_writer_clean,
+                    )
                 };
+                if prompt_writer == WriterEvidence::Residual && changed.is_none() {
+                    if let Some(id) = self.mark_previous_incomplete() {
+                        changed = Some(id);
+                    }
+                }
                 self.prompt_active = true;
                 self.post_command = false;
                 self.input_active = false;
@@ -281,17 +352,44 @@ impl ManagedTranscript {
                 // A..B prompt 窗口的字节不参与文本归因；活跃写者由 B 的 OS 探测判定。
                 // 旧 host / 超长 prompt 未随 A 上报时，用本次 A..B 捕获（完整且合法）
                 // 更新 prompt 文本，供后续窗口排除 prompt 字节；绝不与旧 prompt 比较标上一条。
+                let old_prompt = std::mem::take(&mut self.window_old_prompt);
+                self.flush_prompt_capture_pending();
                 let captured = std::mem::take(&mut self.prompt_capture);
+                self.prompt_capture_pending.clear();
                 let capture_valid = std::mem::replace(&mut self.prompt_capture_valid, true);
                 if !self.prompt_reported && capture_valid && !captured.is_empty() {
-                    self.prompt_text = captured;
+                    self.prompt_text = captured.clone();
                 }
+                let reported_host_text = event.command.clone();
                 self.prompt_reported = false;
                 self.prompt_active = false;
                 self.post_command = true;
                 self.input_active = false;
+                let writer_clean = writer_evidence(event) == WriterEvidence::Clean;
+                self.input_writer_clean = writer_clean;
                 // B 前若没有 A（异常序列），先结算残留的迟到窗口。
-                let mut changed = self.settle_late_pty(None, None, None);
+                let mut changed = self.settle_late_pty(None, None, None, writer_clean);
+                // 新 host 在 B 上报 A..B 的 host-owned 写入文本：按精确覆盖剥离
+                // prompt/feedback/prompt 函数写入后，把该窗口内仍未覆盖的 PTY
+                // 字节归因到上一条命令（迟到的 native 输出）；旧 host 无此字段
+                // 时保持不归因（兼容残余）。B 的 OS 探测仍判定窗口内活跃写者。
+                if let Some(host_text) = reported_host_text.as_deref() {
+                    let new_prompt = self.prompt_text.clone();
+                    if let Some(id) = self.settle_prompt_window_pty(
+                        &captured,
+                        capture_valid,
+                        &old_prompt,
+                        &new_prompt,
+                        host_text,
+                        writer_clean,
+                    ) {
+                        changed = Some(id);
+                    }
+                }
+                if !captured.is_empty() || self.prompt_text.is_empty() {
+                    self.prompt_render_pending = false;
+                    self.prompt_rendered_for_input = true;
+                }
                 match writer_evidence(event) {
                     WriterEvidence::Residual => {
                         if let Some(id) = self.mark_previous_incomplete() {
@@ -308,10 +406,21 @@ impl ManagedTranscript {
                 // PTY 双通道乱序），不能按文本归因上一条；A..B 活跃写者由 B 的
                 // OS 探测判定，短暂过渡窗写者属已登记残余。I..C 输入阶段字节
                 // 在 C 一律清空、不结算、不按文本比较。
+                let pre_seen = self.prompt_rendered_for_input
+                    || !self.prompt_reported_host
+                    || self.prompt_text.is_empty()
+                    || self.late_pty_contains_known_prompt();
+                self.prompt_rendered_for_input = false;
+                if pre_seen {
+                    self.prompt_render_pending = false;
+                }
                 self.prompt_active = false;
                 self.prompt_capture.clear();
+                self.prompt_capture_pending.clear();
                 self.prompt_capture_valid = true;
                 self.clear_late_pty();
+                self.clear_input_pty();
+                self.input_prompt_seen = pre_seen;
                 self.input_active = true;
                 None
             }
@@ -347,10 +456,33 @@ impl ManagedTranscript {
             .or_else(|| pending.as_ref().map(|value| value.started_at_ms))
             .unwrap_or_else(now_ms);
         // 新命令边界先结算上一条 B..C 的后台输出证据，再开启新窗口。
-        self.finish_background_window(&command);
+        // 只有新 host（A 上报 prompt）的迟到字节才允许按 clean 探测并入无 O 的
+        // pty_window；旧 host 保持后台证据标记语义。
+        let command_writer_clean = writer_evidence(event) == WriterEvidence::Clean
+            && self.prompt_reported_host;
+        self.finish_background_window(&command, command_writer_clean);
+        self.prompt_reported_host = false;
+        self.prompt_render_pending = false;
+        self.prompt_rendered_for_input = false;
         self.prompt_capture.clear();
+        self.prompt_capture_pending.clear();
         self.prompt_capture_valid = true;
         self.prompt_reported = false;
+        self.flush_input_pty_pending();
+        let input_prompt_seen = std::mem::replace(&mut self.input_prompt_seen, false);
+        let input_pty = std::mem::take(&mut self.input_pty);
+        self.input_pty_pending.clear();
+        let input_truncated = std::mem::replace(&mut self.input_pty_truncated, false);
+        let input_invalid = std::mem::replace(&mut self.input_pty_invalid, false);
+        let input_unusable = input_invalid || input_truncated;
+        if !input_prompt_seen {
+            self.attribute_input_prefix(&input_pty, input_unusable, Some(&command));
+        }
+        let input_echo = if input_unusable {
+            None
+        } else {
+            extract_input_echo(&input_pty, &command, &self.prompt_text)
+        };
         let writer = writer_evidence(event);
         let writer_residual = writer == WriterEvidence::Residual;
         if writer == WriterEvidence::Unverified {
@@ -366,11 +498,18 @@ impl ManagedTranscript {
             exit_code: None,
             source: SOURCE_SHELL_INTEGRATION.to_string(),
             incomplete: writer_residual,
-            dropped: false,
             seen_output: false,
+            saw_output_event: false,
             interactive: false,
         };
         self.clear_pty_window();
+        if let Some(echo) = input_echo {
+            let mut piece = echo;
+            piece.push('\n');
+            if append_bounded(&mut self.pty_window, &piece, self.per_command_limit) {
+                self.pty_truncated = true;
+            }
+        }
         self.current = Some(self.push_record(record));
         if writer_residual {
             self.background_output = true;
@@ -390,52 +529,66 @@ impl ManagedTranscript {
                 .is_some_and(|record| record.status == ManagedStatus::Running)
         });
         if running.is_some() {
-            let text = match std::str::from_utf8(data) {
-                Ok(text) => text.to_string(),
-                Err(_) => {
-                    self.pty_invalid = true;
-                    String::from_utf8_lossy(data).into_owned()
-                }
-            };
-            if append_bounded(&mut self.pty_window, &text, self.per_command_limit) {
-                self.pty_truncated = true;
-            }
+            let limit = self.per_command_limit;
+            append_pty_bytes(
+                &mut self.pty_window,
+                &mut self.pty_pending,
+                &mut self.pty_truncated,
+                &mut self.pty_invalid,
+                data,
+                limit,
+            );
             return;
         }
 
-        // A..B prompt 窗口：仅捕获字节供旧 host 在 B 更新 prompt 文本；
-        // prompt 窗口本身不做文本归因，活跃写者由 B 的 OS 探测判定。
+        // I..C 输入阶段字节不进入迟到缓冲（在 C 清空），但保留完整窗口缓冲，
+        // 用于跨 chunk 识别 prompt 边界后归因迟到输出并提取新命令回显。
+        if self.input_active {
+            let limit = self.per_command_limit;
+            append_pty_bytes(
+                &mut self.input_pty,
+                &mut self.input_pty_pending,
+                &mut self.input_pty_truncated,
+                &mut self.input_pty_invalid,
+                data,
+                limit,
+            );
+            self.try_settle_input_window();
+            return;
+        }
+
+        // A..B prompt 窗口：捕获字节供新 host 精确覆盖/旧 host 在 B 更新 prompt 文本。
         if self.prompt_active {
-            match std::str::from_utf8(data) {
-                Ok(text) => {
-                    if append_bounded(&mut self.prompt_capture, text, self.per_command_limit) {
-                        self.prompt_capture_valid = false;
-                    }
-                }
-                Err(_) => {
-                    self.prompt_capture_valid = false;
-                    let text = String::from_utf8_lossy(data);
-                    append_bounded(&mut self.prompt_capture, &text, self.per_command_limit);
-                }
+            let limit = self.per_command_limit;
+            let mut truncated = false;
+            let mut invalid = !self.prompt_capture_valid;
+            append_pty_bytes(
+                &mut self.prompt_capture,
+                &mut self.prompt_capture_pending,
+                &mut truncated,
+                &mut invalid,
+                data,
+                limit,
+            );
+            if truncated || invalid {
+                self.prompt_capture_valid = false;
             }
             return;
         }
-        // I..C 输入阶段字节一律不进入迟到缓冲（在 C 清空）。
-        if self.input_active || !self.post_command {
+        if !self.post_command {
             return;
         }
         // D 之后、下一条 C 之前、prompt 窗口外的 PTY 字节：不并入任何命令
         // output，只作为迟到/后台证据；结算时按 host-owned 文本整体精确覆盖排除。
-        let text = match std::str::from_utf8(data) {
-            Ok(text) => text.to_string(),
-            Err(_) => {
-                self.late_pty_invalid = true;
-                String::from_utf8_lossy(data).into_owned()
-            }
-        };
-        if append_bounded(&mut self.late_pty, &text, self.per_command_limit) {
-            self.late_pty_truncated = true;
-        }
+        let limit = self.per_command_limit;
+        append_pty_bytes(
+            &mut self.late_pty,
+            &mut self.late_pty_pending,
+            &mut self.late_pty_truncated,
+            &mut self.late_pty_invalid,
+            data,
+            limit,
+        );
     }
     /// 处理 `O`：严格 UTF-8 解码，超限截断并标记 `incomplete`。
     fn apply_output(&mut self, event: &ShellEvent) -> Option<String> {
@@ -444,16 +597,23 @@ impl ManagedTranscript {
                 .get(*index)
                 .is_some_and(|record| record.status == ManagedStatus::Running)
         })?;
-        let data = event.data.as_deref()?;
         let limit = self.per_command_limit;
+        let record = &mut self.records[index];
+        record.saw_output_event = true;
+        if event.interactive {
+            record.interactive = true;
+        }
+        let Some(data) = event.data.as_deref() else {
+            // `O` 缺少 data：仍是畸形输出帧，显式标记可能缺失。
+            record.incomplete = true;
+            let id = record.id.clone();
+            self.revision += 1;
+            return Some(id);
+        };
         let decoded = BASE64
             .decode(data)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok());
-        let record = &mut self.records[index];
-        if event.interactive {
-            record.interactive = true;
-        }
         match decoded {
             Some(text) => {
                 if append_bounded(&mut record.output, &text, limit) {
@@ -466,8 +626,9 @@ impl ManagedTranscript {
                 record.incomplete = true;
             }
         }
+        let id = record.id.clone();
         self.revision += 1;
-        Some(self.records[index].id.clone())
+        Some(id)
     }
 
     /// 处理 `D`：结束运行记录，写入真实退出码；`dropped` 透传为 `incomplete`。
@@ -489,20 +650,28 @@ impl ManagedTranscript {
         if writer == WriterEvidence::Unverified {
             self.writer_unverified = true;
         }
+        self.flush_pty_window_pending();
         let pty = std::mem::take(&mut self.pty_window);
         let pty_truncated = std::mem::take(&mut self.pty_truncated);
         let pty_invalid = std::mem::take(&mut self.pty_invalid);
+        let limit = self.per_command_limit;
         let record_command = self.records[index].command.clone();
         let prompt_text = self.prompt_text.clone();
         let record = &mut self.records[index];
         record.status = ManagedStatus::Done;
         record.ended_at_ms = Some(ended_at_ms);
         record.exit_code = event.code;
-        if !record.seen_output && !pty.is_empty() {
-            record.output = pty;
-            record.source = SOURCE_PTY_WINDOW.to_string();
-            if pty_truncated || pty_invalid || event.dropped {
-                record.incomplete = true;
+        if !record.seen_output && !record.saw_output_event {
+            if !pty.is_empty() || pty_truncated || pty_invalid {
+                record.source = SOURCE_PTY_WINDOW.to_string();
+                if append_bounded(&mut record.output, &pty, limit)
+                    || pty_truncated
+                    || pty_invalid
+                {
+                    record.incomplete = true;
+                }
+            } else {
+                record.source = SOURCE_SHELL_INTEGRATION.to_string();
             }
         } else {
             record.source = SOURCE_SHELL_INTEGRATION.to_string();
@@ -523,10 +692,9 @@ impl ManagedTranscript {
                     }
                 }
             }
-            if event.dropped {
-                record.dropped = true;
-                record.incomplete = true;
-            }
+        }
+        if event.dropped {
+            record.incomplete = true;
         }
         // D 仍持有父 console 的额外进程：OS 事实判据，本命令可能已被污染。
         if writer_residual {
@@ -544,6 +712,7 @@ impl ManagedTranscript {
         self.prompt_active = false;
         self.input_active = false;
         self.clear_late_pty();
+        self.prompt_render_pending = self.host_reports_prompt;
         self.revision += 1;
         Some(id)
     }
@@ -595,6 +764,12 @@ impl ManagedTranscript {
             .any(|record| record.id == command_id && record.status == ManagedStatus::Running)
     }
 
+    /// 最近一条已结束命令是否仍在等待下一次 prompt 渲染字节（exec 取快照前等待
+    /// 迟到 PTY 输出归因结算）。
+    pub const fn prompt_render_pending(&self) -> bool {
+        self.prompt_render_pending
+    }
+
     /// 查找运行中记录：优先按 id，其次回退到当前记录。
     fn find_running(&self, id: Option<&str>) -> Option<usize> {
         if let Some(id) = id {
@@ -616,6 +791,7 @@ impl ManagedTranscript {
     /// 清空当前命令的 PTY 窗口与截断/编码标记。
     fn clear_pty_window(&mut self) {
         self.pty_window.clear();
+        self.pty_pending.clear();
         self.pty_truncated = false;
         self.pty_invalid = false;
     }
@@ -623,8 +799,71 @@ impl ManagedTranscript {
     /// 清空 D 后的后台输出证据缓冲。
     fn clear_late_pty(&mut self) {
         self.late_pty.clear();
+        self.late_pty_pending.clear();
         self.late_pty_truncated = false;
         self.late_pty_invalid = false;
+    }
+
+    /// 清空 I..C 输入阶段缓冲。
+    fn clear_input_pty(&mut self) {
+        self.input_pty.clear();
+        self.input_pty_pending.clear();
+        self.input_pty_truncated = false;
+        self.input_pty_invalid = false;
+        self.input_prompt_seen = false;
+    }
+
+    /// flush `pty_window` 的未完整 UTF-8 尾字节（残尾按非法/不完整处理）。
+    fn flush_pty_window_pending(&mut self) {
+        let limit = self.per_command_limit;
+        flush_pty_bytes(
+            &mut self.pty_window,
+            &mut self.pty_pending,
+            &mut self.pty_truncated,
+            &mut self.pty_invalid,
+            limit,
+        );
+    }
+
+    /// flush `late_pty` 的未完整 UTF-8 尾字节。
+    fn flush_late_pty_pending(&mut self) {
+        let limit = self.per_command_limit;
+        flush_pty_bytes(
+            &mut self.late_pty,
+            &mut self.late_pty_pending,
+            &mut self.late_pty_truncated,
+            &mut self.late_pty_invalid,
+            limit,
+        );
+    }
+
+    /// flush `input_pty` 的未完整 UTF-8 尾字节。
+    fn flush_input_pty_pending(&mut self) {
+        let limit = self.per_command_limit;
+        flush_pty_bytes(
+            &mut self.input_pty,
+            &mut self.input_pty_pending,
+            &mut self.input_pty_truncated,
+            &mut self.input_pty_invalid,
+            limit,
+        );
+    }
+
+    /// flush `prompt_capture` 的未完整 UTF-8 尾字节。
+    fn flush_prompt_capture_pending(&mut self) {
+        let limit = self.per_command_limit;
+        let mut truncated = false;
+        let mut invalid = !self.prompt_capture_valid;
+        flush_pty_bytes(
+            &mut self.prompt_capture,
+            &mut self.prompt_capture_pending,
+            &mut truncated,
+            &mut invalid,
+            limit,
+        );
+        if truncated || invalid {
+            self.prompt_capture_valid = false;
+        }
     }
 
     /// 结算 `B..C` 后台输出窗口。
@@ -632,11 +871,11 @@ impl ManagedTranscript {
     /// `I` 之后的 `I..C` 是输入阶段（回显/编辑/补全/终端渲染），字节一律清空、
     /// 不结算为后台证据；无 `I` 的旧/异常序列仍按窗口内字节证据结算。
     /// `command` 为即将开始的命令文本，用于识别先于 `I` 到达的输入回显。
-    fn finish_background_window(&mut self, command: &str) {
+    fn finish_background_window(&mut self, command: &str, writer_clean: bool) {
         if self.input_active {
             self.clear_late_pty();
         } else {
-            self.settle_late_pty(None, None, Some(command));
+            self.settle_late_pty(None, None, Some(command), writer_clean);
         }
         self.post_command = false;
         self.prompt_active = false;
@@ -647,74 +886,215 @@ impl ManagedTranscript {
     ///
     /// 仅用于 `D..A` 与无 `I` 的 `B..C` 窗口；host 自己写出的 prompt、
     /// 输入回显与输出镜像可能因双通道乱序落入迟到窗口，按 host 上报的
-    /// prompt 文本、上一条命令文本与其输出覆盖排除；剩余未覆盖内容才算
-    /// 后台写者证据。返回被标为 incomplete 的上一条已结束记录 id。
+    /// prompt 文本、上一条命令文本与其输出覆盖排除。剩余未覆盖内容：
+    /// - 上一条有 `O`（mixed/host）：标 `incomplete` + 后台写者警告；
+    /// - 上一条无 `O` 且当前事件 OS 探测为 `clean`：视为该命令自身的迟到
+    ///   PTY 输出，并入 `pty_window` 输出（`incomplete` 不变）；
+    /// - 其余（写者残差/未知或无 `O` 但非 clean）：标 `incomplete`。
     fn settle_late_pty(
         &mut self,
         new_prompt: Option<&str>,
         old_prompt: Option<&str>,
         extra_echo: Option<&str>,
+        writer_clean: bool,
     ) -> Option<String> {
-        let polluted = self.late_polluted(new_prompt, old_prompt, extra_echo);
-        let changed = if polluted {
-            self.mark_previous_incomplete()
-        } else {
-            None
-        };
-        self.clear_late_pty();
-        changed
+        self.flush_late_pty_pending();
+        let raw = std::mem::take(&mut self.late_pty);
+        let truncated = std::mem::take(&mut self.late_pty_truncated);
+        let invalid = std::mem::take(&mut self.late_pty_invalid);
+        if raw.is_empty() && !truncated && !invalid {
+            return None;
+        }
+        let old = old_prompt.unwrap_or(&self.prompt_text).to_string();
+        let new = new_prompt.unwrap_or(&self.prompt_text).to_string();
+        let previous_command = self
+            .records
+            .back()
+            .map(|record| record.command.clone())
+            .unwrap_or_default();
+        let previous_output = self
+            .records
+            .back()
+            .map(|record| record.output.clone())
+            .unwrap_or_default();
+        let prompts = [old.as_str(), new.as_str(), self.prompt_text.as_str()];
+        let attribution = attribute_late(
+            LateBytes {
+                raw: &raw,
+                truncated,
+                invalid,
+            },
+            &prompts,
+            None,
+            extra_echo,
+            &previous_command,
+            &previous_output,
+            false,
+        );
+        self.apply_late_attribution(attribution, writer_clean)
     }
 
-    /// `late_pty` 是否包含未被 host-owned 文本精确覆盖的内容。
+    /// 结算新 host 在 `B` 上报的 `A..B` 窗口 PTY 字节。
     ///
-    /// - `new_prompt`：`A` 事件上报的本次 prompt 文本；
-    /// - `old_prompt`：上一条命令所在 prompt 文本（识别其回显前缀）；
-    /// - `extra_echo`：`C` 边界即将执行的命令文本（识别先于 `I` 到达的回显）。
-    ///
-    /// 覆盖判定只接受规范化总体序列的精确拼接（prompt/输出镜像/精确回显），
-    /// 不做逐行子串匹配，避免 native 短文本被 host 输出吞掉。
-    fn late_polluted(
-        &self,
-        new_prompt: Option<&str>,
-        old_prompt: Option<&str>,
-        extra_echo: Option<&str>,
-    ) -> bool {
-        if self.late_pty_truncated || self.late_pty_invalid {
-            return true;
+    /// `host_text` 是 host 在 `A..B` 写出的 host-owned 文本（prompt、换行、
+    /// prompt 函数延后写入、feedback 等）；精确剥离后剩余未覆盖字节才是迟到的
+    /// 上一条命令输出（native）或窗口内写者证据。旧 host 无此字段时不会调用，
+    /// 保持不归因的兼容路径。
+    fn settle_prompt_window_pty(
+        &mut self,
+        captured: &str,
+        capture_valid: bool,
+        old_prompt: &str,
+        new_prompt: &str,
+        host_text: &str,
+        writer_clean: bool,
+    ) -> Option<String> {
+        if captured.is_empty() && capture_valid {
+            return None;
         }
-        let lines = visible_lines(&self.late_pty);
-        if lines.is_empty() {
-            return false;
-        }
-        let previous = self.records.back();
-        let previous_command = previous.map(|record| record.command.as_str()).unwrap_or("");
-        let previous_output = previous.map(|record| record.output.as_str()).unwrap_or("");
-        let old_prompt = old_prompt.unwrap_or(&self.prompt_text);
-        let new_prompt = new_prompt.unwrap_or(&self.prompt_text);
+        let previous_command = self
+            .records
+            .back()
+            .map(|record| record.command.clone())
+            .unwrap_or_default();
+        let previous_output = self
+            .records
+            .back()
+            .map(|record| record.output.clone())
+            .unwrap_or_default();
         let prompts = [old_prompt, new_prompt, self.prompt_text.as_str()];
+        let attribution = attribute_late(
+            LateBytes {
+                raw: captured,
+                truncated: !capture_valid,
+                invalid: false,
+            },
+            &prompts,
+            Some(host_text),
+            None,
+            &previous_command,
+            &previous_output,
+            writer_clean,
+        );
+        self.apply_late_attribution(attribution, writer_clean)
+    }
 
-        let mut remaining = strip_leading_prompt_lines(&lines, &prompts);
-        if !previous_command.is_empty() {
-            let count = echo_line_count(remaining, previous_command, old_prompt);
-            remaining = &remaining[count..];
-        }
-        if let Some(extra) = extra_echo {
-            let count = echo_line_count(remaining, extra, new_prompt);
-            remaining = &remaining[count..];
-        }
-        remaining = strip_leading_prompt_lines(remaining, &prompts);
-        let residual = squash_lines(remaining);
-        if residual.is_empty() {
+    /// `late_pty`（B..I 过渡窗）是否已含已知 prompt 行。
+    fn late_pty_contains_known_prompt(&self) -> bool {
+        let prompt_lines = known_prompt_lines(&self.prompt_text);
+        if prompt_lines.is_empty() || self.late_pty.is_empty() {
             return false;
         }
-        let mut references: Vec<String> = Vec::new();
-        for raw in [old_prompt, new_prompt, self.prompt_text.as_str(), previous_output] {
-            let normalized = normalize_text(raw);
-            if !normalized.is_empty() && !references.contains(&normalized) {
-                references.push(normalized);
+        visible_lines(&self.late_pty)
+            .iter()
+            .any(|line| prompt_lines.contains(&squash_text(line)))
+    }
+
+    /// `I..C` 输入阶段：用完整窗口缓冲识别已知 prompt 行（支持 prompt 行/native
+    /// 行跨 chunk 拆分），把 prompt 行之前的可见行归因到上一条命令；prompt 行
+    /// 之后（输入回显/编辑）忽略。仅新 host 启用。
+    fn try_settle_input_window(&mut self) -> Option<String> {
+        if !self.prompt_reported_host || self.records.back().is_none() || self.input_prompt_seen {
+            return None;
+        }
+        let prompt_lines = known_prompt_lines(&self.prompt_text);
+        if prompt_lines.is_empty() {
+            return None;
+        }
+        let lines = visible_lines(&self.input_pty);
+        let split = lines
+            .iter()
+            .position(|line| prompt_lines.contains(&squash_text(line)))?;
+        let prefix = lines[..split].join("\n");
+        self.input_prompt_seen = true;
+        self.prompt_render_pending = false;
+        // 已识别 prompt 行说明完整前缀已入缓冲；prompt 行之后的截断不污染前缀。
+        self.attribute_input_prefix(&prefix, self.input_pty_invalid, None)
+    }
+
+    /// 对 `I..C` 收集到的迟到前缀按整体序列精确覆盖归因到上一条命令；
+    /// `unrecoverable` 表示截断/非法 UTF-8（无法并入文本，标 incomplete）。
+    fn attribute_input_prefix(
+        &mut self,
+        raw: &str,
+        unrecoverable: bool,
+        extra_echo: Option<&str>,
+    ) -> Option<String> {
+        if raw.is_empty() && !unrecoverable {
+            return None;
+        }
+        let previous_command = self
+            .records
+            .back()
+            .map(|record| record.command.clone())
+            .unwrap_or_default();
+        let previous_output = self
+            .records
+            .back()
+            .map(|record| record.output.clone())
+            .unwrap_or_default();
+        let prompt = self.prompt_text.clone();
+        let prompts = [prompt.as_str()];
+        let attribution = attribute_late(
+            LateBytes {
+                raw,
+                truncated: unrecoverable,
+                invalid: false,
+            },
+            &prompts,
+            None,
+            extra_echo,
+            &previous_command,
+            &previous_output,
+            false,
+        );
+        let clean = self.input_writer_clean;
+        self.apply_late_attribution(attribution, clean)
+    }
+
+    /// 应用迟到 PTY 字节归因结果。
+    fn apply_late_attribution(
+        &mut self,
+        attribution: LateAttribution,
+        writer_clean: bool,
+    ) -> Option<String> {
+        if !attribution.polluted {
+            return None;
+        }
+        let can_fold = writer_clean && !attribution.residual_lines.is_empty();
+        let unrecoverable = attribution.unrecoverable;
+        let limit = self.per_command_limit;
+        {
+            let record = self.records.back_mut()?;
+            if record.status == ManagedStatus::Running {
+                return None;
+            }
+            if writer_clean
+                && !record.seen_output
+                && !record.saw_output_event
+                && (can_fold || unrecoverable)
+            {
+                if can_fold {
+                    let mut addition = String::new();
+                    if !record.output.is_empty() && !record.output.ends_with('\n') {
+                        addition.push('\n');
+                    }
+                    addition.push_str(&attribution.residual_lines.join("\n"));
+                    addition.push('\n');
+                    if append_bounded(&mut record.output, &addition, limit) {
+                        record.incomplete = true;
+                    }
+                }
+                if unrecoverable {
+                    record.incomplete = true;
+                }
+                record.source = SOURCE_PTY_WINDOW.to_string();
+                let id = record.id.clone();
+                self.revision += 1;
+                return Some(id);
             }
         }
-        !covered_by_exact_refs(&residual, &references)
+        self.mark_previous_incomplete()
     }
 
     /// 把上一条已结束记录标为 `incomplete` 并置后台输出警告标志。
@@ -752,6 +1132,193 @@ impl ManagedTranscript {
         }
         self.records.len() - 1
     }
+}
+
+/// 迟到 PTY 字节的归因结果。
+struct LateAttribution {
+    /// 是否含未覆盖内容（native 段、后台写者或不可恢复字节）。
+    polluted: bool,
+    /// 是否因截断/非法 UTF-8 无法恢复文本。
+    unrecoverable: bool,
+    /// 精确剥离 host-owned 文本/回显后剩余的可见行。
+    residual_lines: Vec<String>,
+}
+
+impl LateAttribution {
+    /// 无迟到内容或全部被 host-owned 文本覆盖。
+    fn clean() -> Self {
+        Self {
+            polluted: false,
+            unrecoverable: false,
+            residual_lines: Vec::new(),
+        }
+    }
+}
+
+/// 归因窗口的原始字节与完整性标记。
+struct LateBytes<'a> {
+    /// 原始 PTY 文本。
+    raw: &'a str,
+    /// 是否因超限截断。
+    truncated: bool,
+    /// 是否含非法 UTF-8。
+    invalid: bool,
+}
+
+/// 迟到窗口归因：剥离 host-owned 可见行（prompt/feedback/B 上报文本）与
+/// 精确输入回显后，剩余序列必须能被 prompt/host 文本/上一条输出镜像的精确
+/// 拼接覆盖；否则视为未覆盖（native 段或后台写者证据）。
+fn attribute_late(
+    bytes: LateBytes<'_>,
+    prompts: &[&str],
+    host_text: Option<&str>,
+    extra_echo: Option<&str>,
+    previous_command: &str,
+    previous_output: &str,
+    allow_host_fragment: bool,
+) -> LateAttribution {
+    let LateBytes {
+        raw,
+        truncated,
+        invalid,
+    } = bytes;
+    let echo_prompt = prompts.first().copied().unwrap_or("");
+    if raw.is_empty() && !truncated && !invalid {
+        return LateAttribution::clean();
+    }
+    let owned = host_owned_lines(prompts, host_text);
+    let mut remaining: Vec<String> = visible_lines(raw)
+        .into_iter()
+        .filter(|line| {
+            let squashed = squash_text(line);
+            squashed.is_empty() || !owned.contains(&squashed)
+        })
+        .collect();
+    if !previous_command.is_empty() {
+        let count = echo_line_count(&remaining, previous_command, echo_prompt);
+        if count > 0 {
+            remaining.drain(..count);
+        }
+    }
+    if let Some(extra) = extra_echo {
+        let echo_prompt = prompts.get(1).copied().unwrap_or(echo_prompt);
+        if let Some((start, count)) = find_echo_lines(&remaining, extra, echo_prompt) {
+            remaining.drain(start..start + count);
+        }
+    }
+    if truncated || invalid {
+        return LateAttribution {
+            polluted: true,
+            unrecoverable: true,
+            residual_lines: remaining,
+        };
+    }
+    if remaining.is_empty() {
+        return LateAttribution::clean();
+    }
+    let residual = squash_lines(&remaining);
+    let mut references: Vec<String> = Vec::new();
+    for raw_ref in prompts
+        .iter()
+        .copied()
+        .chain(host_text)
+        .chain(std::iter::once(previous_output))
+    {
+        let normalized = normalize_text(raw_ref);
+        if !normalized.is_empty() && !references.contains(&normalized) {
+            references.push(normalized);
+        }
+    }
+    let polluted = !(covered_by_exact_refs(&residual, &references)
+        || (allow_host_fragment && host_fragment_covered(&residual, raw, prompts, host_text)));
+    LateAttribution {
+        polluted,
+        unrecoverable: false,
+        residual_lines: remaining,
+    }
+}
+
+/// `A..B` 在 clean 探测下的部分 host-owned 覆盖：仅接受与 prompt/缺省 host
+/// 文本严格相同的前缀或后缀（保留空白，不接受任意中间子串）。
+fn host_fragment_covered(
+    residual: &str,
+    raw: &str,
+    prompts: &[&str],
+    host_text: Option<&str>,
+) -> bool {
+    if residual.is_empty() {
+        return true;
+    }
+    let candidate = preserve_visible_text(raw);
+    if candidate.is_empty() {
+        return false;
+    }
+    prompts
+        .iter()
+        .copied()
+        .chain(host_text)
+        .map(preserve_visible_text)
+        .any(|reference| {
+            !reference.is_empty()
+                && (reference.starts_with(&candidate) || reference.ends_with(&candidate))
+        })
+}
+
+/// 剥 ANSI 并保留空白的可见文本（仅去掉控制字符与首尾换行），用于 `A..B`
+/// 部分 prompt/host 文本的严格前后缀比较。
+fn preserve_visible_text(raw: &str) -> String {
+    let cleaned = strip_ansi(raw);
+    let filtered: String = cleaned
+        .chars()
+        .filter(|ch| *ch == ' ' || *ch == '\t' || *ch == '\n' || !ch.is_control())
+        .collect();
+    filtered.trim_matches('\n').to_string()
+}
+
+/// 在完整窗口行中寻找精确的命令回显（整行等于命令，或 prompt 后缀 + 完整命令；
+/// 可位于前面已有 native 行之后）。返回 `(起始行, 行数)`。
+fn find_echo_lines(lines: &[String], command: &str, prompt: &str) -> Option<(usize, usize)> {
+    if command.is_empty() {
+        return None;
+    }
+    for start in 0..lines.len() {
+        let count = echo_line_count(&lines[start..], command, prompt);
+        if count > 0 {
+            return Some((start, count));
+        }
+    }
+    None
+}
+
+/// 从 `I..C` 输入阶段缓冲中提取与即将执行的命令精确匹配的回显行。
+fn extract_input_echo(input: &str, command: &str, prompt: &str) -> Option<String> {
+    let lines = visible_lines(input);
+    let (start, count) = find_echo_lines(&lines, command, prompt)?;
+    Some(lines[start..start + count].join("\n"))
+}
+
+/// 收集 prompt 文本的规范化可见行（squash 后非空行），用于识别输入窗口中的
+/// prompt 边界。
+fn known_prompt_lines(prompt: &str) -> Vec<String> {
+    visible_lines(prompt)
+        .into_iter()
+        .map(|line| squash_text(&line))
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// 收集 host-owned 可见行（squash 后精确比较），来自 prompt 文本与 B 上报文本。
+fn host_owned_lines(prompts: &[&str], host_text: Option<&str>) -> Vec<String> {
+    let mut owned = Vec::new();
+    for text in prompts.iter().copied().chain(host_text) {
+        for line in visible_lines(text) {
+            let squashed = squash_text(&line);
+            if !squashed.is_empty() && !owned.contains(&squashed) {
+                owned.push(squashed);
+            }
+        }
+    }
+    owned
 }
 
 /// 把文本规范化为可见行：剥 ANSI、去控制字符、按 LF 折行、逐行去首尾空白、丢空行。
@@ -918,7 +1485,7 @@ fn pty_text_covered(residual: &str, output: &str, prompt: &str) -> bool {
     covered_by_exact_refs(residual, &references)
 }
 
-/// `B`/`C`/`D` 的写者探测证据分类。
+/// `A`/`B`/`C`/`D` 的写者探测证据分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriterEvidence {
     /// 探测确认无其它写者。
@@ -941,6 +1508,79 @@ fn writer_evidence(event: &ShellEvent) -> WriterEvidence {
 /// 去掉命令文本末尾的 CR/LF。
 fn clean_command(command: &str) -> String {
     command.trim_end_matches(['\r', '\n']).to_string()
+}
+
+/// 按 UTF-8 流式解码追加 PTY 字节：跨 chunk 被切开的合法多字节序列暂存到
+/// `pending`，下次继续；只有真正非法字节才置 `invalid`（保留替换符）并继续。
+fn append_pty_bytes(
+    text: &mut String,
+    pending: &mut Vec<u8>,
+    truncated: &mut bool,
+    invalid: &mut bool,
+    data: &[u8],
+    limit: usize,
+) {
+    if data.is_empty() {
+        return;
+    }
+    let mut combined = std::mem::take(pending);
+    combined.extend_from_slice(data);
+    let mut offset = 0;
+    while offset < combined.len() {
+        match std::str::from_utf8(&combined[offset..]) {
+            Ok(valid) => {
+                if append_bounded(text, valid, limit) {
+                    *truncated = true;
+                }
+                offset = combined.len();
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                if valid_up_to > 0 {
+                    let valid =
+                        std::str::from_utf8(&combined[offset..offset + valid_up_to]).unwrap_or("");
+                    if append_bounded(text, valid, limit) {
+                        *truncated = true;
+                    }
+                    offset += valid_up_to;
+                }
+                match error.error_len() {
+                    Some(length) => {
+                        *invalid = true;
+                        let lossy =
+                            String::from_utf8_lossy(&combined[offset..offset + length]).into_owned();
+                        if append_bounded(text, &lossy, limit) {
+                            *truncated = true;
+                        }
+                        offset += length;
+                    }
+                    None => {
+                        *pending = combined[offset..].to_vec();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 窗口关闭时 flush 未完整 UTF-8 尾字节：残尾按非法处理（追加替换符）。
+fn flush_pty_bytes(
+    text: &mut String,
+    pending: &mut Vec<u8>,
+    truncated: &mut bool,
+    invalid: &mut bool,
+    limit: usize,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    *invalid = true;
+    let lossy = String::from_utf8_lossy(pending).into_owned();
+    pending.clear();
+    if append_bounded(text, &lossy, limit) {
+        *truncated = true;
+    }
 }
 
 /// 按字节上限追加文本（按 UTF-8 字符边界截断）；返回是否发生截断。
@@ -977,7 +1617,7 @@ fn now_ms() -> i64 {
     (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
 
-/// 剥离 ANSI 转义序列（复用会话树同款清洗）。
+/// 剥 ANSI 转义序列（复用会话树同款清洗）。
 fn strip_ansi(input: &str) -> String {
     crate::output::strip_ansi(input)
 }
@@ -986,7 +1626,7 @@ fn strip_ansi(input: &str) -> String {
 mod tests {
     use super::*;
 
-    /// 构造基础事件：B/C/D 显式给 Clean，其余事件不带写者字段。
+    /// 构造基础事件：`B`/`C`/`D` 显式给 Clean，`A` 默认 None（模拟旧 host 缺失），其余不带写者字段。
     fn event(kind: ShellEventKind) -> ShellEvent {
         let pty_writers = match kind {
             ShellEventKind::PromptEnd
@@ -1008,7 +1648,7 @@ mod tests {
         }
     }
 
-    /// 构造带指定写者状态的 B/C/D 事件。
+    /// 构造带指定写者状态的 `A`/`B`/`C`/`D` 事件。
     fn event_with_writers(kind: ShellEventKind, writers: Option<PtyWriters>) -> ShellEvent {
         let mut value = event(kind);
         value.pty_writers = writers;
@@ -1643,6 +2283,28 @@ mod tests {
         event
     }
 
+    /// 新 host 的 `A`：携带 prompt 文本与写者探测。
+    fn prompt_start_with_writers(prompt: &str, writers: PtyWriters) -> ShellEvent {
+        let mut event = prompt_start_with_prompt(prompt);
+        event.pty_writers = Some(writers);
+        event
+    }
+
+    /// 新 host 的 `B`：携带 A..B host 文本与写者探测。
+    fn prompt_end_with_host(host_text: &str, writers: PtyWriters) -> ShellEvent {
+        let mut event = event(ShellEventKind::PromptEnd);
+        event.command = Some(host_text.to_string());
+        event.pty_writers = Some(writers);
+        event
+    }
+
+    /// 新 host 的 `C`。
+    fn command_start(command: &str) -> ShellEvent {
+        let mut event = event(ShellEventKind::CommandStart);
+        event.command = Some(command.to_string());
+        event
+    }
+
     #[test]
     fn pure_host_output_mirror_and_echo_are_not_mixed_incomplete() {
         for pty in [
@@ -1942,6 +2604,959 @@ mod tests {
         assert_eq!(changed, None);
         let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
         assert_eq!(executed.incomplete, Some(false));
+        assert!(!transcript.take_background_output());
+    }
+
+    #[test]
+    fn pure_native_late_output_in_d_to_a_with_clean_probe_is_merged() {
+        // ConPTY 异步：native 输出在 D 之后才进 PTY（落入 D..A）；A 的 OS 探测为
+        // clean（命令自己的子进程已退出，无其它写者）时，按该命令的迟到 PTY 输出
+        // 并入 pty_window，不误标 incomplete。
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let command = "cmd /c echo native";
+        let id = transcript.begin_pending(command, 9_200);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some(command.to_string());
+        transcript.apply(&start);
+        transcript.append_pty(b"cmd /c echo native\r\n");
+        transcript.apply(&end_event(0));
+
+        transcript.append_pty(b"native\r\n");
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        let changed = transcript.apply(&prompt);
+        assert_eq!(changed.as_deref(), Some(id.as_str()));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert!(executed.output.contains("native"), "output={:?}", executed.output);
+        assert_eq!(
+            transcript.read(None, Some(&id)).commands[0].source,
+            SOURCE_PTY_WINDOW
+        );
+        assert!(!transcript.take_background_output());
+    }
+
+    #[test]
+    fn pure_native_late_output_in_a_to_b_with_clean_b_is_merged() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let command = "cmd /c echo native";
+        let id = transcript.begin_pending(command, 9_250);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some(command.to_string());
+        transcript.apply(&start);
+        transcript.append_pty(b"cmd /c echo native\r\n");
+        transcript.apply(&end_event(0));
+
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&prompt);
+        transcript.append_pty(b"native\r\nPS> ");
+        let mut end = event(ShellEventKind::PromptEnd);
+        end.command = Some("PS> ".to_string());
+        end.pty_writers = Some(PtyWriters::Clean);
+        let changed = transcript.apply(&end);
+        assert_eq!(changed.as_deref(), Some(id.as_str()));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert!(executed.output.contains("native"), "output={:?}", executed.output);
+        assert!(!transcript.take_background_output());
+    }
+
+    #[test]
+    fn mixed_late_output_in_a_to_b_is_attributed_with_host_text() {
+        // ConPTY 异步：mixed 命令的 native 段在 A..B 才进 PTY。B 上报 A..B 的
+        // host-owned 文本（prompt）后，精确剥离 prompt 仍剩 native → incomplete。
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let command = "Write-Output host; cmd /c echo native";
+        let id = transcript.begin_pending(command, 9_300);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some(command.to_string());
+        transcript.apply(&start);
+        transcript.apply(&output_event("host\r\n"));
+        transcript.append_pty(b"echo\r\n\x1b[mhost\r\n");
+        transcript.apply(&end_event(0));
+
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&prompt);
+        transcript.append_pty(b"native\r\nPS> ");
+        let mut end = event(ShellEventKind::PromptEnd);
+        end.command = Some("PS> ".to_string());
+        end.pty_writers = Some(PtyWriters::Clean);
+        let changed = transcript.apply(&end);
+        assert_eq!(changed.as_deref(), Some(id.as_str()));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(true));
+        assert_eq!(executed.output, "host\r\n");
+        assert!(transcript.take_background_output());
+    }
+
+    #[test]
+    fn mixed_late_output_in_d_to_a_with_clean_probe_still_marks_incomplete() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("mixed", 9_350);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("mixed".to_string());
+        transcript.apply(&start);
+        transcript.apply(&output_event("host\r\n"));
+        transcript.append_pty(b"\x1b[mhost\r\n");
+        transcript.apply(&end_event(0));
+
+        transcript.append_pty(b"native\r\n");
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        let changed = transcript.apply(&prompt);
+        assert_eq!(changed.as_deref(), Some(id.as_str()));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(true));
+        assert_eq!(executed.output, "host\r\n");
+    }
+
+    #[test]
+    fn pure_host_prompt_and_feedback_in_a_to_b_with_host_text_not_incomplete() {
+        // 纯 host 命令的 A..B 只有 prompt/feedback/prompt 函数写入；B 上报这些
+        // host-owned 文本后精确覆盖，不把上一条命令误标 incomplete。
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        transcript.apply(&prompt_start_with_prompt("PS> "));
+        transcript.apply(&event(ShellEventKind::PromptEnd));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        let id = transcript.begin_pending("Write-Output 'ok'", 9_400);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("Write-Output 'ok'".to_string());
+        transcript.apply(&start);
+        transcript.apply(&output_event("ok\r\n"));
+        transcript.append_pty(b"\x1b[mok\r\n");
+        transcript.apply(&end_event(0));
+
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&prompt);
+        transcript.append_pty(b"\x1b[2Jfeedback-line\r\nprompt-side\r\nPS> ");
+        let mut end = event(ShellEventKind::PromptEnd);
+        end.command = Some("feedback-line\r\nprompt-side\r\nPS> ".to_string());
+        end.pty_writers = Some(PtyWriters::Clean);
+        let changed = transcript.apply(&end);
+        assert_eq!(changed, None);
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert_eq!(executed.output, "ok\r\n");
+        assert!(!transcript.take_background_output());
+    }
+
+    #[test]
+    fn prompt_change_in_a_to_b_with_host_text_not_incomplete() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("Write-Output 'ok'", 9_450);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("Write-Output 'ok'".to_string());
+        transcript.apply(&start);
+        transcript.apply(&output_event("ok\r\n"));
+        transcript.append_pty(b"\x1b[mok\r\n");
+        transcript.apply(&end_event(0));
+
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("C:\\new> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&prompt);
+        transcript.append_pty(b"C:\\new> ");
+        let mut end = event(ShellEventKind::PromptEnd);
+        end.command = Some("C:\\new> ".to_string());
+        end.pty_writers = Some(PtyWriters::Clean);
+        let changed = transcript.apply(&end);
+        assert_eq!(changed, None);
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert!(!transcript.take_background_output());
+    }
+
+    #[test]
+    fn pure_native_late_output_before_prompt_in_input_window_is_merged() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        transcript.apply(&prompt_start_with_prompt("PS> "));
+        transcript.apply(&event(ShellEventKind::PromptEnd));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        let command = "cmd /c echo native";
+        let id = transcript.begin_pending(command, 9_600);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some(command.to_string());
+        transcript.apply(&start);
+        transcript.append_pty(b"\x1b[93mcmd /c echo native\r\n");
+        transcript.apply(&end_event(0));
+
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&prompt);
+        let mut end = event(ShellEventKind::PromptEnd);
+        end.command = Some("PS> ".to_string());
+        end.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&end);
+        transcript.apply(&event(ShellEventKind::InputStart));
+        // ConPTY 把尾部 native 输出与滞后 prompt 合并刷到 I..C。
+        transcript.append_pty(b"native\r\nPS> ");
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert!(executed.output.contains("native"), "output={:?}", executed.output);
+        assert!(!transcript.take_background_output());
+    }
+
+    #[test]
+    fn mixed_late_output_before_prompt_in_input_window_marks_incomplete() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        transcript.apply(&prompt_start_with_prompt("PS> "));
+        transcript.apply(&event(ShellEventKind::PromptEnd));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        let command = "Write-Output host; cmd /c echo native";
+        let id = transcript.begin_pending(command, 9_650);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some(command.to_string());
+        transcript.apply(&start);
+        transcript.apply(&output_event("host\r\n"));
+        transcript.append_pty(b"\x1b[mhost\r\n");
+        transcript.apply(&end_event(0));
+
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&prompt);
+        let mut end = event(ShellEventKind::PromptEnd);
+        end.command = Some("PS> ".to_string());
+        end.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&end);
+        transcript.apply(&event(ShellEventKind::InputStart));
+        transcript.append_pty(b"native\r\nPS> ");
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(true));
+        assert_eq!(executed.output, "host\r\n");
+    }
+
+    #[test]
+    fn input_window_hidden_mirror_before_prompt_not_incomplete() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        transcript.apply(&prompt_start_with_prompt("PS> "));
+        transcript.apply(&event(ShellEventKind::PromptEnd));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        let id = transcript.begin_pending("Write-Output 'ok'", 9_700);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("Write-Output 'ok'".to_string());
+        transcript.apply(&start);
+        transcript.apply(&output_event("ok\r\n"));
+        transcript.append_pty(b"\x1b[mok\r\n");
+        transcript.apply(&end_event(0));
+
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&prompt);
+        let mut end = event(ShellEventKind::PromptEnd);
+        end.command = Some("PS> ".to_string());
+        end.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&end);
+        transcript.apply(&event(ShellEventKind::InputStart));
+        transcript.append_pty(b"\x1b[mok\r\nPS> ");
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert!(!transcript.take_background_output());
+    }
+
+    #[test]
+    fn input_echo_after_prompt_line_in_input_window_is_ignored() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        transcript.apply(&prompt_start_with_prompt("PS> "));
+        transcript.apply(&event(ShellEventKind::PromptEnd));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        let id = transcript.begin_pending("cmd /c echo x", 9_750);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("cmd /c echo x".to_string());
+        transcript.apply(&start);
+        transcript.append_pty(b"cmd /c echo x\r\n");
+        transcript.apply(&end_event(0));
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&prompt);
+        let mut end = event(ShellEventKind::PromptEnd);
+        end.command = Some("PS> ".to_string());
+        end.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&end);
+        transcript.apply(&event(ShellEventKind::InputStart));
+        transcript.append_pty(b"PS> next-command\r\n");
+        let new_id = transcript.begin_pending("next-command", 9_760);
+        let mut next = event(ShellEventKind::CommandStart);
+        next.command = Some("next-command".to_string());
+        transcript.apply(&next);
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert!(!transcript.take_background_output());
+        transcript.apply(&end_event(0));
+        let current = transcript.exec_result(&new_id).expect("新命令应可读");
+        assert_eq!(current.output.matches("next-command").count(), 1);
+    }
+
+    #[test]
+    fn late_fold_respects_limit_and_marks_incomplete() {
+        let mut transcript = ManagedTranscript::new(1, 4);
+        let id = transcript.begin_pending("cmd /c echo x", 9_800);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("cmd /c echo x".to_string());
+        transcript.apply(&start);
+        transcript.apply(&end_event(0));
+        assert_eq!(
+            transcript.read(None, Some(&id)).commands[0].source,
+            SOURCE_SHELL_INTEGRATION
+        );
+
+        transcript.append_pty(b"1234");
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&prompt);
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.output, "1234");
+        assert_eq!(executed.incomplete, Some(true));
+        assert_eq!(
+            transcript.read(None, Some(&id)).commands[0].source,
+            SOURCE_PTY_WINDOW
+        );
+    }
+
+    #[test]
+    fn late_fold_sets_pty_window_source_when_d_initially_empty() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("cmd /c echo native", 9_820);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("cmd /c echo native".to_string());
+        transcript.apply(&start);
+        transcript.apply(&end_event(0));
+        assert_eq!(
+            transcript.read(None, Some(&id)).commands[0].source,
+            SOURCE_SHELL_INTEGRATION
+        );
+
+        transcript.append_pty(b"native\r\n");
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&prompt);
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert_eq!(executed.output, "native\n");
+        assert_eq!(
+            transcript.read(None, Some(&id)).commands[0].source,
+            SOURCE_PTY_WINDOW
+        );
+    }
+
+    #[test]
+    fn input_window_late_output_split_across_chunks_marks_mixed() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        transcript.apply(&prompt_start_with_prompt("PS> "));
+        transcript.apply(&event(ShellEventKind::PromptEnd));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        let command = "Write-Output host; cmd /c echo native";
+        let id = transcript.begin_pending(command, 9_840);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some(command.to_string());
+        transcript.apply(&start);
+        transcript.apply(&output_event("host\r\n"));
+        transcript.append_pty(b"\x1b[mhost\r\n");
+        transcript.apply(&end_event(0));
+
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&prompt);
+        let mut end = event(ShellEventKind::PromptEnd);
+        end.command = Some("PS> ".to_string());
+        end.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&end);
+        transcript.apply(&event(ShellEventKind::InputStart));
+        transcript.append_pty(b"native\r\n");
+        transcript.append_pty(b"PS> ");
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(true));
+        assert_eq!(executed.output, "host\r\n");
+    }
+
+    #[test]
+    fn input_window_late_output_split_across_chunks_merges_pure_native() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        transcript.apply(&prompt_start_with_prompt("PS> "));
+        transcript.apply(&event(ShellEventKind::PromptEnd));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        let id = transcript.begin_pending("cmd /c echo x", 9_860);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("cmd /c echo x".to_string());
+        transcript.apply(&start);
+        transcript.apply(&end_event(0));
+
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&prompt);
+        let mut end = event(ShellEventKind::PromptEnd);
+        end.command = Some("PS> ".to_string());
+        end.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&end);
+        transcript.apply(&event(ShellEventKind::InputStart));
+        transcript.append_pty(b"native\r\n");
+        transcript.append_pty(b"PS> ");
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert_eq!(executed.output, "native\n");
+        assert_eq!(
+            transcript.read(None, Some(&id)).commands[0].source,
+            SOURCE_PTY_WINDOW
+        );
+    }
+
+    #[test]
+    fn input_window_pending_without_prompt_is_settled_at_command_start() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("cmd /c echo x", 9_880);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some("cmd /c echo x".to_string());
+        transcript.apply(&start);
+        transcript.apply(&end_event(0));
+
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&prompt);
+        let mut end = event(ShellEventKind::PromptEnd);
+        end.command = Some("PS> ".to_string());
+        end.pty_writers = Some(PtyWriters::Clean);
+        transcript.apply(&end);
+        transcript.apply(&event(ShellEventKind::InputStart));
+        transcript.append_pty(b"native-tail\r\n");
+        let _ = transcript.begin_pending("cmd /c echo next", 9_900);
+        let mut next = event(ShellEventKind::CommandStart);
+        next.command = Some("cmd /c echo next".to_string());
+        transcript.apply(&next);
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert_eq!(executed.output, "native-tail\n");
+        assert_eq!(
+            transcript.read(None, Some(&id)).commands[0].source,
+            SOURCE_PTY_WINDOW
+        );
+    }
+
+    #[test]
+    fn prompt_start_unknown_writer_sets_unverified_but_missing_old_host_does_not() {
+        let mut unknown =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = Some(PtyWriters::Unknown);
+        unknown.apply(&prompt);
+        assert!(unknown.take_writer_unverified());
+        assert!(!unknown.take_writer_unverified());
+
+        let mut old_host =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let mut prompt = event(ShellEventKind::PromptStart);
+        prompt.command = Some("PS> ".to_string());
+        prompt.pty_writers = None;
+        old_host.apply(&prompt);
+        assert!(!old_host.take_writer_unverified());
+    }
+
+    #[test]
+    fn malformed_output_event_blocks_pty_window_and_marks_incomplete() {
+        for data in [
+            Some("!!!".to_string()),
+            Some(BASE64.encode([0xFF_u8])),
+            None,
+        ] {
+            let mut transcript =
+                ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+            let id = transcript.begin_pending("cmd /c echo x", 10_000);
+            transcript.apply(&command_start("cmd /c echo x"));
+            let mut out = event(ShellEventKind::CommandOutput);
+            out.data = data.clone();
+            transcript.apply(&out);
+            transcript.append_pty(b"pty-text\r\n");
+            transcript.apply(&end_event(0));
+            let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+            assert_eq!(executed.incomplete, Some(true), "data={data:?}");
+            assert_eq!(executed.output, "", "data={data:?}");
+            assert_eq!(
+                transcript.read(None, Some(&id)).commands[0].source,
+                SOURCE_SHELL_INTEGRATION,
+                "data={data:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn limit_zero_and_multibyte_first_char_do_not_bypass_incomplete() {
+        for (limit, chunk) in [(0_usize, &b"abc"[..]), (1_usize, &b"\xc3\xa9"[..])] {
+            let mut transcript = ManagedTranscript::new(1, limit);
+            let id = transcript.begin_pending("cmd /c echo x", 10_100);
+            transcript.apply(&command_start("cmd /c echo x"));
+            transcript.append_pty(chunk);
+            transcript.apply(&end_event(0));
+            let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+            assert_eq!(executed.output, "", "limit={limit}");
+            assert_eq!(executed.incomplete, Some(true), "limit={limit}");
+            assert_eq!(
+                transcript.read(None, Some(&id)).commands[0].source,
+                SOURCE_PTY_WINDOW,
+                "limit={limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn limit_four_splits_multibyte_on_char_boundary_and_flags_incomplete() {
+        let mut transcript = ManagedTranscript::new(1, 4);
+        let id = transcript.begin_pending("cmd /c echo x", 10_150);
+        transcript.apply(&command_start("cmd /c echo x"));
+        transcript.append_pty("ééé".as_bytes());
+        transcript.apply(&end_event(0));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.output, "éé");
+        assert_eq!(executed.incomplete, Some(true));
+        assert_eq!(
+            transcript.read(None, Some(&id)).commands[0].source,
+            SOURCE_PTY_WINDOW
+        );
+    }
+
+    #[test]
+    fn input_echo_seed_and_newline_respect_limit() {
+        let mut transcript = ManagedTranscript::new(1, 4);
+        transcript.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        transcript.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        transcript.append_pty(b"abcd");
+        let id = transcript.begin_pending("abcd", 10_200);
+        transcript.apply(&command_start("abcd"));
+        transcript.apply(&end_event(0));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.output, "abcd");
+        assert_eq!(executed.incomplete, Some(true));
+        assert_eq!(
+            transcript.read(None, Some(&id)).commands[0].source,
+            SOURCE_PTY_WINDOW
+        );
+    }
+
+    #[test]
+    fn prompt_window_partial_host_text_is_not_incomplete_but_native_is() {
+        for captured in [&b"PS"[..], &b"> "[..]] {
+            let mut transcript =
+                ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+            let id = transcript.begin_pending("Write-Output 'ok'", 10_250);
+            transcript.apply(&command_start("Write-Output 'ok'"));
+            transcript.apply(&output_event("ok\r\n"));
+            transcript.append_pty(b"\x1b[mok\r\n");
+            transcript.apply(&end_event(0));
+            transcript.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+            transcript.append_pty(captured);
+            transcript.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+            let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+            assert_eq!(
+                executed.incomplete,
+                Some(false),
+                "captured={:?}",
+                String::from_utf8_lossy(captured)
+            );
+        }
+
+        // 中间片段（非严格前缀/后缀）不再视为 host-owned。
+        let mut middle =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = middle.begin_pending("Write-Output 'ok'", 10_255);
+        middle.apply(&command_start("Write-Output 'ok'"));
+        middle.apply(&output_event("ok\r\n"));
+        middle.append_pty(b"\x1b[mok\r\n");
+        middle.apply(&end_event(0));
+        middle.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        middle.append_pty(b"S>");
+        middle.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        assert_eq!(
+            middle.exec_result(&id).unwrap().incomplete,
+            Some(true),
+            "middle fragment S> must not be host-owned"
+        );
+
+        let mut mixed =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = mixed.begin_pending("Write-Output 'ok'", 10_260);
+        mixed.apply(&command_start("Write-Output 'ok'"));
+        mixed.apply(&output_event("ok\r\n"));
+        mixed.append_pty(b"\x1b[mok\r\n");
+        mixed.apply(&end_event(0));
+        mixed.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        mixed.append_pty(b"PS\r\nnative\r\n");
+        mixed.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        assert_eq!(
+            mixed.exec_result(&id).unwrap().incomplete,
+            Some(true),
+            "partial prompt must not swallow real native segment"
+        );
+    }
+
+    #[test]
+    fn prompt_window_multibyte_split_and_fragment_are_not_invalid() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = transcript.begin_pending("Write-Output 'ok'", 10_300);
+        transcript.apply(&command_start("Write-Output 'ok'"));
+        transcript.apply(&output_event("ok\r\n"));
+        transcript.append_pty(b"\x1b[mok\r\n");
+        transcript.apply(&end_event(0));
+        transcript.apply(&prompt_start_with_writers("é> ", PtyWriters::Clean));
+        transcript.append_pty(&[0xC3]);
+        transcript.append_pty(&[0xA9, b'>', b' ']);
+        transcript.apply(&prompt_end_with_host("é> ", PtyWriters::Clean));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+
+        let mut fragment =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        let id = fragment.begin_pending("Write-Output 'ok'", 10_320);
+        fragment.apply(&command_start("Write-Output 'ok'"));
+        fragment.apply(&output_event("ok\r\n"));
+        fragment.append_pty(b"\x1b[mok\r\n");
+        fragment.apply(&end_event(0));
+        fragment.apply(&prompt_start_with_writers("é> ", PtyWriters::Clean));
+        fragment.append_pty("é".as_bytes());
+        fragment.apply(&prompt_end_with_host("é> ", PtyWriters::Clean));
+        let executed = fragment.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+    }
+
+    #[test]
+    fn input_window_prompt_and_native_lines_split_across_chunks() {
+        let mut mixed =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        mixed.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        mixed.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        mixed.apply(&event(ShellEventKind::InputStart));
+        let id = mixed.begin_pending("Write-Output host; cmd /c echo native", 10_350);
+        mixed.apply(&command_start("Write-Output host; cmd /c echo native"));
+        mixed.apply(&output_event("host\r\n"));
+        mixed.append_pty(b"\x1b[mhost\r\n");
+        mixed.apply(&end_event(0));
+        mixed.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        mixed.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        mixed.apply(&event(ShellEventKind::InputStart));
+        mixed.append_pty(b"native\r\nPS");
+        mixed.append_pty(b"> ");
+        assert_eq!(mixed.exec_result(&id).unwrap().incomplete, Some(true));
+        assert_eq!(mixed.exec_result(&id).unwrap().output, "host\r\n");
+
+        let mut pure =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        pure.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        pure.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        pure.apply(&event(ShellEventKind::InputStart));
+        let id = pure.begin_pending("cmd /c echo native", 10_380);
+        pure.apply(&command_start("cmd /c echo native"));
+        pure.apply(&end_event(0));
+        pure.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        pure.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        pure.apply(&event(ShellEventKind::InputStart));
+        pure.append_pty(b"nat");
+        pure.append_pty(b"ive\r\nPS> ");
+        let executed = pure.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert_eq!(executed.output, "native\n");
+        assert_eq!(
+            pure.read(None, Some(&id)).commands[0].source,
+            SOURCE_PTY_WINDOW
+        );
+    }
+
+    #[test]
+    fn input_window_cross_chunk_limit_and_source() {
+        let mut transcript = ManagedTranscript::new(8, 4);
+        transcript.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        transcript.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        let id = transcript.begin_pending("cmd /c echo x", 10_420);
+        transcript.apply(&command_start("cmd /c echo x"));
+        transcript.apply(&end_event(0));
+        transcript.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        transcript.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        transcript.append_pty(b"12");
+        transcript.append_pty(b"34");
+        let _ = transcript.begin_pending("cmd /c echo next", 10_440);
+        transcript.apply(&command_start("cmd /c echo next"));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.output, "1234");
+        assert_eq!(executed.incomplete, Some(true));
+        assert_eq!(
+            transcript.read(None, Some(&id)).commands[0].source,
+            SOURCE_PTY_WINDOW
+        );
+    }
+
+    #[test]
+    fn prompt_start_residual_writer_marks_previous_with_and_without_late_bytes() {
+        for with_late in [false, true] {
+            let mut transcript =
+                ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+            let id = transcript.begin_pending("Write-Output 'ok'", 10_460);
+            transcript.apply(&command_start("Write-Output 'ok'"));
+            transcript.apply(&output_event("ok\r\n"));
+            transcript.append_pty(b"\x1b[mok\r\n");
+            transcript.apply(&end_event(0));
+            if with_late {
+                transcript.append_pty(b"bg\r\n");
+            }
+            let changed = transcript.apply(&prompt_start_with_writers(
+                "PS> ",
+                PtyWriters::Residual,
+            ));
+            assert_eq!(changed.as_deref(), Some(id.as_str()), "with_late={with_late}");
+            let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+            assert_eq!(executed.incomplete, Some(true), "with_late={with_late}");
+            assert!(transcript.take_background_output(), "with_late={with_late}");
+        }
+    }
+
+    #[test]
+    fn prompt_render_pending_tracks_prompt_settlement_and_old_host() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        transcript.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        transcript.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        let _ = transcript.begin_pending("cmd /c echo x", 10_500);
+        transcript.apply(&command_start("cmd /c echo x"));
+        transcript.apply(&end_event(0));
+        assert!(transcript.prompt_render_pending());
+        transcript.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        transcript.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        assert!(transcript.prompt_render_pending());
+        transcript.append_pty(b"PS> ");
+        assert!(!transcript.prompt_render_pending());
+
+        let mut old_host =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        old_host.apply(&event(ShellEventKind::PromptStart));
+        old_host.apply(&event(ShellEventKind::PromptEnd));
+        old_host.apply(&event(ShellEventKind::InputStart));
+        let _ = old_host.begin_pending("cmd /c echo x", 10_550);
+        old_host.apply(&command_start("cmd /c echo x"));
+        old_host.apply(&end_event(0));
+        assert!(!old_host.prompt_render_pending());
+    }
+
+    #[test]
+    fn prompt_render_pending_clears_on_empty_long_prompt_and_command_boundary() {
+        let mut base =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        base.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        base.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        base.apply(&event(ShellEventKind::InputStart));
+        let _ = base.begin_pending("cmd /c echo x", 10_600);
+        base.apply(&command_start("cmd /c echo x"));
+        base.apply(&end_event(0));
+        assert!(base.prompt_render_pending());
+
+        // 空 prompt：B 空捕获且 prompt_text 为空 → 清除等待。
+        let mut empty = base.clone();
+        empty.apply(&prompt_start_with_writers("", PtyWriters::Clean));
+        empty.apply(&prompt_end_with_host("", PtyWriters::Clean));
+        assert!(!empty.prompt_render_pending());
+
+        // 超长/旧 host 无 A.command：InputStart 直接清除等待。
+        let mut long = base.clone();
+        long.apply(&event(ShellEventKind::PromptStart));
+        long.apply(&event(ShellEventKind::PromptEnd));
+        long.apply(&event(ShellEventKind::InputStart));
+        assert!(!long.prompt_render_pending());
+
+        // 下一条 C / X 边界清除等待。
+        let mut next = base.clone();
+        let _ = next.begin_pending("cmd /c echo next", 10_650);
+        next.apply(&command_start("cmd /c echo next"));
+        assert!(!next.prompt_render_pending());
+        let mut abort = base;
+        abort.apply(&event(ShellEventKind::CommandAbort));
+        assert!(!abort.prompt_render_pending());
+    }
+
+    #[test]
+    fn prompt_window_empty_truncated_or_multibyte_marks_incomplete_and_source() {
+        for (limit, chunk) in [(0_usize, &b"PS> "[..]), (1_usize, &b"\xc3\xa9"[..])] {
+            let mut transcript = ManagedTranscript::new(1, limit);
+            transcript.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+            transcript.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+            transcript.apply(&event(ShellEventKind::InputStart));
+            let id = transcript.begin_pending("cmd /c echo x", 10_280);
+            transcript.apply(&command_start("cmd /c echo x"));
+            transcript.apply(&end_event(0));
+            transcript.apply(&prompt_start_with_writers(
+                if limit == 1 { "é> " } else { "PS> " },
+                PtyWriters::Clean,
+            ));
+            transcript.append_pty(chunk);
+            transcript.apply(&prompt_end_with_host(
+                if limit == 1 { "é> " } else { "PS> " },
+                PtyWriters::Clean,
+            ));
+            let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+            assert_eq!(executed.output, "", "limit={limit}");
+            assert_eq!(executed.incomplete, Some(true), "limit={limit}");
+            assert_eq!(
+                transcript.read(None, Some(&id)).commands[0].source,
+                SOURCE_PTY_WINDOW,
+                "limit={limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn input_window_c_no_prompt_strips_prompt_echo_after_native() {
+        for previous_has_output in [false, true] {
+            let mut transcript =
+                ManagedTranscript::new(8, DEFAULT_PER_COMMAND_LIMIT);
+            let id = transcript.begin_pending("cmd /c echo old", 10_600);
+            transcript.apply(&command_start("cmd /c echo old"));
+            if previous_has_output {
+                transcript.apply(&output_event("host\r\n"));
+            }
+            transcript.append_pty(b"\x1b[mold\r\n");
+            transcript.apply(&end_event(0));
+            transcript.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+            transcript.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+            transcript.apply(&event(ShellEventKind::InputStart));
+            transcript.append_pty(b"native\r\nPS> next\r\n");
+            let new_id = transcript.begin_pending("next", 10_650);
+            transcript.apply(&command_start("next"));
+            let previous = transcript.exec_result(&id).expect("上一条应可读");
+            if previous_has_output {
+                assert_eq!(previous.incomplete, Some(true));
+                assert_eq!(previous.output, "host\r\n");
+            } else {
+                assert_eq!(previous.incomplete, Some(false));
+                assert_eq!(previous.output, "old\r\nnative\n");
+                assert_eq!(
+                    transcript.read(None, Some(&id)).commands[0].source,
+                    SOURCE_PTY_WINDOW
+                );
+            }
+            assert!(!previous.output.contains("PS> next"), "echo leaked to previous");
+            transcript.apply(&end_event(0));
+            let current = transcript.exec_result(&new_id).expect("新命令应可读");
+            assert_eq!(current.output.matches("next").count(), 1, "echo duplicated: {}", current.output);
+        }
+    }
+
+    #[test]
+    fn input_window_c_limit_keeps_bounded_incomplete() {
+        let mut transcript = ManagedTranscript::new(8, 10);
+        let id = transcript.begin_pending("cmd /c echo old", 10_700);
+        transcript.apply(&command_start("cmd /c echo old"));
+        transcript.append_pty(b"old\r\n");
+        transcript.apply(&end_event(0));
+        transcript.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        transcript.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        transcript.append_pty(b"native\r\nPS> next\r\n");
+        let _ = transcript.begin_pending("next", 10_750);
+        transcript.apply(&command_start("next"));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert!(executed.output.len() <= 10);
+        assert_eq!(executed.incomplete, Some(true));
+        assert_eq!(
+            transcript.read(None, Some(&id)).commands[0].source,
+            SOURCE_PTY_WINDOW
+        );
+    }
+
+    #[test]
+    fn try_settle_input_window_ignores_truncation_after_prompt_line() {
+        let mut transcript = ManagedTranscript::new(8, 8);
+        transcript.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        transcript.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        let id = transcript.begin_pending("Write-Output 'ok'", 10_800);
+        transcript.apply(&command_start("Write-Output 'ok'"));
+        transcript.apply(&output_event("ok\r\n"));
+        transcript.append_pty(b"\x1b[mok\r\n");
+        transcript.apply(&end_event(0));
+        transcript.apply(&prompt_start_with_writers("PS> ", PtyWriters::Clean));
+        transcript.apply(&prompt_end_with_host("PS> ", PtyWriters::Clean));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        // prompt 行后紧跟超限回显：截断发生在 prompt 行之后，不应把空前缀判 unrecoverable。
+        transcript.append_pty(b"PS> \r\n1234567890");
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+    }
+
+    #[test]
+    fn input_echo_before_command_start_is_kept_in_pty_window() {
+        // ConPTY 回显/事件双通道乱序：输入回显可能在 C 事件应用前就到达
+        // （service 仍处于 I..C 窗口）。C 时精确提取匹配回显作为新命令
+        // pty_window 的前导回显，纯 native 输出不从 transcript 消失。
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        transcript.apply(&prompt_start_with_prompt("PS> "));
+        transcript.apply(&event(ShellEventKind::PromptEnd));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        transcript.append_pty(b"\x1b[?25lcmd /c echo x\r\n");
+        let command = "cmd /c echo x";
+        let id = transcript.begin_pending(command, 9_500);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some(command.to_string());
+        transcript.apply(&start);
+        transcript.apply(&end_event(0));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert!(executed.output.contains("cmd /c echo x"), "output={:?}", executed.output);
+        assert_eq!(
+            transcript.read(None, Some(&id)).commands[0].source,
+            SOURCE_PTY_WINDOW
+        );
+    }
+
+    #[test]
+    fn seeded_input_echo_is_stripped_from_mixed_coverage() {
+        let mut transcript =
+            ManagedTranscript::new(DEFAULT_MANAGED_CAPACITY, DEFAULT_PER_COMMAND_LIMIT);
+        transcript.apply(&prompt_start_with_prompt("PS> "));
+        transcript.apply(&event(ShellEventKind::PromptEnd));
+        transcript.apply(&event(ShellEventKind::InputStart));
+        transcript.append_pty(b"PS> Write-Output host\r\n");
+        let command = "Write-Output host";
+        let id = transcript.begin_pending(command, 9_550);
+        let mut start = event(ShellEventKind::CommandStart);
+        start.command = Some(command.to_string());
+        transcript.apply(&start);
+        transcript.apply(&output_event("host\r\n"));
+        transcript.append_pty(b"\x1b[mhost\r\n");
+        transcript.apply(&end_event(0));
+        let executed = transcript.exec_result(&id).expect("应存在 exec 结果");
+        assert_eq!(executed.incomplete, Some(false));
+        assert_eq!(executed.output, "host\r\n");
         assert!(!transcript.take_background_output());
     }
 

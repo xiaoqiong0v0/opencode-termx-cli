@@ -68,6 +68,20 @@ const run = (line) => handleCliCommand(line, ctx, deps);
 const name = `incomplete-${Date.now()}`;
 let failures = 0;
 
+/** 失败时转储现场（transcript JSON 与 raw read），便于定位偶发问题。 */
+async function dumpFailure(run, name) {
+  try {
+    console.error(`--- dump transcript ---\n${JSON.stringify(JSON.parse(await run(`transcript -s ${name} --json`)), null, 2)}`);
+  } catch (error) {
+    console.error(`dump transcript failed: ${error instanceof Error ? error.message : error}`);
+  }
+  try {
+    console.error(`--- dump raw read ---\n${await run(`read -s ${name} -n 200 --text --source buffer`)}`);
+  } catch (error) {
+    console.error(`dump read failed: ${error instanceof Error ? error.message : error}`);
+  }
+}
+
 /** 运行一条断言并记录结果。 */
 async function check(label, fn) {
   try {
@@ -76,6 +90,7 @@ async function check(label, fn) {
   } catch (error) {
     failures += 1;
     console.error(`FAIL ${label}: ${error instanceof Error ? error.message : error}`);
+    await dumpFailure(run, name);
   }
 }
 

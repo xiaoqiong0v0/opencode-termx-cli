@@ -8,13 +8,13 @@ use serde::{Deserialize, Serialize};
 /// shell 事件类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellEventKind {
-    /// prompt 开始（`A`）：`command` 可选携带本次 prompt 文本。
+    /// prompt 开始（`A`）：`command` 可选携带本次 prompt 文本，`pty_writers` 可携带写 prompt 前的探测结果。
     PromptStart,
-    /// prompt 结束（`B`）。
+    /// prompt 结束（`B`）：`command` 可选携带 `A..B` 窗口内 host-owned 写入文本，`pty_writers` 为窗口探测结果。
     PromptEnd,
-    /// 命令开始（`C`）：`command` 为实际执行的完整命令文本。
+    /// 命令开始（`C`）：`command` 为实际执行的完整命令文本，`pty_writers` 为帧前探测结果。
     CommandStart,
-    /// 命令结束（`D`）。
+    /// 命令结束（`D`）：`pty_writers` 为帧前探测结果。
     CommandEnd,
     /// 命令输出（`O`）：`data` 为 base64 编码的 UTF-8 文本。
     CommandOutput,
@@ -61,7 +61,7 @@ impl ShellEventKind {
     }
 }
 
-/// `B`/`C`/`D` 的 console 写者探测结果（OS 事实，不靠文本/prompt 猜测）。
+/// `A`/`B`/`C`/`D` 的 console 写者探测结果（OS 事实，不靠文本/prompt 猜测）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PtyWriters {
@@ -99,16 +99,17 @@ impl PtyWriters {
 pub struct ShellEvent {
     /// 事件类型。
     pub kind: ShellEventKind,
-    /// `B`/`C`/`D` 由 host 上报的当前 console 写者探测结果；其他事件为 `None`。
+    /// `A`/`B`/`C`/`D` 由 host 上报的当前 console 写者探测结果；其他事件为 `None`。
     ///
-    /// `None` 表示对端未提供该字段，消费方必须按 [`PtyWriters::Unknown`] 显式降级。
+    /// `None` 表示对端未提供该字段；`B`/`C`/`D` 缺失按 [`PtyWriters::Unknown`] 显式降级（`A` 的旧 host 缺失不告警）。
     pub pty_writers: Option<PtyWriters>,
     /// `D` 的退出码；`K` 的 0/1 同步结果；其他事件为 `None`。
     pub code: Option<i32>,
     /// `C`/`D` 的 command-id、`S`/`K` 的同步 id；其他事件为 `None`。
     pub id: Option<String>,
-    /// `A` 可选的本次 prompt 文本；`C` 实际执行的完整命令文本；其他事件为 `None`。
-    /// 旧探针不填 `A` prompt；`A` 与 `C` 均通过 `Option` 区分缺省与空文本。
+    /// `A` 可选的本次 prompt 文本；`B` 可选的 `A..B` host-owned 写入文本；
+    /// `C` 实际执行的完整命令文本；其他事件为 `None`。
+    /// 旧探针不填 `A` prompt/`B` host 文本；均通过 `Option` 区分缺省与空文本。
     pub command: Option<String>,
     /// `C` 命令开始的 Unix 毫秒时间戳（UTC）；旧探针不填。
     pub started_at_ms: Option<i64>,
